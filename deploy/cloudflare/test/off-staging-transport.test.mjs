@@ -6,23 +6,26 @@ import {mkdtempSync,writeFileSync,rmSync,readFileSync,mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {OFF_STAGE as P,offImage,qualifyOffTransition} from '../scripts/off-staging-plan.mjs';
-import {createOffTransport,moduleHash,runOffStage,validateStageConfig,createOffDiagnostics,OFF_STAGE_CATEGORIES,prepareOffBundle} from '../scripts/off-staging-transport.mjs';
+import {createOffTransport,moduleHash,runOffStage,validateStageConfig,createOffDiagnostics,OFF_STAGE_CATEGORIES,prepareOffBundle,preservableStageSettings} from '../scripts/off-staging-transport.mjs';
 import {createOffJournal} from '../scripts/off-staging-journal.mjs';
 const pairs=[["ADMIN_HOST","plain_text"],["ADMIN_TOKEN","secret_text"],["AGENT_A2A_ENABLED","plain_text"],["AGENT_A2A_RUNTIME","plain_text"],["CF_ACCOUNT_ID","secret_text"],["DEPLOY_TOKEN","secret_text"],["EMAIL_API_TOKEN","secret_text"],["EMAIL_API_URL","secret_text"],["EMAIL_FROM_ADDRESS","secret_text"],["ENABLED","plain_text"],["HANDLE_DOMAIN","plain_text"],["INTERNAL_TOKEN","secret_text"],["JWT_SECRET","secret_text"],["KEK","secret_text"],["OPERATOR_DID","plain_text"],["PDS","durable_object_namespace"],["PLC_RECOVERY_DID_KEY","secret_text"],["PLC_ROTATION_KEY_HEX","secret_text"],["PUBLIC_HOST","plain_text"],["S3_ACCESS_KEY","secret_text"],["S3_BUCKET","plain_text"],["S3_PREFIX","plain_text"],["S3_SECRET_KEY","secret_text"]];
 const account='a'.repeat(32),worker='11111111-1111-1111-1111-111111111111',head='c'.repeat(40),hash=b=>createHash('sha256').update(b).digest('hex');
 const json=(v,status=200)=>new Response(JSON.stringify(v),{status,headers:{'content-type':'application/json'}});
 const bindings=()=>pairs.map(([name,type])=>({name,type,...(type==='plain_text'?{text:name==='AGENT_A2A_ENABLED'?'false':name==='AGENT_A2A_RUNTIME'?'native-profile-v1':'synthetic'}:{})}));
 const moduleResponse=(bytes,entry='index.js')=>{const f=new FormData();f.append('index.js',new File([bytes],'index.js',{type:'application/javascript'}));const r=new Response(f);r.headers.set('cf-entrypoint',entry);return r;};
-function fixture(t){
+function fixture(t,settings){
  const tmp=mkdtempSync(join(tmpdir(),'off-transport-test-'));t.after(()=>rmSync(tmp,{recursive:true,force:true}));
- const bundle=Buffer.from('export default {fetch(){return new Response("synthetic")}}'),bundlePath=join(tmp,'index.js'),configPath=join(tmp,'config.json');writeFileSync(bundlePath,bundle);const configBytes=JSON.stringify({vars:Object.fromEntries(bindings().filter(b=>b.type==='plain_text').map(b=>[b.name,b.text]))});writeFileSync(configPath,configBytes);
+ const bundle=Buffer.from('export default {fetch(){return new Response("synthetic")}}'),bundlePath=join(tmp,'index.js'),configPath=join(tmp,'config.json');writeFileSync(bundlePath,bundle);const configBytes=JSON.stringify({... (settings?stageConfig(settings):{}),vars:Object.fromEntries(bindings().filter(b=>b.type==='plain_text').map(b=>[b.name,b.text]))});writeFileSync(configPath,configBytes);
  const events=[],claimed=new Set();let time=100,active=P.worker,script=P.script,desired=P.rollback,current=P.rollback,content=bundle,drift=false,latest=P.worker,delay=0,pendingActivation;
+ let appSettings=structuredClone(settings??{});
+ const namespace='1'.repeat(32);
  const api=`https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/crate-pds`;
  const fetchImpl=async(url,r)=>{
   events.push([r.method,url]);assert.equal(r.redirect,'error');assert.ok(r.signal);assert.equal(r.headers.Authorization,`Bearer ${url.startsWith('https://api.cloudflare.com/')?'c'.repeat(40):'d'.repeat(64)}`);
   if(url===api+'/deployments'&&r.method==='GET'){if(pendingActivation&&delay--<=0){active=pendingActivation;script=active===P.worker?P.script:'b'.repeat(64);desired=active===P.worker?P.rollback:P.candidate;pendingActivation=undefined;}return json({success:true,result:{deployments:[{versions:[{version_id:active,percentage:100}]}]}});}
   if(url===api+'/versions?per_page=1')return json({success:true,result:{items:[{id:latest}]}});
-  if(url===api+'/versions/'+active||url===api+'/versions/'+latest){const inactive=url===api+'/versions/'+latest&&latest!==active;const b=bindings();if(drift)b.find(b=>b.name==='S3_BUCKET').text='changed';return json({success:true,result:{id:inactive?latest:active,resources:{script:{etag:inactive?'b'.repeat(64):script},bindings:b,script_runtime:{containers:[{name:'crate-pds-pds',class_name:'Pds',images:{pds:offImage(account,inactive?P.candidate:desired)}}]}}}});}
+  if(url===api+'/versions/'+active||url===api+'/versions/'+latest){const inactive=url===api+'/versions/'+latest&&latest!==active;const b=bindings();if(settings)Object.assign(b.find(b=>b.name==='PDS'),{class_name:'Pds',namespace_id:namespace});if(drift)b.find(b=>b.name==='S3_BUCKET').text='changed';return json({success:true,result:{id:inactive?latest:active,resources:{script:{etag:inactive?'b'.repeat(64):script},bindings:b,script_runtime:{containers:[{name:'crate-pds-pds',class_name:'Pds',images:{pds:offImage(account,inactive?P.candidate:desired)}}]}}}});}
+  if(url===`https://api.cloudflare.com/client/v4/accounts/${account}/containers/applications/${namespace}`)return json({success:true,result:{id:namespace,name:'crate-pds-pds',scheduling_policy:'durable_object',durable_objects:{namespace_id:namespace},configuration:{wrangler_ssh:appSettings.ssh,authorized_keys:appSettings.authorized_keys}}});
   if(url.endsWith('/containers/image-preparations')){assert.ok([offImage(account,P.candidate),offImage(account,P.rollback)].includes(JSON.parse(r.body).image));return json({success:true,result:{status:'ready'}});}
   if(url===api+'/versions?bindings_inherit=strict'&&r.method==='POST'){const m=JSON.parse(r.body.get('metadata'));assert.equal(m.containers[0].images.pds,offImage(account,P.candidate));assert.ok(m.bindings.filter(b=>b.type!=='plain_text').every(b=>b.type==='inherit'));assert.equal(hash(Buffer.from(await r.body.get('index.js').arrayBuffer())),hash(bundle));events.push(['publish']);latest=worker;return json({success:true,result:{id:worker}});}
   if(url===api+'/content/v2')return moduleResponse(content);
@@ -44,7 +47,7 @@ function fixture(t){
  const prepare=()=>({revision:P.revision,manifest:P.candidate,ociConfig:P.config,script:hash(bundle),bundlePath,configPath,configHash:hash(configBytes)});
  const make=overrides=>createOffTransport({account,cfToken:'c'.repeat(40),deployToken:'d'.repeat(64),root:tmp,tmp,journal,env:{},fetchImpl:fetcher,now:()=>time,sleep:async ms=>{time+=ms/1000;},prepare,...overrides});
  const run=(transport,operation='stage',staged,onStage)=>qualifyOffTransition({operation,account,transport,now:()=>time,staged,onStage,grant:{operation,id:operation==='stage'?'22222222-2222-2222-2222-222222222222':'33333333-3333-3333-3333-333333333333',candidate:P.candidate,rollbackWorker:P.worker,exclusiveWindow:true,expiresAt:600}});
- return {make,run,events,fetcher,journal,prepare,tmp,configPath,bundlePath,setDelay:n=>delay=n,setTime:v=>time=v,setContent:b=>content=b,setDrift:v=>drift=v};
+ return {setAppSettings:s=>appSettings=s,make,run,events,fetcher,journal,prepare,tmp,configPath,bundlePath,setDelay:n=>delay=n,setTime:v=>time=v,setContent:b=>content=b,setDrift:v=>drift=v};
 }
 test('real transport performs exact candidate stage and exact existing-version recovery against synthetic provider only',async t=>{
  const f=fixture(t),staged=await f.run(f.make());assert.equal(staged.worker,worker);assert.equal(staged.nativeOffSelfAttestation,false);
@@ -189,4 +192,40 @@ test('post-read validation and readiness timeout use snapshot-validation diagnos
   assert.deepEqual(d.snapshot(),{version:1,failedStage:'snapshot-validation'});assert.ok(!JSON.stringify(d.snapshot()).includes('SECRET'));
   assert.equal(f.events.filter(e=>e[0]==='POST'&&e[1].endsWith('/restart')).length,1);
  }
+});
+
+function stageConfig(settings={}){return {name:'crate-pds',account_id:account,containers:[{class_name:'Pds',scheduling_policy:'durable_object',images:{pds:{image:offImage(account,P.candidate)}},...settings}],main:'src/index.ts',compatibility_date:'2026-11-05',compatibility_flags:['nodejs_compat'],workers_dev:false,preview_urls:false,routes:['pds.crate.social/*','admin.crate.social/*','*.crate.social/.well-known/atproto-did'].map(pattern=>({pattern,zone_name:'crate.social'})),durable_objects:{bindings:[{name:'PDS',class_name:'Pds'}]},migrations:[{tag:'v1',new_sqlite_classes:['Pds']}]};}
+test('preservable shape keeps strict parity outside recognized settings and never mutates input',()=>{
+ const c=stageConfig({ssh:{enabled:true},authorized_keys:[]}),before=structuredClone(c);assert.throws(()=>validateStageConfig(c));assert.deepEqual(preservableStageSettings(c),{ssh:{enabled:true},authorized_keys:[]});assert.deepEqual(c,before);
+ assert.deepEqual(preservableStageSettings(stageConfig()),{});validateStageConfig(stageConfig());
+ for(const mutate of [c=>c.containers[0].instance_type='basic',c=>c.containers[0].ssh={enabled:'true'},c=>c.containers[0].name='other',c=>c.containers[0].unsafe={unknown:true},c=>c.containers[0].images.extra={image:'other'},c=>c.routes=[],c=>c.migrations=[],c=>c.compatibility_flags.push('extra'),c=>c.build={command:'x'},c=>c.durable_objects.bindings=[],c=>c.observability={enabled:true}]){const x=stageConfig({ssh:{enabled:true}});mutate(x);assert.throws(()=>preservableStageSettings(x));}
+});
+test('recognized settings require fresh live matching identity/settings before each stage write',async t=>{
+ const f=fixture(t,{ssh:{enabled:true,port:22},authorized_keys:[]});const r=await f.run(f.make());assert.equal(r.worker,worker);
+ const posts=f.events.filter(e=>e[0]==='POST');assert.ok(posts.length>=4);let appReads=0;for(const e of f.events){if(e[0]==='GET'&&e[1].includes('/containers/applications/'))appReads++;if(e[0]==='POST'){assert.ok(appReads>=2);appReads=0;}}assert.ok(appReads>=2,'final readback reattests settings');
+});
+test('settings and application identity drift refuses before any provider write',async t=>{
+ for(const mutation of [a=>a.configuration.wrangler_ssh.enabled=false,a=>a.configuration.authorized_keys=[{name:'other',public_key:'PRIVATE'}],a=>a.id='2'.repeat(32),a=>a.name='other',a=>a.durable_objects.namespace_id='2'.repeat(32)]){
+ const f=fixture(t,{ssh:{enabled:true},authorized_keys:[]});const fetchImpl=async(url,r)=>{const response=await f.fetcher(url,r);if(url.includes('/containers/applications/')){const b=await response.json();mutation(b.result);return json(b);}return response;};await assert.rejects(f.run(f.make({fetchImpl})));assert.ok(!f.events.some(e=>e[0]==='POST'||e[0]==='journal'));}
+});
+test('a previous match or historical receipt never authorizes a later settings drift',async t=>{
+ const f=fixture(t,{ssh:{enabled:true},authorized_keys:[]}),transport=f.make();await transport.snapshot();const proof=await transport.prepare({revision:P.revision,manifest:P.candidate,ociConfig:P.config});f.setAppSettings({ssh:{enabled:false},authorized_keys:[]});await assert.rejects(transport.publish(proof));assert.ok(!f.events.some(e=>e[0]==='POST'||e[0]==='journal'));
+});
+
+test('settings drift after the first image preparation prevents every subsequent provider write',async t=>{
+ const f=fixture(t,{ssh:{enabled:true},authorized_keys:[]});let posts=0;const fetchImpl=async(url,r)=>{const response=await f.fetcher(url,r);if(r.method==='POST'&&url.endsWith('/containers/image-preparations')&&++posts===1)f.setAppSettings({ssh:{enabled:false},authorized_keys:[]});return response;};await assert.rejects(f.run(f.make({fetchImpl})));assert.equal(f.events.filter(e=>e[0]==='POST').length,1);assert.ok(!f.events.some(e=>e[0]==='publish'));
+});
+test('invalid settings fail before bundling or provider access and no historical receipt field is accepted',()=>{
+ const c=stageConfig({ssh:{enabled:true}});c.attestation={result:'matched',observedAt:100};assert.throws(()=>preservableStageSettings(c));
+ const symbol=stageConfig();symbol.containers[0][Symbol('unknown')]=true;assert.throws(()=>preservableStageSettings(symbol));
+});
+
+test('fresh stage attestation rejects version ETag, namespace ambiguity and error envelope drift',async t=>{
+ for(const mutate of [b=>b.result.resources.script.etag='f'.repeat(64),b=>b.result.resources.bindings.find(x=>x.name==='PDS').namespace_id='2'.repeat(32),b=>b.result.resources.bindings.push({...b.result.resources.bindings.find(x=>x.name==='PDS'),name:'PDS'}),b=>b.errors=[{code:1000,message:'PRIVATE'}]]){
+  const f=fixture(t,{ssh:{enabled:true}});let reads=0;const fetchImpl=async(url,r)=>{const response=await f.fetcher(url,r);if(url.includes('/versions/'+P.worker)&&++reads>=5){const b=await response.json();mutate(b);return json(b);}return response;};await assert.rejects(f.run(f.make({fetchImpl})));assert.ok(!f.events.some(e=>e[0]==='POST'));
+ }
+});
+test('late settings observation and frozen configuration mutation deny provider writes',async t=>{
+ const f=fixture(t,{ssh:{enabled:true}});let reads=0;const fetchImpl=async(url,r)=>{const response=await f.fetcher(url,r);if(url.includes('/containers/applications/')&&++reads===1)f.setTime(131);return response;};await assert.rejects(f.run(f.make({fetchImpl})));assert.ok(!f.events.some(e=>e[0]==='POST'));
+ const g=fixture(t,{ssh:{enabled:true}}),transport=g.make();await transport.snapshot();const proof=await transport.prepare({revision:P.revision,manifest:P.candidate,ociConfig:P.config});const c=JSON.parse(readFileSync(g.configPath));c.containers[0].ssh.enabled=false;writeFileSync(g.configPath,JSON.stringify(c));await assert.rejects(transport.publish(proof));assert.ok(!g.events.some(e=>e[0]==='POST'));
 });

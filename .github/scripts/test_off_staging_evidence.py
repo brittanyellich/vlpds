@@ -23,7 +23,8 @@ def meta(raw, run, identifier):
 
 class EvidenceTests(unittest.TestCase):
     def test_shared_off_config_predicates_are_authenticated(self):
-        for shared in ['deploy/cloudflare/scripts/off-config-gates.mjs',
+        for shared in ['deploy/cloudflare/scripts/off-app-settings-attestation.mjs',
+                       'deploy/cloudflare/scripts/off-config-gates.mjs',
                        'deploy/cloudflare/scripts/off-config-shape.mjs']:
             with self.subTest(shared=shared):
                 self.assertIn(shared, e.CODE)

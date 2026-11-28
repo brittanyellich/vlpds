@@ -26,7 +26,7 @@ const cases=[
  ['config-compatibility',c=>c.compatibility_flags.push('SECRET')],
  ['config-compatibility',c=>c.workers_dev=true],
  ['config-compatibility',c=>c.preview_urls=true],
- ['config-containers',c=>c.containers[0].synthetic='SECRET'],
+ ['config-container-unknown-fields',c=>c.containers[0].synthetic='SECRET'],
  ['config-routes',c=>c.routes[0].zone_name='SECRET'],
  ['config-routes',c=>c.routes[0].synthetic='SECRET'],
  ['config-durable-objects',c=>c.durable_objects.code_update_strategy={mode:'immediate'}],
@@ -58,4 +58,59 @@ test('shape module is IO-free and uses no provider or credential interface',()=>
  const source=readFileSync(new URL('../scripts/off-config-shape.mjs',import.meta.url),'utf8');
  assert.deepEqual([...source.matchAll(/from '([^']+)'/g)].map(m=>m[1]),['node:util']);
  assert.ok(!/fetch\(|process\.|node:(fs|child_process)|CLOUDFLARE_API_TOKEN|DEPLOY_TOKEN/.test(source));
+});
+
+test('container subcategories distinguish input, core, image map, known and unknown extras without allowing any',()=>{
+ const cases=[
+  ['config-container-account-image',c=>c.account_id='SECRET'],
+  ['config-container-input',c=>c.containers=[]],
+  ['config-container-input',c=>c.containers=[null]],
+  ['config-container-image-map',c=>delete c.containers[0].images.pds],
+  ['config-container-image-map',c=>c.containers[0].images.extra={image:'SECRET'}],
+  ['config-container-core',c=>c.containers[0].class_name='SECRET'],
+  ['config-container-core',c=>c.containers[0].scheduling_policy='default'],
+  ['config-container-known-settings',c=>c.containers[0].authorized_keys=[{name:'SECRET',public_key:'SECRET'}]],
+  ['config-container-known-settings',c=>c.containers[0].ssh={enabled:true}],
+  ['config-container-unknown-fields',c=>c.containers[0].instance_type='basic'],
+  ['config-container-unknown-fields',c=>c.containers[0].synthetic_secret='SECRET'],
+ ];
+ for(const [label,change] of cases){
+  const c=config();change(c);const before=JSON.stringify(c),e=env(c);
+  assert.deepEqual(projectOffConfig(e.DEPLOY_CONFIG,e),{result:'refused',failedStage:label});
+  const receipt=offConfigReceipt({...e,GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:'brittanyellich/vlpds',GITHUB_REF:'refs/heads/main',GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_WORKFLOW:'Project protected OFF config (read only)',GITHUB_RUN_ATTEMPT:'1',GITHUB_SHA:'a'.repeat(40),REVIEWED_HEAD:'a'.repeat(40),GITHUB_RUN_ID:'123'});
+  assert.deepEqual(Object.keys(receipt),['version','kind','readOnly','scope','head','run','runAttempt','result','failedStage','readyForStage']);assert.equal(receipt.version,2);assert.equal(receipt.failedStage,label);assert.equal(receipt.readyForStage,false);assert.ok(!JSON.stringify(receipt).includes('SECRET'));
+  // Compare shared validator parity once the unchanged preparation accepts input.
+  if(['config-container-known-settings','config-container-unknown-fields'].includes(label)){
+   const prepared=prepareOffStageConfig(e),diagnostics=createOffDiagnostics();
+   assert.throws(()=>legacyValidate(prepared));assert.throws(()=>validateStageConfig(prepared,{onStage:diagnostics.mark}));diagnostics.capture();
+   assert.deepEqual(diagnostics.snapshot(),{version:1,failedStage:label});
+  }
+  assert.equal(JSON.stringify(c),before);assert.ok(!JSON.stringify(projectOffConfig(e.DEPLOY_CONFIG,e)).includes('SECRET'));
+ }
+});
+test('all recognized settings remain refused, including mixed unknown fields and input image drift',async()=>{
+ const {KNOWN_CONTAINER_SETTINGS}=await import('../scripts/off-config-shape.mjs');
+ for(const key of KNOWN_CONTAINER_SETTINGS){const c=config();c.containers[0][key]='SECRET';const e=env(c);assert.equal(projectOffConfig(e.DEPLOY_CONFIG,e).failedStage,'config-container-known-settings');}
+ const c=config();c.containers[0].ssh={enabled:true};c.containers[0].synthetic='SECRET';assert.equal(projectOffConfig(JSON.stringify(c),env(c)).failedStage,'config-container-unknown-fields');
+ const p=prepareOffStageConfig(env(config()));p.containers[0].images.pds.image='SECRET';assert.throws(()=>legacyValidate(p));const d=createOffDiagnostics();assert.throws(()=>validateStageConfig(p,{onStage:d.mark}));d.capture();assert.equal(d.snapshot().failedStage,'config-container-image-map');
+});
+
+test('enumerable symbol extras retain rejection and receive unknown-field category',()=>{
+ const prepared=prepareOffStageConfig(env(config()));prepared.containers[0][Symbol('SECRET')]='SECRET';
+ assert.throws(()=>legacyValidate(prepared));const diagnostics=createOffDiagnostics();
+ assert.throws(()=>validateStageConfig(prepared,{onStage:diagnostics.mark}));diagnostics.capture();
+ assert.deepEqual(diagnostics.snapshot(),{version:1,failedStage:'config-container-unknown-fields'});
+ assert.ok(!JSON.stringify(diagnostics.snapshot()).includes('SECRET'));
+});
+
+test('unusual prototype drift preserves original exact-equality fallback category',()=>{
+ const prepared=prepareOffStageConfig(env(config()));Object.setPrototypeOf(prepared.containers[0],null);
+ assert.throws(()=>legacyValidate(prepared));const diagnostics=createOffDiagnostics();
+ assert.throws(()=>validateStageConfig(prepared,{onStage:diagnostics.mark}));diagnostics.capture();
+ assert.deepEqual(diagnostics.snapshot(),{version:1,failedStage:'config-containers'});
+});
+
+test('non-enumerable properties preserve original acceptance and are absent from serialized config',()=>{
+ const prepared=prepareOffStageConfig(env(config()));Object.defineProperty(prepared.containers[0],'hidden',{value:'SECRET',enumerable:false});
+ legacyValidate(prepared);validateStageConfig(prepared);assert.ok(!JSON.stringify(prepared).includes('SECRET'));
 });

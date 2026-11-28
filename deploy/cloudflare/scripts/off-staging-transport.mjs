@@ -24,7 +24,7 @@ export function createOffDiagnostics(){
 const canonical=value=>JSON.stringify(Object.fromEntries(Object.entries(value).sort(([a],[b])=>a<b?-1:a>b?1:0)));
 function privateJSON(path,value){writeFileSync(path,JSON.stringify(value),{mode:0o600,flag:'wx'});}
 function exactFile(path,limit){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.size===0||s.size>limit)throw fail();return readFileSync(path);}
-export function validateStageConfig(config,{onStage}={}){return validateDeploymentShape(config,{image:offImage(config.account_id,P.candidate),onStage});}
+export function validateStageConfig(config,{onStage}={}){onStage?.('config-container-account-image');return validateDeploymentShape(config,{image:offImage(config.account_id,P.candidate),onStage});}
 
 // Build only the Worker JS bundle, never a Container image. This runs before
 // credentials are supplied to Wrangler. Upload exactly these bytes no-bundle.

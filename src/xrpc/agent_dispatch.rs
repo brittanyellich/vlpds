@@ -33,6 +33,7 @@ pub struct Binding {
 #[derive(Deserialize, PartialEq, Eq, Serialize)]
 pub(super) enum Row {
     Approved(Binding),
+    Participant(Binding),
     Revoked,
 }
 
@@ -53,9 +54,12 @@ impl Grant<'_> {
 
 pub(super) fn encode(row: &Row) -> XResult<Bytes> {
     let mut value = serde_json::to_value(row).map_err(XrpcError::from_err)?;
-    if let Row::Approved(binding) = row {
-        value["Approved"]["space"] =
-            serde_json::Value::String(crate::state::stored_space_uri(&binding.space).into_owned());
+    if let Some((tag, binding)) = match row {
+        Row::Approved(binding) => Some(("Approved", binding)),
+        Row::Participant(binding) => Some(("Participant", binding)),
+        Row::Revoked => None,
+    } {
+        value[tag]["space"] = serde_json::Value::String(crate::state::stored_space_uri(&binding.space).into_owned());
     }
     serde_json::to_vec(&value).map(Bytes::from).map_err(XrpcError::from_err)
 }
@@ -84,10 +88,51 @@ pub(super) async fn verify_binding(app: &App, owner: &str, binding: &Binding) ->
 /// the same mapping is idempotent. A revoked grant ID cannot be reused.
 pub async fn approve(app: &App, owner_session: &Credentials, grant: Grant<'_>, binding: Binding) -> XResult<()> {
     verify_owner(app, owner_session, grant).await?;
-    let row = grant.row()?;
     verify_binding(app, grant.owner, &binding).await?;
+    approve_row(app, grant, Row::Approved(binding)).await
+}
 
-    let bytes = encode(&Row::Approved(binding))?;
+pub(super) async fn verify_participant(app: &App, owner: &str, binding: &Binding) -> XResult<()> {
+    use super::{agent_binding, internal, space::Space, space_policy};
+    use crate::space::rows::Policy;
+
+    let denied = || XrpcError::bad("ParticipantUnavailable", "Expected a verified member of the owner's private Space");
+    let space = Space::parse(&binding.space)?;
+    if space.authority != owner {
+        return Err(denied());
+    }
+    let row = space_policy::live_space(app, &space).await?;
+    if !matches!(row.policy, Policy::Member { public_read: false, public_write: false, .. })
+        || !space_policy::authorize_repo(app, &space, &row, Some(&binding.agent), "read", None).await?
+        || !space_policy::authorize_repo(app, &space, &row, Some(&binding.agent), "write", None).await?
+        || !internal::account_anywhere(app, owner).await.is_ok_and(|account| account.status.is_none())
+        || !internal::account_anywhere(app, &binding.agent).await.is_ok_and(|account| account.status.is_none())
+        || !matches!(
+            agent_binding::observe(app, &binding.agent, owner).await.status,
+            agent_binding::PairStatus::Verified { .. }
+        )
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+/// Explicit opt-in for a verified agent already admitted to this private
+/// Space. This approval applies only to the shared participant transport.
+pub async fn approve_participant(
+    app: &App,
+    owner_session: &Credentials,
+    grant: Grant<'_>,
+    binding: Binding,
+) -> XResult<()> {
+    verify_owner(app, owner_session, grant).await?;
+    verify_participant(app, grant.owner, &binding).await?;
+    approve_row(app, grant, Row::Participant(binding)).await
+}
+
+async fn approve_row(app: &App, grant: Grant<'_>, approval: Row) -> XResult<()> {
+    let row = grant.row()?;
+    let bytes = encode(&approval)?;
     let written =
         app.private_cas(grant.owner, vec![Cond::eq(&row, None)], vec![Op::put(&row, Some(bytes.clone()))]).await?;
     if written.applied || app.get_private(grant.owner, &row).await?.as_ref() == Some(&bytes) {
@@ -109,18 +154,26 @@ pub async fn revoke(app: &App, owner_session: &Credentials, grant: Grant<'_>) ->
 /// current. Failure or unavailable evidence denies dispatch. Revocation can
 /// still race work after the last observation of the binding or grant row.
 pub async fn resolve(app: &App, grant: Grant<'_>) -> Option<Binding> {
+    resolve_mode(app, grant, false).await
+}
+
+pub(super) async fn resolve_mode(app: &App, grant: Grant<'_>, shared: bool) -> Option<Binding> {
     let row = grant.row().ok()?;
     let before = app.get_private(grant.owner, &row).await.ok()??;
-    let Row::Approved(binding) = serde_json::from_slice(&before).ok()? else {
-        return None;
+    let binding = match (serde_json::from_slice(&before).ok()?, shared) {
+        (Row::Approved(binding), false) | (Row::Participant(binding), true) => binding,
+        _ => return None,
     };
-    if !binding_is_verified(app, grant.owner, &binding.agent).await {
-        return None;
-    }
+    let verify = async || {
+        if shared {
+            verify_participant(app, grant.owner, &binding).await.is_ok()
+        } else {
+            binding_is_verified(app, grant.owner, &binding.agent).await
+        }
+    };
+    verify().await.then_some(())?;
     super::cas::pause_point("agent_dispatch_before_final_read", grant.owner).await;
-    if !binding_is_verified(app, grant.owner, &binding.agent).await {
-        return None;
-    }
+    verify().await.then_some(())?;
     let after = app.get_private(grant.owner, &row).await.ok()??;
     (before == after).then_some(binding)
 }

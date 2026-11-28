@@ -1,6 +1,6 @@
 //! Worker-to-PDS dispatch admission. Mounting a transport is a caller decision.
 
-use super::agent_dispatch::{resolve, Binding, Grant};
+use super::agent_dispatch::{resolve_mode, Binding, Grant};
 use super::{App, XResult, XrpcError};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -31,6 +31,7 @@ struct Assertion {
 pub(super) struct Admission {
     pub binding: Binding,
     claims: Assertion,
+    shared: bool,
 }
 
 impl Assertion {
@@ -44,9 +45,13 @@ impl Assertion {
 }
 
 impl Admission {
+    pub fn grant(&self) -> Grant<'_> {
+        self.claims.grant()
+    }
+
     pub async fn is_current(&self, app: &App) -> bool {
         self.claims.unexpired()
-            && resolve(app, self.claims.grant()).await.as_ref() == Some(&self.binding)
+            && resolve_mode(app, self.grant(), self.shared).await.as_ref() == Some(&self.binding)
             && self.claims.unexpired()
     }
 }
@@ -55,7 +60,7 @@ impl Admission {
 /// caller must pass server-configured authority values and mount only POST
 /// on the dedicated method path.
 pub async fn admit(app: &App, authority: &Authority<'_>, token: &str, body: &[u8]) -> XResult<Binding> {
-    Ok(admit_request(app, authority, token, body).await?.binding)
+    Ok(admit_request(app, authority, token, body, false).await?.binding)
 }
 
 pub(super) async fn admit_request(
@@ -63,6 +68,7 @@ pub(super) async fn admit_request(
     authority: &Authority<'_>,
     token: &str,
     body: &[u8],
+    shared: bool,
 ) -> XResult<Admission> {
     let refused = || XrpcError::auth("Dispatch assertion refused");
     if body.len() > MAX_BODY_BYTES {
@@ -91,9 +97,9 @@ pub(super) async fn admit_request(
     if !super::internal::claim_replay_anywhere(app, &claims.owner, &replay_key, claims.exp as i64).await? {
         return Err(refused());
     }
-    let binding = resolve(app, claims.grant()).await.ok_or_else(refused)?;
+    let binding = resolve_mode(app, claims.grant(), shared).await.ok_or_else(refused)?;
     if !claims.unexpired() {
         return Err(refused());
     }
-    Ok(Admission { binding, claims })
+    Ok(Admission { binding, claims, shared })
 }

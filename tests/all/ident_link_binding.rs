@@ -199,6 +199,38 @@ pub(crate) async fn node_with_public_url(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_verified_agents_share_one_signed_mcp_conversation() {
+    let plc = MockPlc::start().await;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let rotation = Arc::new(Keypair::generate());
+    let s = node(&plc, rotation, store, "shared-agent-chat", None).await;
+    let mut bridge = signed_dispatch::Bridge::prepare(&plc).await;
+    bridge.connect(&s).await;
+    let srv = Srv {
+        app: s.app.clone(),
+        base: s.url.clone(),
+        http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap(),
+    };
+    let owner = oauth::create_account(&srv, "sharedowner").await;
+    let muse = oauth::create_account(&srv, "sharedmuse").await;
+    let duet = oauth::create_account(&srv, "sharedduet").await;
+    let owner_key = DpopKey::new();
+    let owner_flow = Flow::loopback(OWNER_SCOPE, &owner_key);
+    let owner_grant = oauth::grant(&srv, &mut Browser::default(), &owner_flow, &owner).await;
+    for agent in [&muse, &duet] {
+        let aliases = declared_aliases(&plc.data(&agent.did).unwrap()["alsoKnownAs"], &owner);
+        let key = DpopKey::new();
+        let flow = Flow::loopback(AGENT_OPERATOR_SCOPE, &key);
+        let grant = oauth::grant(&srv, &mut Browser::default(), &flow, agent).await;
+        change_aliases(&s, &srv, &plc, agent, &flow, &grant, aliases).await;
+        assert_eq!(endorsement(&srv, &owner_flow, &owner_grant, &owner.did, &agent.did).await.status, 200);
+        assert!(is_verified(verified(&s, &plc, &owner.did, &agent.did).await));
+    }
+    assert_eq!(agents(&s, &owner).await, json!([]));
+    bridge.check_shared_chat(&s, &srv, &owner, &muse, &duet).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ident_link_binding_requires_both_consents_and_either_party_can_revoke() {
     let plc = MockPlc::start().await;
     let store = Arc::new(object_store::memory::InMemory::new());
@@ -300,6 +332,7 @@ async fn ident_link_binding_requires_both_consents_and_either_party_can_revoke()
     bridge.check_denials(&alice, &bob, &alice_binding).await;
     bridge.revoke_in_flight(&s, &alice, "race").await;
     bridge.check(&bob, "bob", Some(&bob_binding)).await;
+    bridge.check_agent_authorship(&s, &srv, &alice, &agent).await;
     bridge.check_chat(&s, [(&alice, &agent), (&bob, &bob_agent)]).await;
 
     let restore = plc.data(&agent.did).unwrap()["alsoKnownAs"].clone();

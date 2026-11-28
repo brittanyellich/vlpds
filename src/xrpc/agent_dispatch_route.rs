@@ -1,7 +1,7 @@
 //! Opt-in HTTP transport for a signed MCP dispatch consumer.
 
 use super::agent_chat::{dispatch_scoped, ScopedSession, SessionScope};
-use super::agent_dispatch::Binding;
+use super::agent_dispatch::{resolve_mode, Binding, Grant};
 use super::agent_dispatch_auth::{admit_request, Admission, Authority, MAX_BODY_BYTES, METHOD};
 use super::App;
 use axum::{
@@ -24,6 +24,7 @@ pub struct Mount {
     issuer: String,
     resource: String,
     dispatch: Arc<Handler>,
+    shared: bool,
 }
 
 impl Mount {
@@ -61,6 +62,7 @@ impl Mount {
             issuer: issuer.into(),
             resource: resource.into(),
             dispatch: Arc::new(move |app, admission, body| Box::pin(dispatch(app, admission, body))),
+            shared: false,
         })
     }
 
@@ -115,6 +117,49 @@ impl Mount {
         })
     }
 
+    /// Local opt-in mount. The server pins the potential participant grants;
+    /// current owner approvals and verified membership select the final set.
+    pub fn shared_runtime(
+        signer: &str,
+        issuer: &str,
+        resource: &str,
+        oauth: super::agent_chat::oauth_client::LoopbackOAuth,
+        mut participant_grants: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!((1..=16).contains(&participant_grants.len()), "Expected one to sixteen shared MCP grants");
+        anyhow::ensure!(
+            participant_grants.iter().all(|id| !id.is_empty() && id.len() <= 2048 && !id.chars().any(char::is_control)),
+            "Invalid shared MCP grant ID"
+        );
+        participant_grants.sort_unstable();
+        participant_grants.dedup();
+        let participant_grants = Arc::new(participant_grants);
+        let mut mount = Self::with_admission(signer, issuer, resource, move |app, admission, body| {
+            let (oauth, participant_grants) = (oauth.clone(), participant_grants.clone());
+            async move {
+                let grant = admission.grant();
+                if participant_grants.binary_search_by(|id| id.as_str().cmp(grant.id)).is_err() {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let mut repos = vec![admission.binding.agent.clone()];
+                for id in participant_grants.iter().filter(|id| id.as_str() != grant.id) {
+                    if let Some(peer) = resolve_mode(&app, Grant { id, ..grant }, true).await {
+                        if peer.space == admission.binding.space {
+                            repos.push(peer.agent);
+                        }
+                    }
+                }
+                repos.sort_unstable();
+                repos.dedup();
+                let open =
+                    |scope| super::agent_chat::runtime::Session::open_shared(&app, scope, oauth.clone(), repos.clone());
+                dispatch_scoped(&app, &open, admission, &body).await
+            }
+        })?;
+        mount.shared = true;
+        Ok(mount)
+    }
+
     pub fn routes(&self, app: Arc<App>) -> Router {
         Router::new()
             .route(&format!("/xrpc/{METHOD}"), post(request))
@@ -133,7 +178,7 @@ async fn request(State((app, mount)): State<(Arc<App>, Mount)>, uri: Uri, header
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let authority = Authority { signer: &mount.signer, issuer: &mount.issuer, resource: &mount.resource };
-    let Ok(admission) = admit_request(&app, &authority, token, &body).await else {
+    let Ok(admission) = admit_request(&app, &authority, token, &body, mount.shared).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let mut response = (mount.dispatch)(app, admission, body).await;

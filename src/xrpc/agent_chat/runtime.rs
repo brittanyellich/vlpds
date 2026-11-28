@@ -20,6 +20,8 @@ pub struct Session {
     key: SigningKey,
     access: Zeroizing<String>,
     holder: SigningKey,
+    agent_authored: bool,
+    shared_repos: Option<Vec<String>>,
 }
 
 impl ScopedSession for Session {
@@ -35,14 +37,59 @@ impl Session {
     }
 
     pub async fn open_with(app: &App, scope: SessionScope, oauth: LoopbackOAuth) -> Option<Self> {
-        let (key, tokens) = credentials::refresh(app, &scope, &oauth).await.ok()?;
+        Self::open_for(app, scope, oauth, false).await
+    }
+
+    /// Explicit local preview provider for a signed, admitted agent binding.
+    /// A missing or revoked agent grant cannot fall back to the owner grant.
+    pub async fn open_agent(app: &App, scope: SessionScope, listener: &str) -> Option<Self> {
+        let oauth = LoopbackOAuth::with_listener(&app.public_url, listener).ok()?;
+        let binding = scope.binding();
+        crate::xrpc::agent_dispatch::verify_binding(app, scope.owner(), binding).await.ok()?;
+        let space = crate::xrpc::space::Space::parse(&binding.space).ok()?;
+        let row = crate::xrpc::space_policy::live_space(app, &space).await.ok()?;
+        if !matches!(row.policy, crate::space::rows::Policy::Member { public_read: false, public_write: false, .. })
+            || !crate::xrpc::space_policy::authorize_repo(app, &space, &row, Some(&binding.agent), "write", None)
+                .await
+                .ok()?
+        {
+            return None;
+        }
+        Self::open_for(app, scope, oauth, true).await
+    }
+
+    async fn open_for(app: &App, scope: SessionScope, oauth: LoopbackOAuth, agent_authored: bool) -> Option<Self> {
+        let author = if agent_authored { &scope.binding().agent } else { scope.owner() };
+        let (key, tokens) = credentials::refresh_subject(app, &scope, &oauth, author).await.ok()?;
         Some(Self {
             scope,
             oauth,
             key: SigningKey::from_slice(key.as_slice()).ok()?,
             access: tokens.access,
             holder: SigningKey::generate(),
+            agent_authored,
+            shared_repos: None,
         })
+    }
+
+    /// Called only after shared dispatch has verified the roster and caller.
+    pub(in crate::xrpc) async fn open_shared(
+        app: &App,
+        scope: SessionScope,
+        oauth: LoopbackOAuth,
+        repos: Vec<String>,
+    ) -> Option<Self> {
+        let mut session = Self::open_for(app, scope, oauth, true).await?;
+        session.shared_repos = Some(repos);
+        Some(session)
+    }
+
+    fn author(&self) -> &str {
+        if self.agent_authored {
+            &self.binding().agent
+        } else {
+            self.scope.owner()
+        }
     }
 
     async fn credential(&self) -> Option<Zeroizing<String>> {
@@ -118,18 +165,42 @@ impl Session {
     async fn thread(&self, credential: &str) -> ToolResult {
         self.read(
             "com.atproto.space.getRecord",
-            self.scope.owner(),
+            self.author(),
             credential,
-            &[("collection", THREAD), ("rkey", "self")],
+            &[("collection", THREAD), ("rkey", self.thread_key())],
         )
         .await
         .map(|body| body["value"].clone())
         .map_err(|_| "conversation_unavailable")
     }
 
+    fn thread_key(&self) -> &str {
+        if self.shared_repos.is_some() {
+            "shared"
+        } else {
+            "self"
+        }
+    }
+
+    fn thread_record(&self) -> J {
+        if self.shared_repos.is_some() {
+            // All agents share the Space's conversation ID. Each writes
+            // the same start marker in its own repository.
+            json!({"$type": THREAD, "conversation": self.conversation()})
+        } else {
+            json!({"$type": THREAD, "agent": self.binding().agent})
+        }
+    }
+
     async fn active_thread(&self) -> Result<Zeroizing<String>, &'static str> {
         let credential = self.credential().await.ok_or("conversation_unavailable")?;
-        if self.thread(&credential).await?["agent"] != self.binding().agent {
+        let thread = self.thread(&credential).await?;
+        let active = if self.shared_repos.is_some() {
+            thread == self.thread_record()
+        } else {
+            thread["agent"] == self.binding().agent
+        };
+        if !active {
             return Err("conversation_unavailable");
         }
         Ok(credential)
@@ -140,7 +211,7 @@ impl Session {
             .oauth
             .xrpc(Method::POST, "com.atproto.space.createRecord")
             .ok_or("storage_error")?
-            .json(&json!({"space": self.binding().space, "repo": self.scope.owner(), "collection": collection,
+            .json(&json!({"space": self.binding().space, "repo": self.author(), "collection": collection,
                 "rkey": rkey, "record": record, "validate": false}));
         self.oauth.scoped(&self.key, &self.access, request).await.ok_or("storage_error")
     }
@@ -152,8 +223,11 @@ impl ChatSession for Session {
     }
 
     async fn start(&self) -> ToolResult {
-        let record = json!({"$type": THREAD, "agent": self.binding().agent});
-        let response = self.create(THREAD, "self", &record).await?;
+        if self.agent_authored {
+            self.credential().await.ok_or("conversation_unavailable")?;
+        }
+        let record = self.thread_record();
+        let response = self.create(THREAD, self.thread_key(), &record).await?;
         if !response.status().is_success() {
             let body: J = response.json().await.map_err(|_| "storage_error")?;
             if body["error"] != "RecordAlreadyExists" {
@@ -179,7 +253,7 @@ impl ChatSession for Session {
             let existing = self
                 .read(
                     "com.atproto.space.getRecord",
-                    self.scope.owner(),
+                    self.author(),
                     &credential,
                     &[("collection", MESSAGE), ("rkey", message_id)],
                 )
@@ -192,13 +266,16 @@ impl ChatSession for Session {
             return Err("storage_error");
         };
         let cid = stored["cid"].as_str().ok_or("storage_error")?;
-        Ok(json!({"messageId": message_id, "authorDid": self.scope.owner(), "cid": cid}))
+        Ok(json!({"messageId": message_id, "authorDid": self.author(), "cid": cid}))
     }
 
     async fn history(&self) -> ToolResult {
         let credential = self.active_thread().await?;
         let mut messages = Vec::new();
-        for repo in [self.scope.owner(), &self.binding().agent] {
+        let legacy = [self.scope.owner(), self.binding().agent.as_str()];
+        let shared: Vec<_> = self.shared_repos.iter().flatten().map(String::as_str).collect();
+        let repos = if self.shared_repos.is_some() { shared.as_slice() } else { &legacy };
+        for repo in repos {
             let mut cursor = None::<String>;
             loop {
                 let mut query = vec![("collection", MESSAGE), ("limit", "50")];

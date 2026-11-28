@@ -1,7 +1,7 @@
 // Local qualification core. No CLI, credential lookup, network, or automatic
 // workflow entry point. A future transport must implement the contracts below.
 import {createHash} from 'node:crypto';
-import {checkProtectedOffConfig} from './off-config-gates.mjs';
+import {effectiveOffConfig} from './off-config-gates.mjs';
 import {prepareDeployment} from './prepare-deploy.mjs';
 import {checkBindings} from './pilot-provider.mjs';
 
@@ -33,8 +33,8 @@ export function prepareOffStage(env,{onStage=()=>{}}={}){
 // Pure config projection, separately testable with a synthetic account. The
 // production boundary must use prepareOffStage, not this unbound projection.
 export function prepareOffStageConfig(env,{onStage=()=>{}}={}){
- checkProtectedOffConfig(env.DEPLOY_CONFIG,{onStage});
- onStage('protected-deployment-contract');return prepareDeployment({...env,OPERATION:'rollback',RUNTIME:'pds-runtime',ROLLBACK_IMAGE:offImage(env.CLOUDFLARE_ACCOUNT_ID,OFF_STAGE.candidate)});
+ const DEPLOY_CONFIG=effectiveOffConfig(env.DEPLOY_CONFIG,env,{onStage});
+ onStage('protected-deployment-contract');return prepareDeployment({...env,DEPLOY_CONFIG,OPERATION:'rollback',RUNTIME:'pds-runtime',ROLLBACK_IMAGE:offImage(env.CLOUDFLARE_ACCOUNT_ID,OFF_STAGE.candidate)});
 }
 export function rollbackDeployment(){
  // Supported Workers deployment API: select the existing version, never upload

@@ -23,6 +23,8 @@ pub struct Profile {
     https_enrollment: Option<HttpsEnrollment>,
     service_token_file: PathBuf,
     bindings: HashMap<String, Binding>,
+    #[serde(default)]
+    shared_participants: HashMap<String, Vec<Binding>>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +75,29 @@ impl Profile {
                     && vlatproto::syntax::parse_space_uri(&binding.space)
                         .is_some_and(|space| space.authority == owner && space.record.is_none()),
                 "Invalid EXP-711 owner binding"
+            );
+        }
+        if !profile.shared_participants.is_empty() {
+            anyhow::ensure!(
+                profile.dispatch_signer.is_some() && profile.https_enrollment.is_some(),
+                "EXP-711 shared dispatch requires a signer and isolated HTTPS enrollment"
+            );
+            let issuer = reqwest::Url::parse(&profile.issuer)?;
+            anyhow::ensure!(
+                issuer.scheme() == "https" && issuer.origin().ascii_serialization() == profile.issuer,
+                "EXP-711 shared dispatch requires a canonical HTTPS issuer"
+            );
+        }
+        for (owner, participants) in &profile.shared_participants {
+            let legacy = profile.bindings.get(owner);
+            anyhow::ensure!(
+                (1..=16).contains(&participants.len())
+                    && participants.iter().all(|binding| {
+                        legacy.is_some_and(|configured| configured.space == binding.space)
+                            && binding.agent != *owner
+                            && vlatproto::syntax::valid_did(&binding.agent)
+                    }),
+                "Invalid EXP-711 shared participants"
             );
         }
         Ok(profile)
@@ -147,14 +172,19 @@ impl Profile {
     }
 
     pub fn schedule_cleanup(&self, app: std::sync::Arc<vlpds::xrpc::App>) -> tokio::task::JoinHandle<()> {
-        let bindings = self.bindings.clone();
+        let bindings: Vec<_> = self
+            .bindings
+            .iter()
+            .map(|(owner, binding)| (owner.clone(), binding.clone()))
+            .chain(self.shared_participants.values().flatten().map(|binding| (binding.agent.clone(), binding.clone())))
+            .collect();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                for (owner, binding) in &bindings {
-                    let result = match vlpds::xrpc::agent_chat::rotation::Rotation::new(&app, owner, binding) {
+                for (subject, binding) in &bindings {
+                    let result = match vlpds::xrpc::agent_chat::rotation::Rotation::new(&app, subject, binding) {
                         Ok(rotation) => rotation.drain_local_retirements(16).await,
                         Err(error) => Err(error),
                     };
@@ -177,7 +207,7 @@ impl Profile {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Missing preview enrollment callback"))?;
         let mut scopes = std::collections::BTreeSet::from(["atproto".to_owned()]);
-        for binding in self.bindings.values() {
+        for binding in self.bindings.values().chain(self.shared_participants.values().flatten()) {
             let scope = credentials::requested_scope(binding)
                 .ok_or_else(|| anyhow::anyhow!("Invalid scoped preview binding"))?;
             scopes.extend(scope.split_whitespace().map(str::to_owned));
@@ -199,7 +229,13 @@ impl Profile {
         self.dispatch_signer
             .as_deref()
             .map(|signer| {
-                vlpds::xrpc::agent_dispatch_route::Mount::preview_runtime(signer, &self.issuer, self.transport(origin)?)
+                use vlpds::xrpc::agent_dispatch_route::Mount;
+                let oauth = self.transport(origin)?;
+                if self.shared_participants.is_empty() {
+                    Mount::preview_runtime(signer, &self.issuer, oauth)
+                } else {
+                    Mount::shared_preview_runtime(signer, &self.issuer, oauth)
+                }
             })
             .transpose()
     }
@@ -208,6 +244,8 @@ impl Profile {
         let token = std::fs::read_to_string(&self.service_token_file)?;
         let bindings = self.bindings.clone();
         let mount = Mount::new(&self.issuer, token.trim_end(), move |owner| bindings.get(owner).cloned())?;
+        let participants = self.shared_participants.clone();
+        let mount = mount.with_participants(move |owner| participants.get(owner).cloned().unwrap_or_default());
         if let Some(client) = client {
             return Ok(mount.with_https_enrollment(client, self.transport(origin)?));
         }

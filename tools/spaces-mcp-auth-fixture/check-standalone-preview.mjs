@@ -22,7 +22,7 @@ if (local) assert.match(local.plc, /^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/);
 const directory = await mkdtemp(join(tmpdir(), "exp711-standalone-"));
 const processes = [];
 const env = { PATH: process.env.PATH, TMPDIR: directory };
-const sockets = Array.from({ length: 6 }, () => createServer());
+const sockets = Array.from({ length: 7 }, () => createServer());
 const randomSecret = () => randomBytes(32).toString("hex");
 
 async function stop(child) {
@@ -53,7 +53,7 @@ try {
   for (const socket of sockets) {
     await new Promise((resolve, reject) => socket.once("error", reject).listen(0, "127.0.0.1", resolve));
   }
-  const [pds, recovery, worker, storage, clientListener, pdsTls] = sockets.map((socket) => `127.0.0.1:${socket.address().port}`);
+  const [pds, recovery, worker, storage, clientListener, pdsTls, metrics] = sockets.map((socket) => `127.0.0.1:${socket.address().port}`);
   for (const socket of sockets) await new Promise((resolve) => socket.close(resolve));
   const issuer = `https://${worker}`;
   const serviceToken = randomSecret();
@@ -128,7 +128,7 @@ try {
     storage: { endpoint: storageOrigin, bucket, accessKeyFile, secretKeyFile },
   };
   await writeFile(profile, JSON.stringify(profileConfig), { mode: 0o600 });
-  const args = [...(local ? [] : ["--dev-mode"]), "--spaces", "--listen", pds, "--public-url", pdsOrigin,
+  const args = [...(local ? [] : ["--dev-mode"]), "--spaces", "--crawlers", "127.0.0.1:1", "--metrics-listen", metrics, "--listen", pds, "--public-url", pdsOrigin,
     "--exp711-preview-profile", profile, "--service-did", signer.aud, "--plc-mode", local ? "directory" : "unregistered", "--shards", "4", "--memory-budget-mb", "8192", "--handle-domain", "vlpds.test"];
   if (local) {
     const rotation = join(directory, "rotation-key");
@@ -178,20 +178,28 @@ try {
   assert.equal((await probe(pdsOrigin)).status, 404);
   assert.equal((await probe(`http://${recovery}`)).status, 403);
 
+  const shared = Boolean(local) && process.env.EXP711_SHARED_SMOKE === "1";
+  const agents = [];
   let browser;
   let binding = { agent: "did:web:preview-agent.invalid", space: `at:space/${did}/com.example.mcpchat/preview` };
   if (local) {
     browser = await startBrowser({ chrome, directory, pem, env, processes });
-    const provision = await fetch(privatePds + "/xrpc/vlpds.agent.provision", {
-      method: "POST", headers: { Authorization: `Bearer ${accessJwt}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ operationId: "standalone", handle: "agent.vlpds.test",
-        email: "agent@example.invalid", password: randomSecret() }),
-    });
-    assert.equal(provision.status, 200, await provision.clone().text());
-    const agent = await provision.json();
-    assert.equal(agent.status, "ready");
-    console.log("EXP711_DECLARE " + JSON.stringify({ owner: did, agent: agent.did }));
-    assert.equal((await commands.next()).value, "ok");
+    for (const index of shared ? [0, 1] : [0]) {
+      const handle = index === 0 ? "agent.vlpds.test" : "agent2.vlpds.test";
+      const agentPassword = randomSecret();
+      const method = index === 0 ? "vlpds.agent.provision" : "com.atproto.server.createAccount";
+      const provision = await fetch(privatePds + "/xrpc/" + method, {
+        method: "POST", headers: { ...(index === 0 && { Authorization: `Bearer ${accessJwt}` }), "Content-Type": "application/json" },
+        body: JSON.stringify({ ...(index === 0 && { operationId: "standalone" }), handle,
+          email: `agent${index}@example.invalid`, password: agentPassword }),
+      });
+      assert.equal(provision.status, 200, await provision.clone().text());
+      const agent = await provision.json();
+      if (index === 0) assert.equal(agent.status, "ready");
+      agents.push({ did: agent.did, handle, password: agentPassword });
+      console.log("EXP711_DECLARE " + JSON.stringify({ owner: did, agent: agent.did }));
+      assert.equal((await commands.next()).value, "ok");
+    }
     input.close();
     process.stdin.pause();
     const scope = "atproto repo:link.ident.endorsement?action=create " +
@@ -199,11 +207,13 @@ try {
     const setup = await authorizeSetup(browser, pdsOrigin, privatePds + "/exp711/spaces-callback",
       "preview.vlpds.test", password, scope,
       (url, options) => url.includes("/xrpc/") ? fetch(url.replace(pdsOrigin, privatePds), options) : fetchPds(url, options));
-    const endorsement = await setup("com.atproto.repo.createRecord", {
-      repo: did, collection: "link.ident.endorsement", rkey: agent.did,
-      record: { $type: "link.ident.endorsement", agent: agent.did }, validate: false,
-    });
-    assert.equal(endorsement.status, 200, await endorsement.clone().text());
+    for (const agent of agents) {
+      const endorsement = await setup("com.atproto.repo.createRecord", {
+        repo: did, collection: "link.ident.endorsement", rkey: agent.did,
+        record: { $type: "link.ident.endorsement", agent: agent.did }, validate: false,
+      });
+      assert.equal(endorsement.status, 200, await endorsement.clone().text());
+    }
     const created = await setup("com.atproto.space.createSpace", {
       spaceType: "com.example.mcpchat", skey: "preview", policy: { $type: "com.atproto.memberspace.policy" },
     });
@@ -211,10 +221,11 @@ try {
     const { space } = await created.json();
     assert.equal(space, binding.space);
     const member = await setup("com.atproto.memberspace.putMembers", {
-      space, members: [{ did: agent.did, read: true, write: true }],
+      space, members: agents.map(({ did }) => ({ did, read: true, write: true })),
     });
     assert.equal(member.status, 200, await member.clone().text());
-    binding = { agent: agent.did, space };
+    binding = { agent: agents[0].did, space };
+    if (shared) profileConfig.sharedParticipants = { [did]: agents.map((agent) => ({ agent: agent.did, space })) };
   }
   const config = await packagePreview({
     directory, provider, listener: worker, backend: recovery, ownerPds: pds, ownerPdsOrigin: pdsOrigin,
@@ -244,7 +255,7 @@ try {
   assert.equal(credentials.did, did);
   const owner = await probe(`http://${recovery}`, credentials.accessJwt);
   assert.equal(owner.status, 200);
-  assert.deepEqual(await owner.json(), { did, binding });
+  assert.deepEqual(await owner.json(), { did, binding, participants: profileConfig.sharedParticipants?.[did] ?? [] });
   assert.equal((await probe(`http://${recovery}`)).status, 403);
   const callback = await fetchPds(profileConfig.enrollmentRedirect + "?" + new URLSearchParams({
     iss: pdsOrigin, code: "cod-fixture.value", state: "mcp-unknown",
@@ -331,7 +342,7 @@ try {
     }
 
     const resource = issuer + "/mcp";
-    async function authorizeClient(name, enroll) {
+    async function authorizeClient(name, enroll, participant = 0) {
       const register = await fetch(oauth.registration_endpoint, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ client_name: name, redirect_uris: [redirect],
@@ -356,9 +367,10 @@ try {
       await browser.wait('document.title === "Return to Spaces preview"', "identity-only callback");
       await browser.submit('form[action$="/spaces-callback"] button');
       await browser.wait(`document.body.textContent.includes(${JSON.stringify(binding.space)})`, "Worker binding review");
-      await browser.submit('form[action="/authorize"] button');
+      await browser.submit('form[action="/authorize"] button', shared ? { participant } : {});
       if (enroll) {
-        await browser.pdsConsent(pdsOrigin, "preview.vlpds.test", password, did);
+        const subject = shared ? agents[participant] : { handle: "preview.vlpds.test", password, did };
+        await browser.pdsConsent(pdsOrigin, subject.handle, subject.password, subject.did);
         await browser.wait('document.title === "Return to Spaces preview"', "PDS callback relay page");
         await stop(workerProcess);
         workerProcess = startWorker();
@@ -412,7 +424,7 @@ try {
     assert.deepEqual(await call("spaces_chat_start", {}), { conversationId });
     const args = { conversationId, messageId: "standalone", text: "Synthetic standalone preview" };
     const sent = await call("spaces_chat_send", args);
-    assert.equal(sent.authorDid, did);
+    assert.equal(sent.authorDid, shared ? agents[0].did : did);
     assert.equal(sent.messageId, args.messageId);
     assert.match(sent.cid, /^bafy/);
     await stop(activePds);
@@ -422,7 +434,20 @@ try {
       conversationId, messages: [{ ...sent, text: args.text }],
     });
     const firstToken = token;
-    token = await authorizeClient("Standalone client B", false);
+    token = await authorizeClient("Standalone client B", shared, 1);
+    if (shared) {
+      assert.notEqual(agents[0].did, agents[1].did);
+      assert.deepEqual(await call("spaces_chat_start", {}), { conversationId });
+      const second = await call("spaces_chat_send", { ...args, messageId: "second", text: "Second agent" });
+      assert.equal(second.authorDid, agents[1].did);
+      for (const clientToken of [firstToken, token]) {
+        const current = token;
+        token = clientToken;
+        const history = await call("spaces_chat_history", { conversationId });
+        token = current;
+        assert.deepEqual(history.messages.map(({ authorDid }) => authorDid).sort(), agents.map(({ did }) => did).sort());
+      }
+    }
     assert.notEqual(token.client_id, firstToken.client_id);
     browser.close();
     // Bypass the resource-server token check with the test-only signed
@@ -469,9 +494,15 @@ try {
     }
     assert.equal(privateStatus, 401, "private PDS must deny the revoked issuer grant");
 
-    assert.deepEqual(await call("spaces_chat_history", { conversationId }), {
-      conversationId, messages: [{ ...sent, text: args.text }],
-    });
+    if (shared) {
+      const surviving = await call("spaces_chat_send", { ...args, messageId: "afterrevoke", text: "Still authorized" });
+      assert.equal(surviving.authorDid, agents[1].did);
+      console.log("Passed two HTTPS agent authors, shared history and independent grant revocation");
+    } else {
+      assert.deepEqual(await call("spaces_chat_history", { conversationId }), {
+        conversationId, messages: [{ ...sent, text: args.text }],
+      });
+    }
     console.log("Passed native preview sign-in, wrong issuer and DID rejection, and independent MCP revocation reconciled to private PDS after Worker restart");
     console.log("Passed real Chrome consent, one-time scoped callback, signed standalone HTTPS send, PDS restart, retry and history");
   }

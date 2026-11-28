@@ -461,7 +461,6 @@ try {
       assert.equal((await call("spaces_chat_send", { ...args, messageId: "repeatconsent" })).authorDid, agents[1].did);
       token = survivingToken;
     }
-    browser.close();
     // Bypass the resource-server token check with the test-only signed
     // transport to prove the PDS independently received the tombstone.
     const signerKey = await crypto.subtle.importKey("jwk", signer.jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
@@ -483,20 +482,67 @@ try {
       });
     }
     assert.equal((await signedHistory()).status, 200);
-    const revoke = await fetch(oauth.revocation_endpoint, { method: "POST", body: new URLSearchParams({
-      client_id: firstToken.client_id, token: firstToken.refresh_token, token_type_hint: "refresh_token",
-    }) });
-    assert.equal(revoke.status, 200);
+    if (shared) {
+      assert.equal((await fetch(issuer + "/grants", {
+        method: "POST", body: new URLSearchParams({ manage: "invalid", grant: "0" }),
+      })).status, 403);
+      await browser.navigate(issuer + "/grants");
+      await browser.wait('Boolean(document.querySelector("input[name=handle]"))', "grant-management sign-in");
+      await browser.submit('form[action="/grants"] button', { handle: "preview.vlpds.test" });
+      await browser.pdsConsent(pdsOrigin, "preview.vlpds.test", password, did);
+      await browser.wait('document.title === "Return to Spaces preview"', "grant-management OAuth callback");
+      await browser.submit('form[action$="/spaces-callback"] button');
+      await browser.wait('Boolean(document.querySelector("input[name=grant]"))', "owner grant list");
+      for (const [client, agent] of [[firstToken, agents[0]], [token, agents[1]]]) {
+        assert.equal(await browser.evaluate(`Array.from(document.querySelectorAll("label")).some(({textContent}) =>
+          textContent.includes(${JSON.stringify(client.client_id)}) &&
+          textContent.includes(${JSON.stringify(agent.did)}) &&
+          textContent.includes(${JSON.stringify(binding.space)}))`), true);
+      }
+      const selection = await browser.evaluate(`(() => {
+        const rows = Array.from(document.querySelectorAll("input[name=grant]"));
+        const row = rows.find((input) => input.closest("label").textContent.includes(${JSON.stringify(firstToken.client_id)}));
+        row.checked = true;
+        return Object.fromEntries(new FormData(row.form));
+      })()`);
+      await browser.submit('form[action="/grants"] button');
+      await browser.wait('document.body.textContent.includes("Grant revoked.")', "owner exact-grant revocation");
+      assert.equal((await fetch(issuer + "/grants", {
+        method: "POST", headers: { Origin: issuer }, body: new URLSearchParams(selection),
+      })).status, 400);
+    } else {
+      const revoke = await fetch(oauth.revocation_endpoint, { method: "POST", body: new URLSearchParams({
+        client_id: firstToken.client_id, token: firstToken.refresh_token, token_type_hint: "refresh_token",
+      }) });
+      assert.equal(revoke.status, 200);
+    }
+    browser.close();
     await stop(workerProcess);
     workerProcess = startWorker();
     await ready(workerProcess, metadataPath);
-    const denied = await fetch(resource, { method: "POST", headers: {
-      Authorization: `Bearer ${firstToken.access_token}`, "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18",
-    }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "spaces_chat_history", arguments: { conversationId } } }),
-    });
-    assert.equal(denied.status, 401);
+    for (const [name, toolArguments] of [
+      ["spaces_chat_history", { conversationId }],
+      ["spaces_chat_send", { ...args, messageId: "revokedwrite" }],
+    ]) {
+      const denied = await fetch(resource, { method: "POST", headers: {
+        Authorization: `Bearer ${firstToken.access_token}`, "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18",
+      }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name, arguments: toolArguments } }),
+      });
+      assert.equal(denied.status, 401);
+      await denied.body?.cancel();
+    }
+    if (shared) {
+      const deniedRefresh = await fetch(oauth.token_endpoint, { method: "POST", body: new URLSearchParams({
+        client_id: firstToken.client_id, grant_type: "refresh_token", refresh_token: firstToken.refresh_token, resource,
+      }) });
+      assert.equal(deniedRefresh.status, 400);
+      assert.equal((await deniedRefresh.json()).error, "invalid_grant");
+      const history = await call("spaces_chat_history", { conversationId });
+      assert.ok(history.messages.some(({ authorDid }) => authorDid === agents[0].did));
+      assert.ok(history.messages.some(({ authorDid }) => authorDid === agents[1].did));
+    }
     let privateStatus;
     for (let attempt = 0; attempt < 30 && privateStatus !== 401; attempt++) {
       const response = await signedHistory();

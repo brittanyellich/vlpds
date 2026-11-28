@@ -45,3 +45,33 @@ test('workflow is manual only and exposes only the approved config secret to pro
  const secrets=[...w.matchAll(/secrets\.([A-Z_]+)/g)].map(m=>m[1]);assert.deepEqual(secrets,['VLPDS_CLOUDFLARE_CONFIG_JSON']);
  assert.ok(!/CLOUDFLARE_API_TOKEN|DEPLOY_TOKEN|npm |wrangler|deployments:|actions: write/.test(w));assert.match(w,/github.run_attempt == 1/);assert.match(w,/persist-credentials: false/);assert.match(w,/REVIEWED_HEAD:/);
 });
+
+test('explicit workflow OFF mapping fills only absent keys and refuses conflicts',async()=>{
+ const {effectiveOffConfig}=await import('../scripts/off-config-gates.mjs');
+ const {prepareOffStageConfig}=await import('../scripts/off-staging-plan.mjs');
+ const mapping={AGENT_A2A_ENABLED:'false',AGENT_A2A_RUNTIME:'native-profile-v1'};
+ const original={name:'crate-pds',account_id:'a'.repeat(32),main:'src/index.ts',vars:{ENABLED:'true',PUBLIC_HOST:'pds.crate.social',HANDLE_DOMAIN:'crate.social',S3_BUCKET:'crate-pds',S3_PREFIX:'crate',ADMIN_HOST:'admin.crate.social',OPERATOR_SSH_PUBLIC_KEY:'synthetic-public-key'},containers:[{class_name:'Pds',scheduling_policy:'durable_object',images:{pds:{image:'synthetic-original'}}}],durable_objects:{bindings:[{name:'PDS',class_name:'Pds'}]},routes:[{pattern:'admin.crate.social/*'}]};
+ const bytes=JSON.stringify(original),snapshot=structuredClone(original);
+ const effective=JSON.parse(effectiveOffConfig(bytes,mapping));
+ assert.deepEqual(original,snapshot);assert.deepEqual(effective,{...original,vars:{...original.vars,...mapping}});
+ for(const vars of [{},{AGENT_A2A_ENABLED:'false'},{...mapping}]){
+  const input=JSON.stringify({...original,vars:{...original.vars,...vars}});
+  assert.equal(projectOffConfig(input,mapping).result,'passed');
+  const stage=prepareOffStageConfig({DEPLOY_CONFIG:input,...mapping,CLOUDFLARE_ACCOUNT_ID:'a'.repeat(32),CLOUDFLARE_API_TOKEN:'synthetic',DEPLOY_TOKEN:'a'.repeat(64)});
+  assert.deepEqual(stage.vars,effective.vars);assert.deepEqual(stage.routes,original.routes);
+ }
+ for(const vars of [{AGENT_A2A_ENABLED:'true'},{AGENT_A2A_ENABLED:false},{AGENT_A2A_RUNTIME:'other'},{AGENT_A2A_REQUIRE_OWNER_CONSENT:'false'},{AGENT_A2A_UNKNOWN:'synthetic'}]){
+  const input=JSON.stringify({...original,vars:{...original.vars,...vars}});
+  assert.equal(projectOffConfig(input,mapping).result,'refused');
+  assert.throws(()=>prepareOffStageConfig({DEPLOY_CONFIG:input,...mapping}));
+ }
+ for(const patch of [{AGENT_A2A_ENABLED:''},{AGENT_A2A_ENABLED:true},{AGENT_A2A_RUNTIME:''},{AGENT_A2A_RUNTIME:undefined},{AGENT_A2A_ENABLED:undefined}])assert.equal(projectOffConfig(bytes,{...mapping,...patch}).result,'refused');
+ for(const config of [null,[],{vars:[]},{vars:null},{...original,keep_vars:true}])assert.equal(projectOffConfig(JSON.stringify(config),mapping).result,'refused');
+ const drift={...original,vars:{...original.vars,PUBLIC_HOST:'other.example.test'}};
+ assert.equal(projectOffConfig(JSON.stringify(drift),mapping).result,'passed'); // config projection never attests deployment readiness
+ assert.throws(()=>prepareOffStageConfig({DEPLOY_CONFIG:JSON.stringify(drift),...mapping,CLOUDFLARE_ACCOUNT_ID:'a'.repeat(32),CLOUDFLARE_API_TOKEN:'synthetic',DEPLOY_TOKEN:'a'.repeat(64)}));
+ for(const file of ['cloudflare-off-config-projection.yml','cloudflare-off-staging.yml']){
+  const workflow=readFileSync(new URL(`../../../.github/workflows/${file}`,import.meta.url),'utf8');
+  for(const key of Object.keys(mapping))assert.equal(workflow.split(`${key}: \u0024{{ vars.${key} }}`).length-1,1);
+ }
+});

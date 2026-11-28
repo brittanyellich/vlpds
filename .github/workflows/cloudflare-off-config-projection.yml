@@ -28,6 +28,8 @@ jobs:
         env:
           REVIEWED_HEAD: ${{ inputs.reviewed_head }}
           DEPLOY_CONFIG: ${{ secrets.VLPDS_CLOUDFLARE_CONFIG_JSON }}
+          AGENT_A2A_ENABLED: ${{ vars.AGENT_A2A_ENABLED }}
+          AGENT_A2A_RUNTIME: ${{ vars.AGENT_A2A_RUNTIME }}
         run: node deploy/cloudflare/scripts/off-config-projection.mjs
       - name: Retain one bounded value-free receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

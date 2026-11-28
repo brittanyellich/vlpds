@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {projectOffConfig,offConfigReceipt} from '../scripts/off-config-projection.mjs';
 import {checkProtectedOffConfig,OFF_CONFIG_CATEGORIES} from '../scripts/off-config-gates.mjs';
 import {OFF_STAGE_CATEGORIES} from '../scripts/off-staging-transport.mjs';
-const clean=()=>({vars:{AGENT_A2A_ENABLED:'false',AGENT_A2A_RUNTIME:'native-profile-v1'}});
+const clean=()=>({account_id:'a'.repeat(32),compatibility_date:'2026-11-05',compatibility_flags:['nodejs_compat'],workers_dev:false,preview_urls:false,containers:[{class_name:'Pds',scheduling_policy:'durable_object',images:{pds:{image:'synthetic'}}}],routes:['pds.crate.social/*','admin.crate.social/*','*.crate.social/.well-known/atproto-did'].map(pattern=>({pattern,zone_name:'crate.social'})),durable_objects:{bindings:[{name:'PDS',class_name:'Pds'}]},migrations:[{tag:'v1',new_sqlite_classes:['Pds']}],vars:{AGENT_A2A_ENABLED:'false',AGENT_A2A_RUNTIME:'native-profile-v1'}});
 const environment=()=>({GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:'brittanyellich/vlpds',GITHUB_REF:'refs/heads/main',GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_WORKFLOW:'Project protected OFF config (read only)',GITHUB_RUN_ATTEMPT:'1',GITHUB_SHA:'a'.repeat(40),REVIEWED_HEAD:'a'.repeat(40),GITHUB_RUN_ID:'123456',DEPLOY_CONFIG:JSON.stringify(clean())});
 test('projection uses exact shared gates and emits fixed labels without values',()=>{
  const cases=[['SECRET/not-json','protected-json'],[JSON.stringify({...clean(),keep_vars:true}),'protected-variable-policy'],[JSON.stringify({vars:{SECRET:'never-output'}}),'protected-agent-off-keys'],[JSON.stringify({vars:{AGENT_A2A_ENABLED:false,AGENT_A2A_RUNTIME:'native-profile-v1'}}),'protected-agent-off-enabled'],[JSON.stringify({vars:{AGENT_A2A_ENABLED:'false',AGENT_A2A_RUNTIME:'SECRET'}}),'protected-agent-off-runtime'],[JSON.stringify(clean()),null]];
@@ -21,12 +21,12 @@ test('projection uses exact shared gates and emits fixed labels without values',
  for(const category of OFF_CONFIG_CATEGORIES)assert.ok(OFF_STAGE_CATEGORIES.includes(category));
 });
 test('receipt is exact context bound and never grants stage readiness',()=>{
- const e=environment(),r=offConfigReceipt(e);assert.equal(r.result,'passed');assert.equal(r.readOnly,true);assert.equal(r.readyForStage,false);assert.equal(r.head,e.GITHUB_SHA);
+ const e=environment(),r=offConfigReceipt(e);assert.equal(r.version,2);assert.equal(r.scope,'protected-off-config-and-deployment-shape');assert.equal(r.result,'passed');assert.equal(r.readOnly,true);assert.equal(r.readyForStage,false);assert.equal(r.head,e.GITHUB_SHA);
  for(const patch of [{GITHUB_ACTIONS:'false'},{GITHUB_REPOSITORY:'other/repo'},{GITHUB_REF:'refs/heads/other'},{GITHUB_EVENT_NAME:'push'},{GITHUB_WORKFLOW:'other'},{GITHUB_RUN_ATTEMPT:'2'},{REVIEWED_HEAD:'b'.repeat(40)},{GITHUB_SHA:'SECRET'},{GITHUB_RUN_ID:'0'}])assert.throws(()=>offConfigReceipt({...e,...patch}),/^Error: OFF config projection refused$/);
 });
 test('pure diagnostic has no provider imports or network/subprocess activity',()=>{
  const source=readFileSync(new URL('../scripts/off-config-projection.mjs',import.meta.url),'utf8');
- const imports=[...source.matchAll(/from '([^']+)'/g)].map(m=>m[1]);assert.deepEqual(imports,['node:fs','node:path','node:url','./off-config-gates.mjs']);
+ const imports=[...source.matchAll(/from '([^']+)'/g)].map(m=>m[1]);assert.deepEqual(imports,['node:fs','node:path','node:url','./off-config-gates.mjs','./off-config-shape.mjs']);
  const shared=readFileSync(new URL('../scripts/off-config-gates.mjs',import.meta.url),'utf8');assert.ok(!shared.includes('import '));
  const original=globalThis.fetch;let calls=0;globalThis.fetch=()=>{calls++;throw new Error('network prohibited');};try{offConfigReceipt(environment());assert.equal(calls,0);}finally{globalThis.fetch=original;}
 });
@@ -50,7 +50,7 @@ test('explicit workflow OFF mapping fills only absent keys and refuses conflicts
  const {effectiveOffConfig}=await import('../scripts/off-config-gates.mjs');
  const {prepareOffStageConfig}=await import('../scripts/off-staging-plan.mjs');
  const mapping={AGENT_A2A_ENABLED:'false',AGENT_A2A_RUNTIME:'native-profile-v1'};
- const original={name:'crate-pds',account_id:'a'.repeat(32),main:'src/index.ts',vars:{ENABLED:'true',PUBLIC_HOST:'pds.crate.social',HANDLE_DOMAIN:'crate.social',S3_BUCKET:'crate-pds',S3_PREFIX:'crate',ADMIN_HOST:'admin.crate.social',OPERATOR_SSH_PUBLIC_KEY:'synthetic-public-key'},containers:[{class_name:'Pds',scheduling_policy:'durable_object',images:{pds:{image:'synthetic-original'}}}],durable_objects:{bindings:[{name:'PDS',class_name:'Pds'}]},routes:[{pattern:'admin.crate.social/*'}]};
+ const original={...clean(),name:'crate-pds',account_id:'a'.repeat(32),main:'src/index.ts',vars:{ENABLED:'true',PUBLIC_HOST:'pds.crate.social',HANDLE_DOMAIN:'crate.social',S3_BUCKET:'crate-pds',S3_PREFIX:'crate',ADMIN_HOST:'admin.crate.social',OPERATOR_SSH_PUBLIC_KEY:'synthetic-public-key'},containers:[{class_name:'Pds',scheduling_policy:'durable_object',images:{pds:{image:'synthetic-original'}}}],durable_objects:{bindings:[{name:'PDS',class_name:'Pds'}]},routes:clean().routes};
  const bytes=JSON.stringify(original),snapshot=structuredClone(original);
  const effective=JSON.parse(effectiveOffConfig(bytes,mapping));
  assert.deepEqual(original,snapshot);assert.deepEqual(effective,{...original,vars:{...original.vars,...mapping}});

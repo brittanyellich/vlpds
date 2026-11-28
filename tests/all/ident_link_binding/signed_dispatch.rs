@@ -192,6 +192,91 @@ impl Bridge {
         response.error_for_status().unwrap().json::<J>().await.unwrap()["result"]["structuredContent"].clone()
     }
 
+    pub(super) async fn check_agent_authorship(
+        &self,
+        s: &TestServer,
+        srv: &oauth::Srv,
+        owner: &Account,
+        agent: &Account,
+    ) {
+        use tower::ServiceExt;
+        use vlpds::xrpc::agent_chat::{credentials, runtime, SessionScope, HISTORY, SEND, START};
+
+        let binding = owner_session(s, owner, agent, "agentauthored").await.binding();
+        let scope = credentials::requested_scope(&binding).unwrap();
+        let key = oauth::DpopKey::new();
+        let flow = oauth::Flow::loopback(&scope, &key);
+        let owner_grant = oauth::grant(srv, &mut oauth::Browser::default(), &flow, owner).await;
+        let enroll = async |tokens: &oauth::Tokens| {
+            credentials::enroll_agent(
+                &s.app,
+                &owner.did,
+                &binding,
+                &flow.client_id,
+                &key.private_bytes(),
+                tokens.refresh.as_deref().unwrap(),
+            )
+            .await
+        };
+        assert!(enroll(&owner_grant).await.is_err());
+        let agent_grant = oauth::grant(srv, &mut oauth::Browser::default(), &flow, agent).await;
+        assert!(enroll(&agent_grant).await.unwrap_or_else(|e| panic!("{}", e.message)));
+        let id = "agent-authored";
+        let owner_auth = owner_credentials(s, owner).await;
+        approve(&s.app, &owner_auth, grant(owner, id), binding).await.unwrap_or_else(|e| panic!("{}", e.message));
+
+        let app = s.app.clone();
+        let listener = s.url.clone();
+        let open = move |scope: SessionScope| {
+            let (app, listener) = (app.clone(), listener.clone());
+            async move { runtime::Session::open_agent(&app, scope, &listener).await }
+        };
+        let router = Mount::chat(&self.signer, ISSUER, RESOURCE, open).unwrap().routes(s.app.clone());
+        let call = |name: &str, arguments: J| {
+            let body = serde_json::to_vec(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+            )
+            .unwrap();
+            let mut claims = self.claims(owner, id);
+            claims["body_sha256"] = json!(hex::encode(Sha256::digest(&body)));
+            let token = Self::sign(&self.key, &claims);
+            let req = axum::extract::Request::builder()
+                .uri(format!("/xrpc/{METHOD}"))
+                .method("POST")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            router.clone().oneshot(req)
+        };
+        async fn receipt(response: axum::response::Response) -> J {
+            assert_eq!(response.status(), 200);
+            let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+            serde_json::from_slice::<J>(&body).unwrap()["result"]["structuredContent"].clone()
+        }
+        assert_eq!(receipt(call(START, json!({})).await.unwrap()).await["conversationId"], "agentauthored");
+        let message =
+            json!({"conversationId": "agentauthored", "messageId": "first", "text": "Agent-authored message"});
+        let mut impersonation = message.clone();
+        impersonation["authorDid"] = json!(owner.did);
+        assert_eq!(receipt(call(SEND, impersonation).await.unwrap()).await["code"], "invalid_arguments");
+        let sent = receipt(call(SEND, message.clone()).await.unwrap()).await;
+        assert_eq!(sent["authorDid"], agent.did);
+        assert_eq!(receipt(call(SEND, message).await.unwrap()).await, sent);
+        let history = json!({"conversationId": "agentauthored"});
+        let page = receipt(call(HISTORY, history.clone()).await.unwrap()).await;
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["authorDid"], agent.did);
+        assert_eq!(messages[0]["cid"], sent["cid"]);
+
+        let session_id =
+            vlpds::oauth::store::parse_refresh_token(agent_grant.refresh.as_deref().unwrap()).unwrap().session_id;
+        let (status, _) =
+            srv.bearer(&agent.jwt, "vlpds.oauth.revokeSession", true, Some(json!({"id": session_id}))).await;
+        assert_eq!(status, 200);
+        assert_eq!(call(HISTORY, history).await.unwrap().status(), 403);
+    }
+
     pub(super) async fn check_chat(&self, s: &TestServer, pairs: [(&Account, &Account); 2]) {
         use vlpds::xrpc::agent_chat::{HISTORY, SEND, START};
 
@@ -239,6 +324,124 @@ impl Bridge {
         });
         let receipt = Self::chat_result(self.chat_call(bob, "chat-bob", SEND, before_restart).await).await;
         assert_eq!(receipt["authorDid"], bob.did);
+    }
+
+    pub(super) async fn check_shared_chat(
+        &mut self,
+        s: &TestServer,
+        srv: &oauth::Srv,
+        owner: &Account,
+        muse: &Account,
+        duet: &Account,
+    ) {
+        use crate::common::spaces::SpaceClient;
+        use vlpds::xrpc::agent_chat::{credentials, oauth_client::LoopbackOAuth, HISTORY, SEND, START};
+        use vlpds::xrpc::agent_dispatch::approve_participant;
+
+        let binding = owner_session(s, owner, muse, "sharedagents").await.binding();
+        let other = Binding { agent: duet.did.clone(), space: binding.space.clone() };
+        let owner_auth = owner_credentials(s, owner).await;
+        assert!(approve_participant(&s.app, &owner_auth, grant(owner, "duet"), other.clone()).await.is_err());
+        let manager = SpaceClient::for_account(
+            s,
+            &owner.did,
+            &owner.handle,
+            &owner.jwt,
+            &format!("space:com.example.mcpchat?skey=sharedagents&collection={}&manage=update", credentials::MESSAGE),
+        )
+        .await;
+        manager
+            .post(
+                "com.atproto.memberspace.putMembers",
+                json!({
+                    "space": binding.space, "members": [{"did": duet.did, "read": true, "write": true}]
+                }),
+            )
+            .await
+            .ok();
+
+        for (id, account, binding) in [("muse", muse, &binding), ("duet", duet, &other)] {
+            assert!(approve(&s.app, &owner_auth, grant(owner, id), binding.clone()).await.is_err());
+            approve_participant(&s.app, &owner_auth, grant(owner, id), binding.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            let scope = credentials::requested_scope(binding).unwrap();
+            let key = DpopKey::new();
+            let flow = Flow::loopback(&scope, &key);
+            let tokens = oauth::grant(srv, &mut Browser::default(), &flow, account).await;
+            assert!(credentials::enroll_agent(
+                &s.app,
+                &owner.did,
+                binding,
+                &flow.client_id,
+                &key.private_bytes(),
+                tokens.refresh.as_deref().unwrap()
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message)));
+        }
+
+        // An unlisted repository may contain the same collection in this
+        // Space, but the MCP history is limited to the two approved grants.
+        let owner_scope = credentials::requested_scope(&binding).unwrap();
+        let owner_writer = SpaceClient::for_account(s, &owner.did, &owner.handle, &owner.jwt, &owner_scope).await;
+        owner_writer
+            .create_record(
+                &binding.space,
+                credentials::MESSAGE,
+                Some("outside"),
+                json!({"$type": credentials::MESSAGE, "text": "outside the participant roster"}),
+            )
+            .await
+            .ok();
+
+        let oauth = LoopbackOAuth::with_listener(&s.app.public_url, &s.url).unwrap();
+        let mount =
+            Mount::shared_runtime(&self.signer, ISSUER, RESOURCE, oauth, vec!["muse".into(), "duet".into()]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.url = format!("http://{}/xrpc/{METHOD}", listener.local_addr().unwrap());
+        let router = mount.routes(s.app.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let history = json!({"conversationId": "sharedagents"});
+        assert_eq!(self.chat_call(owner, "unapproved", HISTORY, history.clone()).await.status(), 401);
+        let mut receipts = Vec::new();
+        for (id, author, peer) in [("muse", muse, duet), ("duet", duet, muse)] {
+            let started = Self::chat_result(self.chat_call(owner, id, START, json!({})).await).await;
+            assert_eq!(started, history);
+            assert_eq!(Self::chat_result(self.chat_call(owner, id, START, json!({})).await).await, started);
+            let message = json!({"conversationId": "sharedagents", "messageId": "first", "text": format!("From {id}")});
+            let mut forged = message.clone();
+            forged["authorDid"] = json!(peer.did);
+            let denied = Self::chat_result(self.chat_call(owner, id, SEND, forged).await).await;
+            assert_eq!(denied["code"], "invalid_arguments");
+            let sent = Self::chat_result(self.chat_call(owner, id, SEND, message.clone()).await).await;
+            assert_eq!(sent["authorDid"], author.did);
+            assert_eq!(Self::chat_result(self.chat_call(owner, id, SEND, message).await).await, sent);
+            receipts.push(sent);
+        }
+        for id in ["muse", "duet"] {
+            let page = Self::chat_result(self.chat_call(owner, id, HISTORY, history.clone()).await).await;
+            let messages = page["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2);
+            assert!(receipts.iter().all(|sent| messages
+                .iter()
+                .any(|record| { record["authorDid"] == sent["authorDid"] && record["cid"] == sent["cid"] })));
+        }
+
+        revoke(&s.app, &owner_auth, grant(owner, "muse")).await.unwrap_or_else(|e| panic!("{}", e.message));
+        assert_ne!(muse.did, duet.did);
+        assert_eq!(self.chat_call(owner, "muse", HISTORY, history.clone()).await.status(), 401);
+        let denied = json!({"conversationId": "sharedagents", "messageId": "blocked", "text": "Revoked grant"});
+        assert_eq!(self.chat_call(owner, "muse", SEND, denied).await.status(), 401);
+        let reply = json!({"conversationId": "sharedagents", "messageId": "second", "text": "Duet stays active"});
+        let sent = Self::chat_result(self.chat_call(owner, "duet", SEND, reply).await).await;
+        assert_eq!(sent["authorDid"], duet.did);
+        let page = Self::chat_result(self.chat_call(owner, "duet", HISTORY, history).await).await;
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|record| record["authorDid"] == duet.did));
+        server.abort();
     }
 
     pub(super) async fn connect(&mut self, s: &TestServer) {

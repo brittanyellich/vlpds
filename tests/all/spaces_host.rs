@@ -609,6 +609,130 @@ async fn owner_writes_need_the_space() {
     assert_eq!(r.ok()["repos"][0]["repo"], json!(owner.did), "{:?}", r.json);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_agents_share_private_space_history() {
+    let s = spawn().await;
+    let owner = SpaceClient::new(&s, "chat-owner", OWNER).await;
+    let space = create(&owner, "agent-chat", ms(json!({}))).await.ok()["space"].as_str().unwrap().to_string();
+    let scope = format!(
+        "space:{TYPE}?authority={}&skey=agent-chat&collection={COLL}&action=read&action=create&action=update&action=delete",
+        owner.did
+    );
+    let muse = SpaceClient::new(&s, "fixture-muse", &scope).await;
+    let duet = SpaceClient::new(&s, "fixture-duet", &scope).await;
+    assert_ne!(muse.did, duet.did);
+    let other_space = create(&owner, "outside-grant", ms(json!({}))).await.ok()["space"].as_str().unwrap().to_string();
+    for agent in [&muse, &duet] {
+        assert_ne!(agent.did, owner.did);
+        agent.try_credential_at(&s.url, &space, None).await.err(400, "SpaceNotFound");
+        put_member(&owner, &space, &agent.did, true, true).await.ok();
+        owner
+            .post(
+                "com.atproto.space.createRecord",
+                json!({"space": space, "repo": agent.did, "collection": COLL, "rkey": "owner", "record": rec("owner")}),
+            )
+            .await
+            .err(403, "Forbidden");
+        put_member(&owner, &other_space, &agent.did, true, true).await.ok();
+        agent
+            .create_record(&other_space, COLL, Some("outside"), rec("outside grant"))
+            .await
+            .err(403, "ScopeMissingError");
+    }
+
+    let muse_uri = format!("{space}/{}/{COLL}/hello", muse.did);
+    let duet_uri = format!("{space}/{}/{COLL}/reply", duet.did);
+    let hello = muse.create_record(&space, COLL, Some("hello"), rec("Hello from Muse")).await.ok();
+    assert_eq!(hello["uri"], muse_uri);
+
+    let duet_cred = duet.credential(&space).await;
+    let muse_query = [("space", space.as_str()), ("repo", muse.did.as_str()), ("collection", COLL)];
+    let duet_query = [("space", space.as_str()), ("repo", duet.did.as_str()), ("collection", COLL)];
+    let page = duet.signed_get(&s.url, "com.atproto.space.listRecords", &muse_query, &duet_cred, &muse.did).await.ok();
+    assert_eq!(page["records"][0]["rkey"], "hello");
+    assert_eq!(page["records"][0]["cid"], hello["cid"]);
+    assert_eq!(page["records"][0]["value"]["text"], "Hello from Muse");
+
+    let reply = duet.create_record(&space, COLL, Some("reply"), rec("Reply from Duet")).await.ok();
+    assert_eq!(reply["uri"], duet_uri);
+
+    for (agent, other, rkey) in [(&muse, &duet, "reply"), (&duet, &muse, "hello")] {
+        agent
+            .post(
+                "com.atproto.space.putRecord",
+                json!({"space": space, "repo": other.did, "collection": COLL, "rkey": rkey, "record": rec("overwrite")}),
+            )
+            .await
+            .err(403, "Forbidden");
+        agent
+            .post(
+                "com.atproto.space.deleteRecord",
+                json!({"space": space, "repo": other.did, "collection": COLL, "rkey": rkey}),
+            )
+            .await
+            .err(403, "Forbidden");
+    }
+
+    // Discover both author repositories through the Space, then read each with the reader's own credential.
+    for agent in [&muse, &duet] {
+        let cred = agent.credential(&space).await;
+        assert!(
+            eventually(Duration::from_secs(10), || async {
+                let page = agent
+                    .signed_get(&s.url, "com.atproto.space.listWriters", &[("space", &space)], &cred, &owner.did)
+                    .await
+                    .ok();
+                let repos = writes(page["repos"].as_array().unwrap());
+                repos.len() == 2
+                    && [&muse.did, &duet.did].iter().all(|did| repos.iter().any(|r| r["repo"] == did.as_str()))
+            })
+            .await
+        );
+        for (writer, query, rkey, created, value) in [
+            (&muse, &muse_query, "hello", &hello, "Hello from Muse"),
+            (&duet, &duet_query, "reply", &reply, "Reply from Duet"),
+        ] {
+            let page = agent.signed_get(&s.url, "com.atproto.space.listRecords", query, &cred, &writer.did).await.ok();
+            let records = page["records"].as_array().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["rkey"], rkey);
+            assert_eq!(records[0]["cid"], created["cid"]);
+            assert_eq!(records[0]["value"]["text"], value);
+        }
+    }
+
+    owner.post("com.atproto.memberspace.removeMembers", json!({"space": space, "dids": [muse.did]})).await.ok();
+    muse.try_credential_at(&s.url, &space, None).await.err(400, "SpaceNotFound");
+    let (status, sessions) = muse.srv.bearer(&muse.session_jwt, "vlpds.oauth.listSessions", false, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    let (status, _) = muse
+        .srv
+        .bearer(
+            &muse.session_jwt,
+            "vlpds.oauth.revokeSession",
+            true,
+            Some(json!({"id": sessions["sessions"][0]["id"]})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    muse.create_record(&space, COLL, Some("revoked"), rec("revoked")).await.err_status(401);
+
+    let duet_cred = duet.credential(&space).await;
+    duet.create_record(&space, COLL, Some("still-active"), rec("Duet stays active")).await.ok();
+    let page = duet.signed_get(&s.url, "com.atproto.space.listRecords", &duet_query, &duet_cred, &duet.did).await.ok();
+    assert_eq!(page["records"].as_array().unwrap().len(), 2);
+    let page = duet
+        .signed_get(&s.url, "com.atproto.space.listWriters", &[("space", &space)], &duet_cred, &owner.did)
+        .await
+        .ok();
+    let repos = page["repos"].as_array().unwrap();
+    let active = writes(repos);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["repo"], duet.did);
+    assert!(repos.iter().any(|r| r["$type"] == "com.atproto.space.defs#repoRemoved" && r["repo"] == muse.did));
+}
+
 /// Two vlpds on separate stores sharing a PLC directory.
 async fn pair(plc: &vlpds::plc::mock::MockPlc) -> (TestServer, TestServer) {
     let spawn = || {

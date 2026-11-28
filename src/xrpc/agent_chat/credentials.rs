@@ -7,7 +7,7 @@ use super::{
 use crate::oauth::{jose, store, util};
 use crate::secrets::Purpose;
 use crate::xrpc::{
-    agent_dispatch::{verify_binding, Binding},
+    agent_dispatch::{verify_binding, verify_participant, Binding},
     App, XResult, XrpcError,
 };
 use p256::ecdsa::SigningKey;
@@ -81,9 +81,34 @@ pub(crate) async fn enroll(
     refresh: &str,
 ) -> XResult<bool> {
     verify_binding(app, owner, binding).await?;
+    enroll_subject(app, binding, client, key, refresh, owner).await
+}
+
+/// Import an agent's own grant from a trusted local preview provider. The
+/// Space owner and the OAuth subject are independently verified.
+pub async fn enroll_agent(
+    app: &App,
+    owner: &str,
+    binding: &Binding,
+    client: &str,
+    key: &[u8],
+    refresh: &str,
+) -> XResult<bool> {
+    verify_participant(app, owner, binding).await?;
+    enroll_subject(app, binding, client, key, refresh, &binding.agent).await
+}
+
+async fn enroll_subject(
+    app: &App,
+    binding: &Binding,
+    client: &str,
+    key: &[u8],
+    refresh: &str,
+    author: &str,
+) -> XResult<bool> {
     let expected = requested_scope(binding).ok_or_else(denied)?;
-    let parsed = store::parse_refresh_token(refresh).filter(|token| token.did == owner).ok_or_else(denied)?;
-    let grant = store::get_session(app, owner, &parsed.session_id).await.map_err(|_| denied())?.ok_or_else(denied)?;
+    let parsed = store::parse_refresh_token(refresh).filter(|token| token.did == author).ok_or_else(denied)?;
+    let grant = store::get_session(app, author, &parsed.session_id).await.map_err(|_| denied())?.ok_or_else(denied)?;
     let signing_key = SigningKey::from_slice(key).map_err(|_| denied())?;
     let jkt = jose::jwk_thumbprint(&jose::key_to_jwk(signing_key.verifying_key())).map_err(|_| denied())?;
     let refresh_key = util::derive_secret(&app.config.jwt_secret, "refresh-token");
@@ -97,14 +122,14 @@ pub(crate) async fn enroll(
     {
         return Err(denied());
     }
-    let sealed = seal(app, owner, binding, key, refresh).await?;
-    let rotation = Rotation::new(app, owner, binding)?;
+    let sealed = seal(app, author, binding, key, refresh).await?;
+    let rotation = Rotation::new(app, author, binding)?;
     let next = Grant { issuer: app.config.public_url.clone(), client: grant.client_id, id: grant.id };
     if let Some(blocked) = rotation.blocked().await? {
         return Ok(rotation.replace_after_consent(blocked, next, sealed).await?.is_some());
     }
     if let Some(ready) = rotation.ready_for_replacement().await? {
-        if live_grant(app, owner, ready.grant(), &expected).await? {
+        if live_grant(app, author, ready.grant(), &expected).await? {
             return Ok(false);
         }
         return Ok(rotation.replace_after_consent(ready, next, sealed).await?.is_some());
@@ -142,30 +167,42 @@ pub async fn refresh(
     scope: &SessionScope,
     client: &super::oauth_client::LoopbackOAuth,
 ) -> XResult<(Zeroizing<[u8; 32]>, super::oauth_client::Tokens)> {
-    let owner = scope.owner();
+    refresh_subject(app, scope, client, scope.owner()).await
+}
+
+pub(super) async fn refresh_subject(
+    app: &App,
+    scope: &SessionScope,
+    client: &super::oauth_client::LoopbackOAuth,
+    author: &str,
+) -> XResult<(Zeroizing<[u8; 32]>, super::oauth_client::Tokens)> {
     let binding = scope.binding();
     if client.origin() != app.public_url {
         return Err(denied());
     }
-    let rotation = Rotation::new(app, owner, binding)?;
+    let rotation = Rotation::new(app, author, binding)?;
     let claim = rotation.claim().await?.ok_or_else(denied)?;
-    let (key, old_refresh) = open(app, owner, binding, &claim.envelope).await?;
+    let (key, old_refresh) = open(app, author, binding, &claim.envelope).await?;
+    let old = store::parse_refresh_token(&old_refresh).ok_or_else(denied)?;
     let signing_key = SigningKey::from_slice(key.as_slice()).map_err(|_| denied())?;
-    if claim.grant().issuer != app.public_url || !configured_client(app, &claim.grant().client) {
+    if old.did != author
+        || old.session_id != claim.grant().id
+        || claim.grant().issuer != app.public_url
+        || !configured_client(app, &claim.grant().client)
+    {
         return Err(denied());
     }
     let tokens = client.refresh(&signing_key, &claim.grant().client, &old_refresh).await.ok_or_else(denied)?;
-    let old = store::parse_refresh_token(&old_refresh).ok_or_else(denied)?;
     let next = store::parse_refresh_token(&tokens.refresh).ok_or_else(denied)?;
     let expected = requested_scope(binding).ok_or_else(denied)?;
-    if next.did != owner
+    if next.did != author
         || next.session_id != claim.grant().id
         || old.generation.checked_add(1) != Some(next.generation)
         || !scope_matches(&tokens.scope, &expected)
     {
         return Err(denied());
     }
-    let sealed = seal(app, owner, binding, key.as_slice(), &tokens.refresh).await?;
+    let sealed = seal(app, author, binding, key.as_slice(), &tokens.refresh).await?;
     if !rotation.complete(claim, sealed).await? {
         return Err(denied());
     }

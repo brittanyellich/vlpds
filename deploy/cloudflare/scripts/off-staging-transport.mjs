@@ -5,6 +5,7 @@ import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {isDeepStrictEqual} from 'node:util';
+import {validateDeploymentShape,CONFIG_SHAPE_CATEGORIES} from './off-config-shape.mjs';
 import {PilotProvider,ProviderPending,CARD_PATH,checkBindings} from './pilot-provider.mjs';
 import {OFF_STAGE as P,offImage,prepareOffStage,qualifyOffTransition,validateOffSnapshot} from './off-staging-plan.mjs';
 import {createOffJournal} from './off-staging-journal.mjs';
@@ -14,7 +15,7 @@ const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const PUBLIC='https://pds.crate.social',ADMIN='https://admin.crate.social';
 const TREE='a5578cb57829d36f4f2c0bb7f1b507af8783a023';
 // Receipt diagnostics are a closed vocabulary, never error messages or values.
-export const OFF_STAGE_CATEGORIES=Object.freeze(['execution-context','source-evidence','private-workspace','journal-setup','provider-setup','transition-authority','provider-metadata','runtime-status','container-map','public-health','public-ui','public-card','provider-stability','off-bindings','snapshot-validation','source-prepare','source-identity','source-cleanliness','toolchain','protected-config','protected-account','protected-json','protected-variable-policy','protected-agent-off','protected-agent-off-keys','protected-agent-off-enabled','protected-agent-off-runtime','protected-deployment-contract','config-contract','bundle-build','bundle-artifact','config-live-match','latest-uploaded-version','prepared-source-validation','journal-claim','provider-execution']);
+export const OFF_STAGE_CATEGORIES=Object.freeze(['execution-context','source-evidence','private-workspace','journal-setup','provider-setup','transition-authority','provider-metadata','runtime-status','container-map','public-health','public-ui','public-card','provider-stability','off-bindings','snapshot-validation','source-prepare','source-identity','source-cleanliness','toolchain','protected-config','protected-account','protected-json','protected-variable-policy','protected-agent-off','protected-agent-off-keys','protected-agent-off-enabled','protected-agent-off-runtime','protected-deployment-contract','config-contract',...CONFIG_SHAPE_CATEGORIES,'bundle-build','bundle-artifact','config-live-match','latest-uploaded-version','prepared-source-validation','journal-claim','provider-execution']);
 export function createOffDiagnostics(){
  let active='execution-context',failed=null;
  return {mark:stage=>{if(!OFF_STAGE_CATEGORIES.includes(stage))throw new Error('Invalid OFF diagnostic category');if(failed===null)active=stage;},capture:()=>{failed??=active;},snapshot:()=>({version:1,failedStage:failed})};
@@ -23,15 +24,7 @@ export function createOffDiagnostics(){
 const canonical=value=>JSON.stringify(Object.fromEntries(Object.entries(value).sort(([a],[b])=>a<b?-1:a>b?1:0)));
 function privateJSON(path,value){writeFileSync(path,JSON.stringify(value),{mode:0o600,flag:'wx'});}
 function exactFile(path,limit){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.size===0||s.size>limit)throw fail();return readFileSync(path);}
-export function validateStageConfig(config){
- const allowed=['$schema','name','main','account_id','compatibility_date','compatibility_flags','workers_dev','preview_urls','routes','containers','durable_objects','migrations','vars','observability','keep_vars'];
- if(Object.keys(config).some(k=>!allowed.includes(k))||config.compatibility_date!=='2026-11-05'||JSON.stringify(config.compatibility_flags)!==JSON.stringify(['nodejs_compat'])||config.workers_dev!==false||config.preview_urls!==false||config.keep_vars===true)throw fail();
- if(!isDeepStrictEqual(config.containers,[{class_name:'Pds',scheduling_policy:'durable_object',images:{pds:{image:offImage(config.account_id,P.candidate)}}}]))throw fail();
- const patterns=['pds.crate.social/*','admin.crate.social/*','*.crate.social/.well-known/atproto-did'];
- if(config.routes?.length!==3||new Set(config.routes.map(r=>r.pattern)).size!==3||config.routes.some(r=>!patterns.includes(r.pattern)||r.zone_name!=='crate.social'||Object.keys(r).some(k=>!['pattern','zone_name'].includes(k))))throw fail();
- if(!isDeepStrictEqual(config.durable_objects,{bindings:[{name:'PDS',class_name:'Pds'}]})||!isDeepStrictEqual(config.migrations,[{tag:'v1',new_sqlite_classes:['Pds']}]))throw fail();
- if(config.observability!==undefined&&!isDeepStrictEqual(config.observability,{enabled:false}))throw fail();
-}
+export function validateStageConfig(config,{onStage}={}){return validateDeploymentShape(config,{image:offImage(config.account_id,P.candidate),onStage});}
 
 // Build only the Worker JS bundle, never a Container image. This runs before
 // credentials are supplied to Wrangler. Upload exactly these bytes no-bundle.
@@ -46,7 +39,7 @@ export function prepareOffBundle({env,root,tmp,execute=execFileSync,onStage=()=>
  if(JSON.parse(exactFile(join(root,'node_modules/wrangler/package.json'),8192)).version!=='4.158.0')throw fail();
  onStage('protected-config');
  const config=prepareOffStage(env,{onStage}),input=join(tmp,'source.json'),bundle=join(tmp,'bundle'),upload=join(tmp,'upload.json');
- onStage('config-contract');validateStageConfig(config);
+ onStage('config-contract');validateStageConfig(config,{onStage});
  config.main=join(root,'src/index.ts');
  onStage('bundle-build');mkdirSync(bundle,{mode:0o700});privateJSON(input,config);
  const safe={PATH:'/usr/bin:/bin',HOME:tmp,TMPDIR:tmp,CI:'true',WRANGLER_SEND_METRICS:'false',WRANGLER_LOG:'error'};

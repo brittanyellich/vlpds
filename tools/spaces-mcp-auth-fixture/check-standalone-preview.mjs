@@ -358,6 +358,11 @@ try {
         code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
       });
       const before = callbackRequests;
+      const invalid = new URL(start);
+      invalid.searchParams.set("redirect_uri", redirect + "-unregistered");
+      const refused = await fetch(invalid, { redirect: "manual" });
+      assert.equal(refused.status, 400, "an unregistered callback must be refused before consent");
+      assert.equal(refused.headers.get("Location"), null);
       await browser.navigate(start);
       await browser.wait(`Boolean(document.querySelector('form[action="/authorize"] input[name="handle"]'))`,
         "Worker owner handle form");
@@ -449,6 +454,13 @@ try {
       }
     }
     assert.notEqual(token.client_id, firstToken.client_id);
+    if (shared) {
+      const survivingToken = token;
+      token = await authorizeClient("Standalone repeat consent", false, 1);
+      assert.notEqual(token.client_id, survivingToken.client_id);
+      assert.equal((await call("spaces_chat_send", { ...args, messageId: "repeatconsent" })).authorDid, agents[1].did);
+      token = survivingToken;
+    }
     browser.close();
     // Bypass the resource-server token check with the test-only signed
     // transport to prove the PDS independently received the tombstone.

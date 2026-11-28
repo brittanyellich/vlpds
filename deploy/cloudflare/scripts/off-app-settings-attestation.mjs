@@ -4,6 +4,8 @@ export const APP_ATTESTATION_CATEGORIES=Object.freeze(['input','desired-settings
 const refused=()=>new Error('Application settings attestation refused');
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const keys=(v,allowed)=>object(v)&&Object.keys(v).every(k=>allowed.includes(k));
+// Durable Object namespace tags are 32 hex characters; Worker version IDs remain UUIDs.
+const namespaceTag=v=>typeof v==='string'&&/^[a-f0-9]{32}$/.test(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
 const text=(v,max)=>typeof v==='string'&&v.length>0&&v.length<=max;
 const canonical=v=>JSON.stringify(v,(_,value)=>object(value)?Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])):value);
@@ -40,7 +42,7 @@ export async function attestApplicationSettings({account,token,expected,desired,
  let stage='input';const mark=s=>{if(!APP_ATTESTATION_CATEGORIES.includes(s))throw refused();stage=s;};
  const receipt={version:1,kind:'exp710-app-settings-attestation',readOnly:true,result:'refused',failedStage:stage,identityHash:null,settingsHash:null,observedAt:null,readyForStage:false};
  try{
-  if(!/^[a-f0-9]{32}$/.test(account??'')||!text(token,8192)||!/^[\x21-\x7e]+$/.test(token)||typeof fetchImpl!=='function'||!keys(expected,['accountHash','worker','scriptEtag','namespaceId','applicationName'])||expected.accountHash!==hash(account)||!uuid(expected.worker)||!/^[a-f0-9]{64}$/.test(expected.scriptEtag??'')||!uuid(expected.namespaceId)||expected.applicationName!=='crate-pds-pds')throw refused();
+  if(!/^[a-f0-9]{32}$/.test(account??'')||!text(token,8192)||!/^[\x21-\x7e]+$/.test(token)||typeof fetchImpl!=='function'||!keys(expected,['accountHash','worker','scriptEtag','namespaceId','applicationName'])||expected.accountHash!==hash(account)||!uuid(expected.worker)||!/^[a-f0-9]{64}$/.test(expected.scriptEtag??'')||!namespaceTag(expected.namespaceId)||expected.applicationName!=='crate-pds-pds')throw refused();
   // Snapshot trusted baseline and private desired input before the first await.
   const pins=structuredClone(expected);mark('desired-settings');const normalized=normalizeDesiredAppSettings(desired);
   if(normalized.name!==undefined&&normalized.name!==pins.applicationName)throw refused();

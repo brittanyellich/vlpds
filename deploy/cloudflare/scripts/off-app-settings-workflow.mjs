@@ -9,6 +9,8 @@ import {attestApplicationSettings,normalizeDesiredAppSettings,APP_ATTESTATION_CA
 export const APP_BASELINE=Object.freeze({accountHash:'b75b4505b1b8e6c4ab73fba1d8600691adb7be2cc8da2a77ee52d5e19c6e543e',worker:'93724e8b-1a4e-41ab-ba5a-1759bfb8a0cc',scriptEtag:'88f6a917a64c75dda70dd40bb76cc74c8607790400fd50349095ec7fe615dc42',applicationName:'crate-pds-pds'});
 const fail=()=>new Error('Read-only application attestation refused');
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+// Durable Object namespace tags are 32 hex characters; Worker version IDs remain UUIDs.
+const namespaceTag=v=>typeof v==='string'&&/^[a-f0-9]{32}$/.test(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
 const sha=v=>createHash('sha256').update(v).digest('hex');
 function context(env){
@@ -44,7 +46,7 @@ export async function runApplicationAttestation(env,{fetchImpl,baseline=APP_BASE
     const body=JSON.parse(Buffer.concat(parts).toString('utf8')),v=body?.result,b=v?.resources?.bindings,apps=v?.resources?.script_runtime?.containers;
     if(body?.success!==true||Object.hasOwn(body,'errors')&&(!Array.isArray(body.errors)||body.errors.length)||v?.id!==pins.worker||v.resources?.script?.etag!==pins.scriptEtag||!Array.isArray(b)||b.length>128||new Set(b.map(x=>x?.name)).size!==b.length||!Array.isArray(apps)||apps.length!==1||apps[0]?.class_name!=='Pds'||apps[0].name!==pins.applicationName)throw fail();
     const selected=b.filter(x=>x?.name==='PDS'&&x.type==='durable_object_namespace'&&x.class_name==='Pds'&&(x.script_name===undefined||x.script_name==='crate-pds'));
-    if(selected.length!==1||!uuid(selected[0].namespace_id))throw fail();return selected[0].namespace_id;
+    if(selected.length!==1||!namespaceTag(selected[0].namespace_id))throw fail();return selected[0].namespace_id;
    })(),new Promise((_,reject)=>{timer=setTimeout(()=>{requestController.abort();reject(fail());},5000);})]);}finally{clearTimeout(timer);requestController.abort();}
   }
   const operation=async()=>{

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {attestApplicationSettings,normalizeDesiredAppSettings,APP_ATTESTATION_CATEGORIES} from '../scripts/off-app-settings-attestation.mjs';
-const account='a'.repeat(32),token='synthetic-PRIVATE-token',worker='93724e8b-1a4e-41ab-ba5a-1759bfb8a0cc',namespace='11111111-1111-4111-8111-111111111111';
+const account='a'.repeat(32),token='synthetic-PRIVATE-token',worker='93724e8b-1a4e-41ab-ba5a-1759bfb8a0cc',namespace='11111111111141118111111111111111';
 const expected={accountHash:createHash('sha256').update(account).digest('hex'),worker,scriptEtag:'b'.repeat(64),namespaceId:namespace,applicationName:'crate-pds-pds'};
 const desired={name:'crate-pds-pds',ssh:{enabled:true,port:22},authorized_keys:[{name:'synthetic',public_key:'synthetic-PRIVATE-public-key'}],observability:{logs:{enabled:false}},unsafe:{configuration:{experimental_flags:['flag-b','flag-a']}}};
 function fixture(patch=()=>{}){
@@ -77,4 +77,8 @@ test('malformed or nonempty v4 errors refuse at Workers endpoints as well',async
  for(const kind of ['deployment','version'])for(const errors of [{message:'PRIVATE'},'PRIVATE',[{message:'PRIVATE'}]]){
   const f=fixture(x=>{if(x.kind===kind)x.body.errors=errors;}),r=await attestApplicationSettings(f.args);safe(r);assert.equal(r.failedStage,kind==='deployment'?'deployment-identity':'worker-identity');
  }
+});
+
+test('namespace input rejects UUIDs and noncanonical tags without GETs',async()=>{
+ for(const namespaceId of ['11111111-1111-4111-8111-111111111111','1'.repeat(31),'1'.repeat(33),'A'.repeat(32),'../other']){let calls=0;const r=await attestApplicationSettings({account,token,expected:{...expected,namespaceId},desired:{ssh:{enabled:false}},fetchImpl:async()=>{calls++;throw Error('unexpected');}});assert.equal(r.failedStage,'input');assert.equal(calls,0);}
 });

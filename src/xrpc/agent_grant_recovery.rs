@@ -37,6 +37,8 @@ pub struct Intent {
     pub request: Request,
     pub correlation: String,
     pub state: State,
+    #[serde(default)]
+    shared_participant: bool,
 }
 
 /// The caller obtains this only from the trusted issuer's completion or
@@ -75,6 +77,27 @@ fn operation_row(id: &str) -> XResult<String> {
     Ok(format!("agent-grant-recovery/v1/{id}"))
 }
 
+pub(super) async fn participant_grants(app: &App, grant: Grant<'_>, binding: &Binding) -> XResult<Vec<String>> {
+    let intents = super::internal::scan_private_anywhere(app, grant.owner, "agent-grant-recovery/v1/").await?;
+    Ok(intents
+        .into_iter()
+        .filter_map(|(_, raw)| {
+            let intent: Intent = serde_json::from_slice(&raw).ok()?;
+            match intent.state {
+                State::Bound { grant: id }
+                    if intent.shared_participant
+                        && intent.request.issuer == grant.issuer
+                        && intent.request.resource == grant.resource
+                        && intent.request.binding.space == binding.space =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            }
+        })
+        .collect())
+}
+
 fn cleanup(grant: &str) -> State {
     State::Cleanup { grant: grant.into(), issuer_done: false, upstream_done: false }
 }
@@ -107,6 +130,10 @@ impl<'a> Recovery<'a> {
     }
 
     pub async fn reserve(&self, operation: &str, request: Request) -> XResult<Intent> {
+        self.reserve_mode(operation, request, false).await
+    }
+
+    async fn reserve_mode(&self, operation: &str, request: Request, shared_participant: bool) -> XResult<Intent> {
         let row = operation_row(operation)?;
         let grant = self.grant(&request, operation);
         grant.row()?;
@@ -114,10 +141,15 @@ impl<'a> Recovery<'a> {
             return Err(refused());
         }
         if let Some(existing) = self.get(operation).await? {
-            return if existing.request == request { Ok(existing) } else { Err(refused()) };
+            return if existing.request == request && existing.shared_participant == shared_participant {
+                Ok(existing)
+            } else {
+                Err(refused())
+            };
         }
-        agent_dispatch::verify_binding(self.app, &self.owner, &request.binding).await?;
-        let intent = Intent { request, correlation: crate::space::token::new_jti(), state: State::Reserved };
+        self.verify_binding(&request.binding, shared_participant).await?;
+        let intent =
+            Intent { request, correlation: crate::space::token::new_jti(), state: State::Reserved, shared_participant };
         let written = self
             .app
             .private_cas(&self.owner, vec![Cond::eq(&row, None)], vec![Op::put(&row, Some(encode(&intent)?))])
@@ -125,7 +157,10 @@ impl<'a> Recovery<'a> {
         if written.applied {
             return Ok(intent);
         }
-        self.get(operation).await?.filter(|existing| existing.request == intent.request).ok_or_else(refused)
+        self.get(operation)
+            .await?
+            .filter(|existing| existing.request == intent.request && existing.shared_participant == shared_participant)
+            .ok_or_else(refused)
     }
 
     /// Reserve the consent and claim its one issuer call. The returned
@@ -133,6 +168,19 @@ impl<'a> Recovery<'a> {
     pub async fn begin_issuance(&self, operation: &str, request: Request) -> XResult<Option<String>> {
         self.reserve(operation, request).await?;
         self.claim(operation).await
+    }
+
+    async fn begin_participant_issuance(&self, operation: &str, request: Request) -> XResult<Option<String>> {
+        self.reserve_mode(operation, request, true).await?;
+        self.claim(operation).await
+    }
+
+    async fn verify_binding(&self, binding: &Binding, shared_participant: bool) -> XResult<()> {
+        if shared_participant {
+            agent_dispatch::verify_participant(self.app, &self.owner, binding).await
+        } else {
+            agent_dispatch::verify_binding(self.app, &self.owner, binding).await
+        }
     }
 
     pub async fn get(&self, operation: &str) -> XResult<Option<Intent>> {
@@ -299,7 +347,7 @@ impl<'a> Recovery<'a> {
             }
             if intent.state == State::Issuing {
                 // A reserved intent can outlive its original binding check.
-                agent_dispatch::verify_binding(self.app, &self.owner, &intent.request.binding).await?;
+                self.verify_binding(&intent.request.binding, intent.shared_participant).await?;
             }
             let mut conditions = vec![Cond::eq(&row, Some(old))];
             let mut writes = vec![Op::put(&row, Some(next))];
@@ -309,16 +357,21 @@ impl<'a> Recovery<'a> {
                     GrantWrite::Revoke { row, binding } => (row, binding, true),
                 };
                 let current = self.app.get_private(&self.owner, &key).await?;
-                let next = if revoke { Row::Revoked } else { Row::Approved(binding.clone()) };
+                let approved = if intent.shared_participant {
+                    Row::Participant(binding.clone())
+                } else {
+                    Row::Approved(binding.clone())
+                };
                 if let Some(bytes) = &current {
                     let row: Row = serde_json::from_slice(bytes).map_err(XrpcError::from_err)?;
-                    if !revoke || (row != Row::Approved(binding.clone()) && row != Row::Revoked) {
+                    if !revoke || (row != approved && row != Row::Revoked) {
                         return Err(refused());
                     }
                 }
                 if !revoke {
-                    agent_dispatch::verify_binding(self.app, &self.owner, &binding).await?;
+                    self.verify_binding(&binding, intent.shared_participant).await?;
                 }
+                let next = if revoke { Row::Revoked } else { approved };
                 conditions.push(Cond::eq(&key, current));
                 writes.push(Op::put(key, Some(agent_dispatch::encode(&next)?)));
             }

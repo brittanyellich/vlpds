@@ -175,14 +175,18 @@ async function consentPage(store, authorizationUrl, auth, verified, enrollmentOr
     <title>Approve disposable Spaces chat</title>
     <h1>Approve disposable Spaces chat</h1>
     ${verified ? `<p>Owner <code>${escapeHtml(verified.did)}</code></p>
-    <p>Agent <code>${escapeHtml(verified.binding.agent)}</code></p>
+    ${verified.participants?.length && !verified.shared ? "" : `<p>Agent <code>${escapeHtml(verified.binding.agent)}</code></p>`}
     <p>Space <code>${escapeHtml(verified.binding.space)}</code></p>`
     : "<p>Sign in with a disposable PDS owner account to review the requested access.</p>"}
     <p>Client <code>${escapeHtml(auth.clientId)}</code></p>
     <p>Resource <code>${escapeHtml(auth.resource)}</code></p>
     <form action="/authorize" method="post">
       <input type="hidden" name="consent" value="${id}">
-      ${verified ? '<button>Approve access</button>' : `<label>Owner handle <input name="handle" autocomplete="username" required></label>
+      ${verified?.participants?.length && !verified.shared ? `<label>Agent <select name="participant" required>
+        <option value="">Select an agent</option>
+        ${verified.participants.map(({ agent }, i) => `<option value="${i}">${escapeHtml(agent)}</option>`).join("")}
+      </select></label>` : ""}
+      ${verified ? '<button>Approve access</button>'  : `<label>Owner handle <input name="handle" autocomplete="username" required></label>
       ${nativeSignIn ? "" : '<label>Password <input name="password" type="password" autocomplete="current-password" required></label>'}
       <button>Sign in</button>`}
     </form>`, { headers: {
@@ -282,16 +286,16 @@ export default {
     async function ownerReview(authorizationUrl, ownerSession) {
       const identity = await recordGrant("owner", ownerSession);
       if (!identity.ok) return new Response(null, { status: 401 });
-      const { did, binding } = await identity.json();
+      const { did, binding, participants } = await identity.json();
       if (!binding?.agent || !binding?.space) return new Response(null, { status: 403 });
       const auth = await api.parseAuthRequest(new Request(authorizationUrl));
       let enrolled = false;
-      if (nativeSignIn) {
+      if (nativeSignIn && !participants?.length) {
         const status = await recordGrant("enrollment-status", ownerSession);
         if (!status.ok) return new Response(null, { status: 403 });
         enrolled = (await status.json()).enrolled === true;
       }
-      return consentPage(store, authorizationUrl, auth, { did, binding, ownerSession, enrolled },
+      return consentPage(store, authorizationUrl, auth, { did, binding, participants, ownerSession, enrolled },
         enrollmentRelay && !enrolled ? new URL(OWNER_PDS_ORIGIN).origin : undefined);
     }
     if (callback) {
@@ -317,8 +321,8 @@ export default {
       }
       const pending = await store.take("enrollment", state);
       if (!pending) return new Response(null, { status: 400 });
-      const finished = await recordGrant("enrollment-finish", pending.verified.ownerSession, {
-        state, code, issuer: OWNER_PDS_ORIGIN,
+      const finished = await recordGrant(pending.verified.shared ? "participant-enrollment-finish" : "enrollment-finish", pending.verified.ownerSession, {
+        state, code, issuer: OWNER_PDS_ORIGIN, ...(pending.verified.shared && { binding: pending.verified.binding }),
       });
       if (finished.status !== 204) return new Response(null, { status: 403 });
       const auth = await api.parseAuthRequest(new Request(pending.authorizationUrl));
@@ -346,8 +350,19 @@ export default {
         if (pending.verified) {
           ownerSession = pending.verified.ownerSession;
           approvedBinding = pending.verified;
+          if (approvedBinding.participants?.length && !approvedBinding.shared) {
+            const choice = form.get("participant");
+            if (typeof choice !== "string" || !/^(0|[1-9][0-9]?)$/.test(choice)) return new Response(null, { status: 400 });
+            const binding = approvedBinding.participants[Number(choice)];
+            if (!binding || !enrollmentRelay) return new Response(null, { status: 403 });
+            const status = await recordGrant("participant-enrollment-status", ownerSession, { binding });
+            if (!status.ok) return new Response(null, { status: 403 });
+            approvedBinding = { ...approvedBinding, binding, shared: true, enrolled: (await status.json()).enrolled === true };
+            pending.verified = approvedBinding;
+          }
           if (enrollmentRelay && !approvedBinding.enrolled) {
-            const started = await recordGrant("enrollment-start", ownerSession);
+            const started = await recordGrant(approvedBinding.shared ? "participant-enrollment-start" : "enrollment-start",
+              ownerSession, approvedBinding.shared ? { binding: approvedBinding.binding } : undefined);
             if (!started.ok) return new Response(null, { status: 403 });
             const { state, authorizationUrl } = await started.json();
             const target = authorizationTarget(authorizationUrl);
@@ -386,9 +401,12 @@ export default {
       if (BRIDGE_TOKEN && ownerSession) {
         const identity = await recordGrant("owner", ownerSession);
         if (identity.ok) {
-          const { did, binding } = await identity.json();
-          if (approvedBinding && (approvedBinding.did !== did || approvedBinding.binding.space !== binding?.space
-              || approvedBinding.binding.agent !== binding?.agent)) return new Response(null, { status: 403 });
+          const { did, binding, participants } = await identity.json();
+          const allowed = approvedBinding?.shared ? participants : [binding];
+          if (approvedBinding && (approvedBinding.did !== did || !allowed?.some((candidate) =>
+              candidate?.space === approvedBinding.binding.space && candidate?.agent === approvedBinding.binding.agent))) {
+            return new Response(null, { status: 403 });
+          }
           // The issuer uses colon-delimited storage keys. Encode the DID
           // losslessly as its issuer subject and retain the DID for dispatch.
           const userId = base64url(encoder.encode(did));
@@ -427,7 +445,7 @@ export default {
         if (durable) {
           const canonical = JSON.stringify({ ...auth, scope: [...new Set(auth.scope)].sort(), resource: mcp });
           const approval = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(canonical))));
-          const begin = await recordGrant("begin", ownerSession, { approval, clientId: auth.clientId, binding: approvedBinding?.binding });
+          const begin = await recordGrant(approvedBinding?.shared ? "begin-participant" : "begin", ownerSession, { approval, clientId: auth.clientId, binding: approvedBinding?.binding });
           if (!begin.ok) return new Response(null, { status: begin.status });
           const { correlation } = await begin.json();
           evidence = { approval, clientId: auth.clientId, correlation, ownerDid: approvedBinding?.did };

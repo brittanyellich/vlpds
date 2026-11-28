@@ -4,7 +4,7 @@ use super::{credentials, oauth_client::LoopbackOAuth};
 use crate::oauth::util::{b64u, b64u_decode, now_secs, random_id};
 use crate::secrets::Purpose;
 use crate::xrpc::{
-    agent_dispatch::{verify_binding, Binding},
+    agent_dispatch::{verify_binding, verify_participant, Binding},
     cas::{Cond, Op},
     App, XResult, XrpcError,
 };
@@ -48,9 +48,10 @@ fn denied() -> XrpcError {
     )
 }
 
-fn state_row(binding: &Binding) -> XResult<String> {
+fn state_row(binding: &Binding, agent: bool) -> XResult<String> {
     let binding = serde_json::to_vec(binding).map_err(XrpcError::from_err)?;
-    Ok(format!("agent-chat-consent/v1/{}", hex::encode(Sha256::digest(binding))))
+    let prefix = if agent { "agent-chat-participant-consent" } else { "agent-chat-consent" };
+    Ok(format!("{prefix}/v1/{}", hex::encode(Sha256::digest(binding))))
 }
 
 async fn decode(app: &App, owner: &str, row: &str, raw: &Bytes) -> XResult<Pending> {
@@ -84,12 +85,13 @@ pub(crate) async fn start(
     owner: &str,
     binding: &Binding,
     redirect: &str,
+    agent: bool,
 ) -> XResult<Authorization> {
-    verify_binding(app, owner, binding).await?;
+    verify_enrollment_binding(app, owner, binding, agent).await?;
     if oauth.origin() != app.public_url {
         return Err(denied());
     }
-    let row = state_row(binding)?;
+    let row = state_row(binding, agent)?;
     let previous = app.get_private(owner, &row).await?;
     if let Some(ref raw) = previous {
         if decode(app, owner, &row, raw).await?.expires > now_secs() {
@@ -112,21 +114,19 @@ pub(crate) async fn start(
     let verifier = Zeroizing::new(random_id("", 32));
     let challenge = b64u(Sha256::digest(verifier.as_bytes()));
     let key = SigningKey::generate();
-    let request_uri = oauth
-        .par(
-            &key,
-            &[
-                ("client_id", &client),
-                ("response_type", "code"),
-                ("redirect_uri", redirect),
-                ("scope", &scope),
-                ("state", &state),
-                ("code_challenge", &challenge),
-                ("code_challenge_method", "S256"),
-            ],
-        )
-        .await
-        .ok_or_else(denied)?;
+    let mut fields = vec![
+        ("client_id", client.as_str()),
+        ("response_type", "code"),
+        ("redirect_uri", redirect),
+        ("scope", scope.as_str()),
+        ("state", state.as_str()),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+    ];
+    if agent {
+        fields.push(("login_hint", &binding.agent));
+    }
+    let request_uri = oauth.par(&key, &fields).await.ok_or_else(denied)?;
     let pending = Pending {
         binding: binding.clone(),
         client: client.clone(),
@@ -158,19 +158,24 @@ pub(crate) async fn start(
     Ok(Authorization { client_id: client, request_uri, authorization_url, state })
 }
 
+pub(crate) struct Callback<'a> {
+    pub state: &'a str,
+    pub issuer: &'a str,
+    pub code: &'a str,
+}
+
 pub(crate) async fn finish(
     app: &App,
     oauth: &LoopbackOAuth,
     owner: &str,
     binding: &Binding,
-    state: &str,
-    issuer: &str,
-    code: &str,
+    Callback { state, issuer, code }: Callback<'_>,
+    agent: bool,
 ) -> XResult<bool> {
     if issuer != app.public_url || oauth.origin() != issuer {
         return Err(denied());
     }
-    let row = state_row(binding)?;
+    let row = state_row(binding, agent)?;
     let raw = app.get_private(owner, &row).await?.ok_or_else(denied)?;
     let pending = decode(app, owner, &row, &raw).await?;
     if &pending.binding != binding || !crate::auth::ct_eq(pending.state.as_bytes(), state.as_bytes()) {
@@ -182,12 +187,24 @@ pub(crate) async fn finish(
     {
         return Err(denied());
     }
-    verify_binding(app, owner, binding).await?;
+    verify_enrollment_binding(app, owner, binding, agent).await?;
     let key = Zeroizing::new(b64u_decode(&pending.private_key).ok_or_else(denied)?);
     let signing_key = SigningKey::from_slice(&key).map_err(|_| denied())?;
     let tokens = oauth
         .exchange(&signing_key, &pending.client, &pending.redirect, code, &pending.verifier)
         .await
         .ok_or_else(denied)?;
-    credentials::enroll(app, owner, binding, &pending.client, &key, &tokens.refresh).await
+    if agent {
+        credentials::enroll_agent(app, owner, binding, &pending.client, &key, &tokens.refresh).await
+    } else {
+        credentials::enroll(app, owner, binding, &pending.client, &key, &tokens.refresh).await
+    }
+}
+
+async fn verify_enrollment_binding(app: &App, owner: &str, binding: &Binding, agent: bool) -> XResult<()> {
+    if agent {
+        verify_participant(app, owner, binding).await
+    } else {
+        verify_binding(app, owner, binding).await
+    }
 }

@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub const PATH: &str = "/internal/agent-grant-recovery";
 pub const OWNER_SESSION_HEADER: &str = "x-vlpds-owner-session";
 
+type ParticipantLookup = dyn Fn(&str) -> Vec<Binding> + Send + Sync;
+
 type BindingLookup = dyn Fn(&str) -> Option<Binding> + Send + Sync;
 
 #[derive(Clone)]
@@ -26,6 +28,7 @@ pub struct Mount {
     resource: String,
     service_digest: [u8; 32],
     binding: Arc<BindingLookup>,
+    participant: Option<Arc<ParticipantLookup>>,
     enrollment_redirect: Option<String>,
     enrollment_oauth: Option<crate::xrpc::agent_chat::oauth_client::LoopbackOAuth>,
 }
@@ -50,6 +53,7 @@ impl Mount {
             resource: format!("{issuer}/mcp"),
             service_digest: Sha256::digest(service_token).into(),
             binding: Arc::new(binding),
+            participant: None,
             enrollment_redirect: None,
             enrollment_oauth: None,
         })
@@ -68,6 +72,11 @@ impl Mount {
     ) -> Self {
         self.enrollment_redirect = Some(client.redirect().into());
         self.enrollment_oauth = Some(oauth);
+        self
+    }
+
+    pub fn with_participants(mut self, participant: impl Fn(&str) -> Vec<Binding> + Send + Sync + 'static) -> Self {
+        self.participant = Some(Arc::new(participant));
         self
     }
 
@@ -99,6 +108,18 @@ enum Operation {
         context: String,
     },
     EnrollmentStart,
+    ParticipantEnrollmentStatus {
+        binding: Binding,
+    },
+    ParticipantEnrollmentStart {
+        binding: Binding,
+    },
+    ParticipantEnrollmentFinish {
+        binding: Binding,
+        state: String,
+        issuer: String,
+        code: String,
+    },
     EnrollmentStatus,
     EnrollmentFinish {
         state: String,
@@ -107,6 +128,12 @@ enum Operation {
     },
     #[serde(rename_all = "camelCase")]
     Begin {
+        approval: String,
+        client_id: String,
+        binding: Binding,
+    },
+    #[serde(rename_all = "camelCase")]
+    BeginParticipant {
         approval: String,
         client_id: String,
         binding: Binding,
@@ -197,9 +224,12 @@ async fn request(
         recovery
     };
     let mut response = match operation {
-        Operation::EnrollmentStatus | Operation::EnrollmentStart | Operation::EnrollmentFinish { .. } => {
-            enroll(&app, &mount, recovery.owner(), operation).await
-        }
+        Operation::EnrollmentStatus
+        | Operation::EnrollmentStart
+        | Operation::EnrollmentFinish { .. }
+        | Operation::ParticipantEnrollmentStatus { .. }
+        | Operation::ParticipantEnrollmentStart { .. }
+        | Operation::ParticipantEnrollmentFinish { .. } => enroll(&app, &mount, recovery.owner(), operation).await,
         _ => execute(&mount, &recovery, operation).await,
     };
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -209,25 +239,58 @@ async fn request(
 async fn enroll(app: &App, mount: &Mount, owner: &str, operation: Operation) -> Response {
     use crate::xrpc::agent_chat::{enrollment, oauth_client::LoopbackOAuth};
     let denied = || StatusCode::FORBIDDEN.into_response();
-    let (Some(redirect), Some(binding)) = (&mount.enrollment_redirect, (mount.binding)(owner)) else {
-        return denied();
+    let Some(redirect) = &mount.enrollment_redirect else { return denied() };
+    let participant = match &operation {
+        Operation::ParticipantEnrollmentStatus { binding }
+        | Operation::ParticipantEnrollmentStart { binding }
+        | Operation::ParticipantEnrollmentFinish { binding, .. } => Some(binding),
+        _ => None,
+    };
+    let agent = participant.is_some();
+    let binding = match participant {
+        Some(binding) if mount.participant.as_ref().is_some_and(|allowed| allowed(owner).contains(binding)) => {
+            binding.clone()
+        }
+        Some(_) => return denied(),
+        None => match (mount.binding)(owner) {
+            Some(binding) => binding,
+            None => return denied(),
+        },
     };
     let Ok(oauth) = mount.enrollment_oauth.clone().map_or_else(|| LoopbackOAuth::new(&app.public_url), Ok) else {
         return denied();
     };
     match operation {
-        Operation::EnrollmentStatus => {
-            match crate::xrpc::agent_chat::credentials::is_enrolled(app, owner, &binding).await {
+        Operation::EnrollmentStatus | Operation::ParticipantEnrollmentStatus { .. } => {
+            use crate::xrpc::agent_chat::credentials;
+            let status = if agent {
+                credentials::is_agent_enrolled(app, owner, &binding).await
+            } else {
+                credentials::is_enrolled(app, owner, &binding).await
+            };
+            match status {
                 Ok(enrolled) => Json(json!({"enrolled": enrolled})).into_response(),
                 Err(_) => denied(),
             }
         }
-        Operation::EnrollmentStart => match enrollment::start(app, &oauth, owner, &binding, redirect).await {
-            Ok(started) => Json(started).into_response(),
-            Err(_) => denied(),
-        },
-        Operation::EnrollmentFinish { state, issuer, code } => {
-            match enrollment::finish(app, &oauth, owner, &binding, &state, &issuer, &code).await {
+        Operation::EnrollmentStart | Operation::ParticipantEnrollmentStart { .. } => {
+            match enrollment::start(app, &oauth, owner, &binding, redirect, agent).await {
+                Ok(started) => Json(started).into_response(),
+                Err(_) => denied(),
+            }
+        }
+        Operation::EnrollmentFinish { state, issuer, code }
+        | Operation::ParticipantEnrollmentFinish { state, issuer, code, .. } => {
+            match enrollment::finish(
+                app,
+                &oauth,
+                owner,
+                &binding,
+                enrollment::Callback { state: &state, issuer: &issuer, code: &code },
+                agent,
+            )
+            .await
+            {
                 Ok(true) => StatusCode::NO_CONTENT.into_response(),
                 Ok(false) => StatusCode::CONFLICT.into_response(),
                 Err(_) => denied(),
@@ -245,11 +308,26 @@ async fn execute(mount: &Mount, recovery: &Recovery<'_>, operation: Operation) -
         | Operation::EnrollmentStatus
         | Operation::IssuerRevoked { .. } => denied(),
         Operation::Owner => match (mount.binding)(recovery.owner()) {
-            Some(binding) => Json(json!({"did": recovery.owner(), "binding": binding})).into_response(),
+            Some(binding) => {
+                let participants =
+                    mount.participant.as_ref().map(|allowed| allowed(recovery.owner())).unwrap_or_default();
+                Json(json!({"did": recovery.owner(), "binding": binding, "participants": participants})).into_response()
+            }
             None => denied(),
         },
-        Operation::Begin { approval, client_id, binding } => {
-            if (mount.binding)(recovery.owner()).as_ref() != Some(&binding) {
+        operation @ (Operation::Begin { .. } | Operation::BeginParticipant { .. }) => {
+            let shared = matches!(operation, Operation::BeginParticipant { .. });
+            let (approval, client_id, binding) = match operation {
+                Operation::Begin { approval, client_id, binding }
+                | Operation::BeginParticipant { approval, client_id, binding } => (approval, client_id, binding),
+                _ => unreachable!(),
+            };
+            let permitted = if shared {
+                mount.participant.as_ref().is_some_and(|allowed| allowed(recovery.owner()).contains(&binding))
+            } else {
+                (mount.binding)(recovery.owner()).as_ref() == Some(&binding)
+            };
+            if !permitted {
                 return denied();
             }
             let mut request_digest = [0; 32];
@@ -263,7 +341,12 @@ async fn execute(mount: &Mount, recovery: &Recovery<'_>, operation: Operation) -
                 request_digest,
                 binding,
             };
-            match recovery.begin_issuance(&approval, request).await {
+            let result = if shared {
+                recovery.begin_participant_issuance(&approval, request).await
+            } else {
+                recovery.begin_issuance(&approval, request).await
+            };
+            match result {
                 Ok(Some(correlation)) => Json(json!({"correlation": correlation})).into_response(),
                 Ok(None) => StatusCode::CONFLICT.into_response(),
                 Err(_) => denied(),

@@ -10,6 +10,16 @@ use vlpds::plc::{self, mock::MockPlc};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable workerd, OAuth bundle, Chrome and Moto executables"]
 async fn standalone_browser_consent_and_chat() {
+    standalone(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable workerd, OAuth bundle, Chrome and Moto executables"]
+async fn standalone_shared_browser_consent_and_chat() {
+    standalone(true).await;
+}
+
+async fn standalone(shared: bool) {
     let plc = MockPlc::start().await;
     let rotation = Keypair::generate();
     let audience = "did:web:preview-pds.invalid";
@@ -20,6 +30,7 @@ async fn standalone_browser_consent_and_chat() {
         .arg("tools/spaces-mcp-auth-fixture/check-standalone-preview.mjs")
         .arg(env!("CARGO_BIN_EXE_vlpds"))
         .args(inputs)
+        .env("EXP711_SHARED_SMOKE", if shared { "1" } else { "0" })
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -53,7 +64,6 @@ async fn standalone_browser_consent_and_chat() {
             response.text().await.unwrap()
         );
         input.write_all(b"ok\n").await.unwrap();
-        input.shutdown().await.unwrap();
     }
     assert!(child.wait().await.unwrap().success());
 }

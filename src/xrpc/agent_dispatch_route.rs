@@ -133,16 +133,47 @@ impl Mount {
         );
         participant_grants.sort_unstable();
         participant_grants.dedup();
+        Self::shared_mount(signer, issuer, resource, oauth, Some(participant_grants))
+    }
+
+    pub fn shared_preview_runtime(
+        signer: &str,
+        issuer: &str,
+        oauth: super::agent_chat::oauth_client::LoopbackOAuth,
+    ) -> anyhow::Result<Self> {
+        Self::shared_mount(signer, issuer, &format!("{issuer}/mcp"), oauth, None)
+    }
+
+    fn shared_mount(
+        signer: &str,
+        issuer: &str,
+        resource: &str,
+        oauth: super::agent_chat::oauth_client::LoopbackOAuth,
+        participant_grants: Option<Vec<String>>,
+    ) -> anyhow::Result<Self> {
         let participant_grants = Arc::new(participant_grants);
         let mut mount = Self::with_admission(signer, issuer, resource, move |app, admission, body| {
             let (oauth, participant_grants) = (oauth.clone(), participant_grants.clone());
             async move {
                 let grant = admission.grant();
-                if participant_grants.binary_search_by(|id| id.as_str().cmp(grant.id)).is_err() {
+                let mut dynamic;
+                let grants = if let Some(pinned) = participant_grants.as_ref() {
+                    pinned
+                } else {
+                    let Ok(ids) =
+                        super::agent_grant_recovery::participant_grants(&app, grant, &admission.binding).await
+                    else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    dynamic = ids;
+                    dynamic.sort_unstable();
+                    &dynamic
+                };
+                if grants.binary_search_by(|id| id.as_str().cmp(grant.id)).is_err() {
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 let mut repos = vec![admission.binding.agent.clone()];
-                for id in participant_grants.iter().filter(|id| id.as_str() != grant.id) {
+                for id in grants.iter().filter(|id| id.as_str() != grant.id) {
                     if let Some(peer) = resolve_mode(&app, Grant { id, ..grant }, true).await {
                         if peer.space == admission.binding.space {
                             repos.push(peer.agent);

@@ -139,9 +139,18 @@ async fn enroll_subject(
 
 pub(crate) async fn is_enrolled(app: &App, owner: &str, binding: &Binding) -> XResult<bool> {
     verify_binding(app, owner, binding).await?;
-    let Some(grant) = Rotation::new(app, owner, binding)?.ready_grant().await? else { return Ok(false) };
+    is_subject_enrolled(app, owner, binding).await
+}
+
+pub(crate) async fn is_agent_enrolled(app: &App, owner: &str, binding: &Binding) -> XResult<bool> {
+    verify_participant(app, owner, binding).await?;
+    is_subject_enrolled(app, &binding.agent, binding).await
+}
+
+async fn is_subject_enrolled(app: &App, subject: &str, binding: &Binding) -> XResult<bool> {
+    let Some(grant) = Rotation::new(app, subject, binding)?.ready_grant().await? else { return Ok(false) };
     let expected = requested_scope(binding).ok_or_else(denied)?;
-    live_grant(app, owner, &grant, &expected).await
+    live_grant(app, subject, &grant, &expected).await
 }
 
 async fn live_grant(app: &App, owner: &str, grant: &Grant, expected: &str) -> XResult<bool> {

@@ -1,7 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';import {readFileSync,mkdtempSync,readdirSync,statSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path';import {spawnSync} from 'node:child_process';
 import {APP_BASELINE,runApplicationAttestation,writeApplicationReceipt} from '../scripts/off-app-settings-workflow.mjs';import {OFF_STAGE} from '../scripts/off-staging-plan.mjs';
-const account='a'.repeat(32),namespace='11111111-1111-4111-8111-111111111111',baseline={...APP_BASELINE,accountHash:createHash('sha256').update(account).digest('hex')};
+const account='a'.repeat(32),namespace='11111111111141118111111111111111',baseline={...APP_BASELINE,accountHash:createHash('sha256').update(account).digest('hex')};
 function fixture(change=()=>{}){
  const config={name:'crate-pds',account_id:account,main:'src/index.ts',vars:{ordinary:'PRIVATE'},containers:[{class_name:'Pds',scheduling_policy:'durable_object',images:{pds:{image:'synthetic'}},ssh:{enabled:true,port:22},authorized_keys:[{name:'synthetic',public_key:'PRIVATE-public-key'}]}]};
  const env={GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:'brittanyellich/vlpds',GITHUB_REF:'refs/heads/main',GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_WORKFLOW:'Attest protected OFF application settings (read only)',GITHUB_RUN_ATTEMPT:'1',GITHUB_SHA:'a'.repeat(40),REVIEWED_HEAD:'a'.repeat(40),GITHUB_RUN_ID:'123',CLOUDFLARE_ACCOUNT_ID:account,CLOUDFLARE_API_TOKEN:'PRIVATE-token',DEPLOY_CONFIG:JSON.stringify(config),AGENT_A2A_ENABLED:'false',AGENT_A2A_RUNTIME:'native-profile-v1'};
@@ -46,4 +46,8 @@ test('manual workflow has exact read permissions, only existing three secrets an
 test('bootstrap timeout and total observation freshness are bounded without output leakage',async()=>{
  const f=fixture();f.options.fetchImpl=()=>new Promise(()=>{});const started=Date.now(),r=await runApplicationAttestation(f.env,f.options);safe(r);assert.equal(r.failedStage,'baseline-version');assert.ok(Date.now()-started<7000);
  let time=1800000000;const g=fixture(x=>{if(x.count===1)time+=31;});g.options.now=()=>time;const stale=await runApplicationAttestation(g.env,g.options);safe(stale);assert.equal(stale.result,'refused');assert.equal(stale.identityHash,null);assert.equal(g.calls.length,1);
+});
+
+test('namespace discovery rejects UUIDs, wrong-length tags and URL syntax before application read',async()=>{
+ for(const value of ['11111111-1111-4111-8111-111111111111','1'.repeat(31),'1'.repeat(33),'A'.repeat(32),'../applications/other','']){const f=fixture(x=>{if(x.kind==='version')x.body.result.resources.bindings[0].namespace_id=value;});const r=await runApplicationAttestation(f.env,f.options);safe(r);assert.equal(r.failedStage,'baseline-version');assert.equal(f.calls.length,1);}
 });

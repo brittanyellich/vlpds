@@ -5,7 +5,8 @@ import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {isDeepStrictEqual} from 'node:util';
-import {validateDeploymentShape,CONFIG_SHAPE_CATEGORIES} from './off-config-shape.mjs';
+import {validateDeploymentShape,KNOWN_CONTAINER_SETTINGS,CONFIG_SHAPE_CATEGORIES} from './off-config-shape.mjs';
+import {attestApplicationSettings,normalizeDesiredAppSettings} from './off-app-settings-attestation.mjs';
 import {PilotProvider,ProviderPending,CARD_PATH,checkBindings} from './pilot-provider.mjs';
 import {OFF_STAGE as P,offImage,prepareOffStage,qualifyOffTransition,validateOffSnapshot} from './off-staging-plan.mjs';
 import {createOffJournal} from './off-staging-journal.mjs';
@@ -15,7 +16,7 @@ const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const PUBLIC='https://pds.crate.social',ADMIN='https://admin.crate.social';
 const TREE='a5578cb57829d36f4f2c0bb7f1b507af8783a023';
 // Receipt diagnostics are a closed vocabulary, never error messages or values.
-export const OFF_STAGE_CATEGORIES=Object.freeze(['execution-context','source-evidence','private-workspace','journal-setup','provider-setup','transition-authority','provider-metadata','runtime-status','container-map','public-health','public-ui','public-card','provider-stability','off-bindings','snapshot-validation','source-prepare','source-identity','source-cleanliness','toolchain','protected-config','protected-account','protected-json','protected-variable-policy','protected-agent-off','protected-agent-off-keys','protected-agent-off-enabled','protected-agent-off-runtime','protected-deployment-contract','config-contract',...CONFIG_SHAPE_CATEGORIES,'bundle-build','bundle-artifact','config-live-match','latest-uploaded-version','prepared-source-validation','journal-claim','provider-execution']);
+export const OFF_STAGE_CATEGORIES=Object.freeze(['execution-context','source-evidence','private-workspace','journal-setup','provider-setup','transition-authority','provider-metadata','runtime-status','container-map','public-health','public-ui','public-card','provider-stability','off-bindings','snapshot-validation','source-prepare','source-identity','source-cleanliness','toolchain','protected-config','protected-account','protected-json','protected-variable-policy','protected-agent-off','protected-agent-off-keys','protected-agent-off-enabled','protected-agent-off-runtime','protected-deployment-contract','config-contract',...CONFIG_SHAPE_CATEGORIES,'bundle-build','bundle-artifact','config-live-match','latest-uploaded-version','prepared-source-validation','application-settings-attestation','journal-claim','provider-execution']);
 export function createOffDiagnostics(){
  let active='execution-context',failed=null;
  return {mark:stage=>{if(!OFF_STAGE_CATEGORIES.includes(stage))throw new Error('Invalid OFF diagnostic category');if(failed===null)active=stage;},capture:()=>{failed??=active;},snapshot:()=>({version:1,failedStage:failed})};
@@ -25,6 +26,21 @@ const canonical=value=>JSON.stringify(Object.fromEntries(Object.entries(value).s
 function privateJSON(path,value){writeFileSync(path,JSON.stringify(value),{mode:0o600,flag:'wx'});}
 function exactFile(path,limit){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.size===0||s.size>limit)throw fail();return readFileSync(path);}
 export function validateStageConfig(config,{onStage}={}){onStage?.('config-container-account-image');return validateDeploymentShape(config,{image:offImage(config.account_id,P.candidate),onStage});}
+
+// Pure preparation accepts recognized desired settings only for subsequent live
+// attestation. The shared config-only validator remains strict and no receipt
+// from another run can authorize preservation.
+export function preservableStageSettings(config,{onStage=()=>{}}={}){
+ const original=config.containers?.[0];
+ if(original&&Reflect.ownKeys(original).some(k=>typeof k!=='string'))throw fail();
+ const copy=structuredClone(config),container=copy.containers?.[0];
+ if(!container||typeof container!=='object'||Array.isArray(container))throw fail();
+ const desired={};
+ for(const key of KNOWN_CONTAINER_SETTINGS){if(Object.hasOwn(container,key)){desired[key]=container[key];delete container[key];}}
+ validateStageConfig(copy,{onStage});
+ if(Object.keys(desired).length){normalizeDesiredAppSettings(desired);if(desired.name!==undefined&&desired.name!=='crate-pds-pds')throw fail();}
+ return desired;
+}
 
 // Build only the Worker JS bundle, never a Container image. This runs before
 // credentials are supplied to Wrangler. Upload exactly these bytes no-bundle.
@@ -39,7 +55,7 @@ export function prepareOffBundle({env,root,tmp,execute=execFileSync,onStage=()=>
  if(JSON.parse(exactFile(join(root,'node_modules/wrangler/package.json'),8192)).version!=='4.158.0')throw fail();
  onStage('protected-config');
  const config=prepareOffStage(env,{onStage}),input=join(tmp,'source.json'),bundle=join(tmp,'bundle'),upload=join(tmp,'upload.json');
- onStage('config-contract');validateStageConfig(config,{onStage});
+ onStage('config-contract');preservableStageSettings(config,{onStage});
  config.main=join(root,'src/index.ts');
  onStage('bundle-build');mkdirSync(bundle,{mode:0o700});privateJSON(input,config);
  const safe={PATH:'/usr/bin:/bin',HOME:tmp,TMPDIR:tmp,CI:'true',WRANGLER_SEND_METRICS:'false',WRANGLER_LOG:'error'};
@@ -65,7 +81,7 @@ export async function moduleHash(response){
 // only live entry below enforces account/config, GitHub context and proof files.
 export function createOffTransport({account,cfToken,deployToken,root,tmp,journal,env,onCheckpoint=()=>{},onStage=()=>{},onFailure=()=>{},expiresAt=Infinity,fetchImpl=fetch,now=()=>Math.floor(Date.now()/1000),sleep=ms=>new Promise(r=>setTimeout(r,ms)),prepare=prepareOffBundle}){
  const api=`https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/crate-pds`;
- let scope,prepared,selectedWorker,selectedScript,target,ordinary,baseline,baselineMeta,postUsed=false,publishUsed=false,restoreUsed=false;
+ let scope,prepared,selectedWorker,selectedScript,target,ordinary,baseline,baselineMeta,desiredSettings={},postUsed=false,publishUsed=false,restoreUsed=false;
  const context=new AsyncLocalStorage();
  const bounded=async(ms,fn)=>{
   if(scope)throw fail();const controller=new AbortController();scope=controller.signal;
@@ -93,6 +109,17 @@ export function createOffTransport({account,cfToken,deployToken,root,tmp,journal
    return new Response(Buffer.concat(parts),{status:response.status,headers:response.headers});
   }finally{await response?.body?.cancel().catch(()=>{});}
  }
+ async function attestSettings(worker,script){
+  if(!Object.keys(desiredSettings).length)return;
+  onStage('application-settings-attestation');
+  // Recheck the frozen private configuration before each write boundary.
+  if(!prepared||hash(exactFile(prepared.configPath,262144))!==prepared.configHash)throw fail();
+  const selected=baselineMeta?.bindings?.filter(b=>b.name==='PDS'&&b.type==='durable_object_namespace'&&b.class_name==='Pds'&&(b.script_name===undefined||b.script_name==='crate-pds'));
+  if(selected?.length!==1||!/^[a-f0-9]{32}$/.test(selected[0].namespace_id??''))throw fail();
+  const receipt=await attestApplicationSettings({account,token:cfToken,expected:{accountHash:hash(account),worker,scriptEtag:script,namespaceId:selected[0].namespace_id,applicationName:'crate-pds-pds'},desired:desiredSettings,fetchImpl:scopedFetch,now});
+  if(receipt.result!=='matched'||receipt.failedStage!==null||!Number.isSafeInteger(receipt.observedAt)||now()<receipt.observedAt||now()-receipt.observedAt>30)throw fail();
+  authority();
+ }
  async function snapshotInternal(){
   onStage('provider-metadata');const first=await provider.metadata();
   onStage('runtime-status');const status=await provider.json(ADMIN+'/_deploy/status',{limit:4096});
@@ -115,12 +142,13 @@ export function createOffTransport({account,cfToken,deployToken,root,tmp,journal
  const snapshot=(ms=30000)=>bounded(Math.min(30000,ms),snapshotInternal);
  async function latestIs(id){const r=await special('/versions?per_page=1'),v=await r.json();if(v.success!==true||v.result?.items?.length!==1||v.result.items[0].id!==id)throw fail();}
  async function prepareImages(digests){
+  await bounded(30000,()=>attestSettings(selectedWorker??P.worker,selectedScript??P.script));
   await journal.phase('image-prepare-attempt');
   await bounded(95000,async()=>{
    const until=now()+90;
    for(const digest of digests){
     let ready=false;
-    while(now()<until){authority();const r=await special('@image-prepare','POST',{image:offImage(account,digest)});const p=await r.json();
+    while(now()<until){await attestSettings(selectedWorker??P.worker,selectedScript??P.script);authority();const r=await special('@image-prepare','POST',{image:offImage(account,digest)});const p=await r.json();
      if(p.success!==true)throw fail();if(p.result?.status==='ready'){ready=true;break;}
      if(p.result?.status!=='pending')throw fail();await sleep(Math.min(2000,Math.max(0,(until-now())*1000)));
     }if(!ready)throw fail();
@@ -149,6 +177,8 @@ export function createOffTransport({account,cfToken,deployToken,root,tmp,journal
    if(prepared||pins.revision!==P.revision||pins.manifest!==P.candidate||pins.ociConfig!==P.config)throw fail();
    onStage('source-prepare');prepared=prepare({env,root,tmp,onStage});
    onStage('config-live-match');const projected=JSON.parse(exactFile(prepared.configPath,262144));
+   if(projected.containers){const shape={...projected,main:'src/index.ts'};for(const k of ['no_bundle','find_additional_modules','upload_source_maps'])delete shape[k];desiredSettings=preservableStageSettings(shape);}
+   await bounded(30000,()=>attestSettings(P.worker,P.script));
    const liveVars=Object.fromEntries(baselineMeta.bindings.filter(b=>b.type==='plain_text').map(b=>[b.name,b.text]));
    if(canonical(projected.vars??{})!==canonical(liveVars))throw fail();
    onStage('latest-uploaded-version');await bounded(15000,()=>latestIs(P.worker));
@@ -157,6 +187,7 @@ export function createOffTransport({account,cfToken,deployToken,root,tmp,journal
   async claim(id){return journal.claim(id);},
   async publish(proof){
    if(publishUsed||!prepared||proof.script!==prepared.script||hash(exactFile(prepared.bundlePath,1048576))!==prepared.script||hash(exactFile(prepared.configPath,262144))!==prepared.configHash)throw fail();publishUsed=true;
+   await bounded(30000,()=>attestSettings(P.worker,P.script));
    await journal.phase('upload-attempt');
    const immediatelyBefore=await snapshot();
    onStage('snapshot-validation');validateOffSnapshot(immediatelyBefore,{account,worker:P.worker,digest:P.rollback,script:P.script,ordinary:baseline,now:now()});authority();
@@ -172,6 +203,7 @@ export function createOffTransport({account,cfToken,deployToken,root,tmp,journal
      containers:[{name:'crate-pds-pds',class_name:'Pds',images:{pds:offImage(account,P.candidate)}}]};
     const bytes=exactFile(prepared.bundlePath,1048576);if(hash(bytes)!==prepared.script)throw fail();
     const form=new FormData();form.set('metadata',JSON.stringify(metadata));form.set('index.js',new File([bytes],'index.js',{type:'application/javascript+module'}));
+    await bounded(30000,()=>attestSettings(P.worker,P.script));
     selectedWorker=await bounded(30000,async()=>{authority();const r=await special('/versions?bindings_inherit=strict','POST',form),v=await r.json();if(v.success!==true||!uuid(v.result?.id)||v.result.id===P.worker)throw fail();return v.result.id;});
     await bounded(15000,()=>latestIs(selectedWorker));
     await bounded(15000,async()=>{
@@ -179,8 +211,10 @@ export function createOffTransport({account,cfToken,deployToken,root,tmp,journal
      if(v.success!==true||!isDeepStrictEqual(v.result?.resources?.script_runtime?.containers,metadata.containers))throw fail();
      onStage('snapshot-validation');validateOffSnapshot({meta,status:{desired:offImage(account,P.candidate),current:offImage(account,P.rollback),running:true},observedAt:now()},{account,worker:selectedWorker,digest:P.candidate,ordinary:baseline,now:now(),healthy:false});
     });
+    await bounded(30000,()=>attestSettings(P.worker,P.script));
     await journal.phase('activate-version-attempt');
     const source=await snapshot();onStage('snapshot-validation');validateOffSnapshot(source,{account,worker:P.worker,digest:P.rollback,script:P.script,ordinary:baseline,now:now()});authority();
+    await bounded(30000,()=>attestSettings(P.worker,P.script));
     await bounded(20000,async()=>{authority();const r=await special('/deployments','POST',{strategy:'percentage',versions:[{version_id:selectedWorker,percentage:100}],code_update_strategy:'immediate'}),d=await r.json();if(d.success!==true||d.result?.strategy!=='percentage'||d.result?.versions?.length!==1||d.result.versions[0].version_id!==selectedWorker||d.result.versions[0].percentage!==100)throw fail();});
    }catch{
     onFailure();
@@ -210,6 +244,7 @@ export function createOffTransport({account,cfToken,deployToken,root,tmp,journal
   },
   async restart(image){
    if(postUsed||image!==offImage(account,target))throw fail();postUsed=true;
+   await bounded(30000,()=>attestSettings(selectedWorker,selectedScript));
    await journal.phase('restart-attempt');
    return bounded(75000,async()=>{
     const meta=await provider.metadata(),s=await provider.json(ADMIN+'/_deploy/status',{limit:4096});
@@ -223,7 +258,7 @@ export function createOffTransport({account,cfToken,deployToken,root,tmp,journal
    while(now()<until){
     const s=await snapshot();
     onStage('snapshot-validation');ordinary=validateOffSnapshot(s,{account,worker:selectedWorker,digest:target,script:selectedScript,ordinary,now:now(),healthy:false});
-    if(s.status.current===offImage(account,target)&&s.status.running&&s.health.ok&&s.uiOk&&s.cardStatus===404)return s;
+    if(s.status.current===offImage(account,target)&&s.status.running&&s.health.ok&&s.uiOk&&s.cardStatus===404){await bounded(30000,()=>attestSettings(selectedWorker,selectedScript));return s;}
     await sleep(Math.min(2000,Math.max(0,(until-now())*1000)));
    }throw fail();
   },

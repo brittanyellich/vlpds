@@ -1,6 +1,6 @@
 //! Private consent transport. Mount only on the trusted service listener.
 
-use super::{CleanupTarget, Observation, Recovery, Request};
+use super::{CleanupTarget, Observation, Recovery, Request, State as GrantState};
 use crate::xrpc::agent_dispatch::{Binding, Grant};
 use crate::xrpc::{authn, App};
 use axum::{
@@ -138,6 +138,7 @@ enum Operation {
         client_id: String,
         binding: Binding,
     },
+    InspectGrant(Evidence),
     Approve(Evidence),
     Revoke(Evidence),
     IssuerCleaned(Evidence),
@@ -354,9 +355,10 @@ async fn execute(mount: &Mount, recovery: &Recovery<'_>, operation: Operation) -
         }
         operation => {
             let evidence = match &operation {
-                Operation::Approve(evidence) | Operation::Revoke(evidence) | Operation::IssuerCleaned(evidence) => {
-                    evidence
-                }
+                Operation::InspectGrant(evidence)
+                | Operation::Approve(evidence)
+                | Operation::Revoke(evidence)
+                | Operation::IssuerCleaned(evidence) => evidence,
                 _ => unreachable!(),
             };
             let grant = Grant {
@@ -366,6 +368,18 @@ async fn execute(mount: &Mount, recovery: &Recovery<'_>, operation: Operation) -
                 owner: recovery.owner(),
             };
             let observed = Observation { grant, client: &evidence.client_id, correlation: &evidence.correlation };
+            if matches!(operation, Operation::InspectGrant(_)) {
+                return match recovery.get(&evidence.approval).await {
+                    Ok(Some(intent))
+                        if recovery.check_observation(&intent, &observed).is_ok()
+                            && matches!(&intent.state, GrantState::Bound { grant } if grant == &evidence.grant_id) =>
+                    {
+                        Json(intent.request.binding).into_response()
+                    }
+                    Ok(_) => StatusCode::NOT_FOUND.into_response(),
+                    Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                };
+            }
             let success = match operation {
                 Operation::Approve(_) => matches!(recovery.issued(&evidence.approval, &observed).await, Ok(true)),
                 Operation::Revoke(_) => recovery.reconcile_lost_redirect(&evidence.approval, &observed).await.is_ok(),

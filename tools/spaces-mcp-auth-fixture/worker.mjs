@@ -252,13 +252,15 @@ export default {
       !BRIDGE_TOKEN || !SIGNER || !OWNER_PDS || !OWNER_PDS_ORIGIN || !SPACES || !SPACES_URL || !BINDINGS
       || !isHttpsOrigin(origin)
     ))) return new Response(null, { status: 503 });
+    const management = url.pathname === "/grants";
     const browserApproval = BRIDGE_TOKEN && url.pathname === "/authorize" && request.method === "POST";
     const enrollmentRelay = isolated && ENROLLMENT_RELAY === "true";
     const nativeSignIn = enrollmentRelay && ATPROTO_SIGN_IN === "true";
     const callback = enrollmentRelay && url.pathname === "/spaces-callback";
-    const expectedOrigin = callback ? OWNER_PDS_ORIGIN : browserApproval ? origin : null;
+    const ownerForm = browserApproval || (management && request.method === "POST");
+    const expectedOrigin = callback ? OWNER_PDS_ORIGIN : ownerForm ? origin : null;
     if (url.origin !== origin || request.headers.get("Origin") !== expectedOrigin ||
-        ((browserApproval || callback) && url.search)) {
+        ((browserApproval || callback || management) && url.search)) {
       return new Response(null, { status: 403 });
     }
     const mcp = origin + "/mcp";
@@ -289,6 +291,94 @@ export default {
     const authorizeRedirect = (target) => new Response(null, { status: 303, headers: {
       Location: target, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
     } });
+    function grantPage(content, allowIssuer = false) {
+      return new Response(`<!doctype html><meta charset="utf-8"><title>Manage preview grants</title>
+        <h1>Manage preview grants</h1>${content}`, { headers: {
+        "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+        "Content-Security-Policy": `default-src 'none'; form-action 'self'${allowIssuer ? " " + OWNER_PDS_ORIGIN : ""}; frame-ancestors 'none'; base-uri 'none'`,
+        "Referrer-Policy": "origin",
+      } });
+    }
+    async function ownedGrant(ownerSession, userId, grant) {
+      if (grant.userId !== userId) return null;
+      const evidence = revocationEvidence(`grant:${userId}:${grant.id}`, grant, origin, BINDINGS);
+      if (!evidence) return null;
+      const result = await recordGrant("inspect-grant", ownerSession, evidence);
+      if (result.status === 404) return null;
+      if (!result.ok) throw new Error("Preview grant lookup unavailable");
+      return { evidence, binding: await result.json() };
+    }
+    async function manageGrants(ownerSession, selected) {
+      const identity = await recordGrant("owner", ownerSession);
+      if (!identity.ok) return new Response(null, { status: 401 });
+      const { did } = await identity.json();
+      const userId = base64url(encoder.encode(did));
+      if (JSON.parse(BINDINGS)[userId]?.ownerDid !== did) return new Response(null, { status: 403 });
+      const items = [];
+      let cursor;
+      do {
+        const page = await api.listUserGrants(userId, { cursor });
+        items.push(...page.items);
+        cursor = page.cursor;
+      } while (cursor);
+      if (selected) {
+        const grant = items.find(({ id }) => id === selected.grantId);
+        if (!grant || grant.clientId !== selected.clientId || grant.resource !== mcp ||
+            grant.metadata?.correlation !== selected.correlation) return new Response(null, { status: 409 });
+        const current = await ownedGrant(ownerSession, userId, grant);
+        if (!current || current.binding.agent !== selected.agent || current.binding.space !== selected.space) {
+          return new Response(null, { status: 409 });
+        }
+        await api.revokeGrant(selected.grantId, userId);
+        return grantPage('<p>Grant revoked.</p><a href="/grants">Manage preview grants</a>');
+      }
+      const rows = (await Promise.all(items.map(async (grant) => {
+        const owned = await ownedGrant(ownerSession, userId, grant);
+        if (!owned) return null;
+        const client = await api.lookupClient(grant.clientId);
+        return { ...owned.evidence, ...owned.binding, name: client?.clientName, createdAt: grant.createdAt };
+      }))).filter(Boolean);
+      if (!rows.length) return grantPage("<p>No active preview grants.</p>");
+      const id = crypto.randomUUID();
+      if (!await store.put("manage", id, { ownerSession, rows })) return new Response(null, { status: 503 });
+      return grantPage(`<form method="post" action="/grants"><input type="hidden" name="manage" value="${id}">
+        <fieldset><legend>Select the exact grant to revoke</legend>${rows.map((row, index) => `<p><label>
+        <input type="radio" name="grant" value="${index}" required>
+        ${escapeHtml(row.name ?? "OAuth client")} · Client ID <code>${escapeHtml(row.clientId)}</code>
+        · Agent <code>${escapeHtml(row.agent)}</code> · Space <code>${escapeHtml(row.space)}</code>
+        · Grant ID <code>${escapeHtml(row.grantId)}</code> · ${escapeHtml(new Date(row.createdAt * 1000).toISOString())}
+        </label></p>`).join("")}</fieldset><button>Revoke selected grant</button></form>`);
+    }
+    if (management) {
+      if (!nativeSignIn) return new Response(null, { status: 404 });
+      if (request.method === "GET") return grantPage(`<form method="post" action="/grants">
+        <label>Owner handle <input name="handle" autocomplete="username" required></label>
+        <button>Sign in</button></form>`, true);
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      if (!request.headers.get("Content-Type")?.startsWith("application/x-www-form-urlencoded")) {
+        return new Response(null, { status: 415 });
+      }
+      const form = await request.formData();
+      if (form.has("manage")) {
+        const pending = await store.take("manage", form.get("manage"));
+        const choice = form.get("grant");
+        const row = typeof choice === "string" && /^(0|[1-9][0-9]*)$/.test(choice) && pending?.rows[Number(choice)];
+        return row ? manageGrants(pending.ownerSession, row) : new Response(null, { status: 400 });
+      }
+      return startOwnerLogin(form.get("handle"), { management: true });
+    }
+    async function startOwnerLogin(handle, next) {
+      if (typeof handle !== "string" || !handle || handle.length > 253) return new Response(null, { status: 400 });
+      const started = await recordGrant("login-start", null, { handle });
+      if (!started.ok) return new Response(null, { status: 403 });
+      const { state, context, authorizationUrl } = await started.json();
+      const target = authorizationTarget(authorizationUrl);
+      if (!validConsentId(state) || !state.startsWith("login-") || typeof context !== "string" || !context || !target) {
+        return new Response(null, { status: 503 });
+      }
+      if (!await store.put("login", state, { ...next, context })) return new Response(null, { status: 503 });
+      return authorizeRedirect(target);
+    }
     async function ownerReview(authorizationUrl, ownerSession) {
       const identity = await recordGrant("owner", ownerSession);
       if (!identity.ok) return new Response(null, { status: 401 });
@@ -323,7 +413,8 @@ export default {
         if (!finished.ok) return new Response(null, { status: 403 });
         const { session } = await finished.json();
         if (typeof session !== "string" || !session) return new Response(null, { status: 403 });
-        return ownerReview(pending.authorizationUrl, `Preview ${session}`);
+        const ownerSession = `Preview ${session}`;
+        return pending.management ? manageGrants(ownerSession) : ownerReview(pending.authorizationUrl, ownerSession);
       }
       const pending = await store.take("enrollment", state);
       if (!pending) return new Response(null, { status: 400 });
@@ -384,17 +475,7 @@ export default {
           }
         } else {
           if (nativeSignIn) {
-            const handle = form.get("handle");
-            if (typeof handle !== "string" || !handle || handle.length > 253) return new Response(null, { status: 400 });
-            const started = await recordGrant("login-start", null, { handle });
-            if (!started.ok) return new Response(null, { status: 403 });
-            const { state, context, authorizationUrl } = await started.json();
-            const target = authorizationTarget(authorizationUrl);
-            if (!validConsentId(state) || !state.startsWith("login-") || typeof context !== "string" || !context || !target) return new Response(null, { status: 503 });
-            if (!await store.put("login", state, { authorizationUrl: pending.authorizationUrl, context })) {
-              return new Response(null, { status: 503 });
-            }
-            return authorizeRedirect(target);
+            return startOwnerLogin(form.get("handle"), { authorizationUrl: pending.authorizationUrl });
           }
           const login = await OWNER_PDS.fetch(new URL("/xrpc/com.atproto.server.createSession", OWNER_PDS_ORIGIN), {
             method: "POST",

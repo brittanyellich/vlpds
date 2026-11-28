@@ -1,4 +1,4 @@
-import { OAuthAuthorizationServer, OAuthResourceServer } from "./provider.mjs";
+import { AuthorizationError, OAuthAuthorizationServer, OAuthResourceServer } from "./provider.mjs";
 
 import { DurableObject } from "cloudflare:workers";
 
@@ -167,10 +167,16 @@ function escapeHtml(value) {
 async function consentPage(store, authorizationUrl, auth, verified, enrollmentOrigin, nativeSignIn = false) {
   const id = crypto.randomUUID();
   if (!await store.put("consent", id, { authorizationUrl, verified })) return new Response(null, { status: 503 });
-  // Browsers apply form-action to redirects too. The provider has already
-  // validated the client callback against its registration.
-  const next = enrollmentOrigin ? new URL(enrollmentOrigin) : verified && new URL(auth.redirectUri);
-  const formAction = next && ["https:", "http:"].includes(next.protocol) ? " " + next.origin : "";
+  // The browser checks form-action on redirects. A participant choice can
+  // go to the PDS for enrollment or directly to the registered callback.
+  const destinations = new Set();
+  if (enrollmentOrigin) destinations.add(new URL(enrollmentOrigin).origin);
+  if (verified && (!enrollmentOrigin || (verified.participants?.length && !verified.shared))) {
+    // parseAuthRequest already verified the exact callback URI against the registration.
+    const callback = new URL(auth.redirectUri);
+    if (["https:", "http:"].includes(callback.protocol)) destinations.add(callback.origin);
+  }
+  const formAction = [...destinations].map((origin) => " " + origin).join("");
   return new Response(`<!doctype html><meta charset="utf-8">
     <title>Approve disposable Spaces chat</title>
     <h1>Approve disposable Spaces chat</h1>
@@ -334,7 +340,13 @@ export default {
       let authorizationRequest = request;
       if (BRIDGE_TOKEN && url.pathname === "/authorize") {
         if (request.method === "GET") {
-          const auth = await api.parseAuthRequest(request);
+          let auth;
+          try {
+            auth = await api.parseAuthRequest(request);
+          } catch (error) {
+            if (error instanceof AuthorizationError) return new Response(null, { status: 400 });
+            throw error;
+          }
           if (!fixture && !targetsMcp(auth)) return new Response(null, { status: 400 });
           return consentPage(store, request.url, auth, undefined, nativeSignIn ? new URL(OWNER_PDS_ORIGIN).origin : undefined, nativeSignIn);
         }

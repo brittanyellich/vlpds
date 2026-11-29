@@ -18,6 +18,7 @@ pub struct Profile {
     storage: Storage,
     pub wrapping_key_file: PathBuf,
     issuer: String,
+    mcp_resource_path: Option<String>,
     dispatch_signer: Option<String>,
     enrollment_redirect: Option<String>,
     https_enrollment: Option<HttpsEnrollment>,
@@ -76,6 +77,19 @@ impl Profile {
                         .is_some_and(|space| space.authority == owner && space.record.is_none()),
                 "Invalid EXP-711 owner binding"
             );
+        }
+        let production_issuer = profile.issuer == "https://chat.crate.social";
+        let fixture_issuer = profile.https_enrollment.as_ref().is_some_and(|config| config.fixture_tls.is_some())
+            && reqwest::Url::parse(&profile.issuer).is_ok_and(|url| url.host_str() == Some("127.0.0.1"));
+        match profile.mcp_resource_path.as_deref() {
+            None if !production_issuer => {}
+            Some("/mcp/v1") if production_issuer || fixture_issuer => {
+                anyhow::ensure!(
+                    profile.dispatch_signer.is_some() && profile.https_enrollment.is_some(),
+                    "Versioned MCP requires a signed HTTPS profile"
+                );
+            }
+            _ => anyhow::bail!("Invalid MCP resource path for this issuer"),
         }
         if !profile.shared_participants.is_empty() {
             anyhow::ensure!(
@@ -225,6 +239,10 @@ impl Profile {
         LoopbackOAuth::https(origin, None, None)
     }
 
+    fn resource(&self) -> String {
+        format!("{}{}", self.issuer, self.mcp_resource_path.as_deref().unwrap_or("/mcp"))
+    }
+
     pub fn dispatch(&self, origin: &str) -> anyhow::Result<Option<vlpds::xrpc::agent_dispatch_route::Mount>> {
         self.dispatch_signer
             .as_deref()
@@ -232,9 +250,9 @@ impl Profile {
                 use vlpds::xrpc::agent_dispatch_route::Mount;
                 let oauth = self.transport(origin)?;
                 if self.shared_participants.is_empty() {
-                    Mount::preview_runtime(signer, &self.issuer, oauth)
+                    Mount::preview_runtime(signer, &self.issuer, &self.resource(), oauth)
                 } else {
-                    Mount::shared_preview_runtime(signer, &self.issuer, oauth)
+                    Mount::shared_preview_runtime(signer, &self.issuer, &self.resource(), oauth)
                 }
             })
             .transpose()
@@ -243,7 +261,9 @@ impl Profile {
     pub fn recovery(&self, origin: &str, client: Option<&PreviewClient>) -> anyhow::Result<Mount> {
         let token = std::fs::read_to_string(&self.service_token_file)?;
         let bindings = self.bindings.clone();
-        let mount = Mount::new(&self.issuer, token.trim_end(), move |owner| bindings.get(owner).cloned())?;
+        let mount = Mount::new_with_resource(&self.issuer, &self.resource(), token.trim_end(), move |owner| {
+            bindings.get(owner).cloned()
+        })?;
         let participants = self.shared_participants.clone();
         let mount = mount.with_participants(move |owner| participants.get(owner).cloned().unwrap_or_default());
         if let Some(client) = client {

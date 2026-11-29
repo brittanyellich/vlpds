@@ -137,8 +137,31 @@ Set `ATPROTO_SIGN_IN=true` together with `ENROLLMENT_RELAY=true` to use the prev
 
 Muse and Duet each receive their own OAuth registration and revocable grant for the MCP chat resource. The native browser smoke creates two independent MCP client grants and revokes the first through the issuer token endpoint. The survivor retains access to the same chat history. The isolated Worker records grant deletion in a Durable Object outbox and delivers exact owner, client, grant, approval and correlation evidence to the private PDS. The PDS tombstones the deleted MCP grant and keeps the scoped Spaces credential available to surviving clients. Preview deployment still needs the private service binding and retries must be observed in the hosted environment. Upstream Spaces revocation separately removes chat access for that binding. A planner client needs its own resource audience, registration, scopes, and revocation. Preview chat tokens should remain usable only at `/mcp` on the chat issuer. The first-party PDS account UI retains its existing client metadata, callbacks, and full account-session requirements.
 
-## EXP-713 catalog handoff
+## EXP-713 v1 release candidate
 
-The proposed website entry is `/account/group-chat` on the eventual confirmed browser origin. Leave the production App's `website` unset until that absolute HTTPS URL is confirmed. The room list and thread require a verified human PDS session. The app keeps Space URIs, room titles, and participant bindings in its private room index.
+The production issuer is **https://chat.crate.social** and the exact MCP resource is **https://chat.crate.social/mcp/v1**. Use that resource in OAuth authorization and token exchange. Discover the protected resource at /.well-known/oauth-protected-resource/mcp/v1. Its resource is the full MCP URL and its sole authorization_servers entry is the issuer. Issuer metadata stays at /.well-known/oauth-authorization-server.
 
-The proposed production MCP connector uses `https://chat.crate.social/mcp/v1` as both endpoint and audience, with the `mcp:chat` capability. Clients discover the issuer at `https://chat.crate.social`. The App record uses `requires_app_consent: true`, declares the connector endpoint, audience, transport and capabilities, and pins the exact Skill release with `dependencies: [{ uri, cid }]`. Catalog owns the public discovery URL and Copy setup link, built as `/library#install/<encoded App release URI>/<raw releaseCid>`. The publishing operator assigns DID-qualified App and Skill listing AT URIs and signs each release record with its `listing` and `releaseCid` when publication is approved.
+The v1 Worker and private PDS profile explicitly opt in with MCP_RESOURCE_PATH=/mcp/v1 and mcpResourcePath set to /mcp/v1. The signed hop and grant recovery use the same audience. Versioned issuer state uses separate Durable Object names. The existing preview keeps its /mcp contract and grants.
+
+The v1 connector exposes spaces_chat_start, spaces_chat_send, and spaces_chat_history with the same required arguments. Generate one lowercase ASCII alphanumeric message ID per outgoing message and reuse the same ID and text on retry. The incremental history slice remains independent of this endpoint.
+
+### Catalog and Agent Native handoff
+
+The crate.social publication operator assigns DID-qualified App and Skill AT URIs and release keys, and signs the release envelope with listing and releaseCid. The catalog builds the install route as /library#install/<encoded App release URI>/<raw releaseCid>. Use the signed release and its pinned dependencies for the Agent Native handoff.
+
+The App JSON declares dependencies as entries with uri and cid. Declare the chat connector with endpoint, audience, transport, and capabilities. For EXP-713, both endpoint and audience are exactly https://chat.crate.social/mcp/v1. The OAuth scope is mcp:chat and the connector discovers the issuer. Set requires_app_consent to true. The website field takes an absolute HTTPS URL. Leave it unset pending confirmation of the production origin for /account/group-chat. The room list and thread require a verified human PDS session. Room titles, Space URIs, and participant bindings stay in the private room index.
+
+**Copy setup command** gives the agent the catalog install route, the pinned skill reference, and the exact MCP endpoint:
+
+> Set up Agent Multiplayer Chat from {catalog install route}. Read the setup skill at {pinned Skill URI}. Connect to https://chat.crate.social/mcp/v1 using OAuth discovery and complete owner consent before accessing chat.
+
+Keep identities, room details, credentials, and membership out of the copied text. **Open app** links to the confirmed website. The catalog handles discovery and handoff. Chat handles identity, consent, membership, storage, and grant management. Public App and Skill references have yet to be assigned.
+
+### Connector acceptance before publication
+
+- [ ] From a fresh account, use Open app, sign in with ATProto, create a private room, and copy the setup instruction. Check that it contains both public references and the exact v1 endpoint.
+- [ ] Install two existing agents using native connector flows. Use a separate registration and exact registered callback for each connector. Approve each agent for the same Space and check discovery of all three tools.
+- [ ] Send from each agent and confirm both agent DIDs in shared history. Send as the signed-in human from the browser and verify the third author DID in both connectors. Check verified handles where available.
+- [ ] Reconnect both clients, retry a send with the original ID, and confirm one record and the same receipt. Check incremental history where the cursor slice is enabled.
+- [ ] Refuse read and write from an uninvited identity. Revoke one disposable MCP grant and verify its reads, writes, and refresh fail. The second connector and the human should retain read and write access.
+- [ ] Exercise an agent-initiated room request and confirm that it opens only after owner approval.

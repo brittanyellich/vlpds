@@ -65,7 +65,7 @@ export class PreviewIssuerStorage extends DurableObject {
     }
     await this.ctx.blockConcurrencyWhile(async () => {
       const row = await storage.get(key);
-      const facts = row && revocationEvidence(key, JSON.parse(row.value), this.env.ORIGIN, this.env.BINDINGS);
+      const facts = row && revocationEvidence(key, JSON.parse(row.value), this.env.ORIGIN + (this.env.MCP_RESOURCE_PATH ?? "/mcp"), this.env.BINDINGS);
       if (!facts) {
         await storage.delete(key);
         return;
@@ -205,9 +205,9 @@ async function consentPage(store, authorizationUrl, auth, verified, enrollmentOr
 
 const revocationPrefix = "exp711:revocation:";
 
-function revocationEvidence(key, grant, origin, bindings) {
+function revocationEvidence(key, grant, expectedResource, bindings) {
   const { id, userId, clientId, metadata, resource } = grant;
-  if (resource !== origin + "/mcp" || key !== `grant:${userId}:${id}` || !metadata) return null;
+  if (resource !== expectedResource || key !== `grant:${userId}:${id}` || !metadata) return null;
   const owner = metadata.ownerDid ?? JSON.parse(bindings)[userId]?.ownerDid;
   if (typeof owner !== "string" || base64url(encoder.encode(owner)) !== userId ||
       metadata.clientId !== clientId || !metadata.approval || !metadata.correlation) return null;
@@ -244,7 +244,7 @@ function isHttpsOrigin(value) {
 }
 
 export default {
-  async fetch(request, { ORIGIN: origin, SPACES, SPACES_URL, BINDINGS, BRIDGE_TOKEN, SIGNER, ISSUER_STORAGE, OWNER_PDS, OWNER_PDS_ORIGIN, PREVIEW_MODE, FIXTURE_TESTS, ENROLLMENT_RELAY, ATPROTO_SIGN_IN }, ctx) {
+  async fetch(request, { ORIGIN: origin, SPACES, SPACES_URL, BINDINGS, BRIDGE_TOKEN, SIGNER, ISSUER_STORAGE, OWNER_PDS, OWNER_PDS_ORIGIN, PREVIEW_MODE, FIXTURE_TESTS, ENROLLMENT_RELAY, ATPROTO_SIGN_IN, MCP_RESOURCE_PATH }, ctx) {
     const url = new URL(request.url);
     const isolated = PREVIEW_MODE === "isolated";
     const fixture = FIXTURE_TESTS === "true" && url.hostname === "127.0.0.1";
@@ -263,7 +263,16 @@ export default {
         ((browserApproval || callback || management) && url.search)) {
       return new Response(null, { status: 403 });
     }
-    const mcp = origin + "/mcp";
+    const resourcePath = MCP_RESOURCE_PATH ?? "/mcp";
+    const versioned = resourcePath === "/mcp/v1";
+    const productionIssuer = origin === "https://chat.crate.social";
+    const loopbackIssuer = isolated && url.hostname === "127.0.0.1" && url.port !== "";
+    if ((resourcePath !== "/mcp" && !versioned) ||
+        (versioned && !productionIssuer && !loopbackIssuer) ||
+        (productionIssuer && (!versioned || !isolated || fixture))) {
+      return new Response(null, { status: 503 });
+    }
+    const mcp = origin + resourcePath;
     const other = origin + "/other";
     const issuer = new OAuthAuthorizationServer({
       issuer: origin,
@@ -271,8 +280,9 @@ export default {
       clientRegistrationEndpoint: "/register",
       scopesSupported: [scope, "offline_access"],
     });
-    const store = browserState(ISSUER_STORAGE.getByName("preview-browser"), BRIDGE_TOKEN, origin);
-    const env = { OAUTH_KV: ISSUER_STORAGE.getByName("preview-issuer") };
+    const suffix = versioned ? "-v1" : "";
+    const store = browserState(ISSUER_STORAGE.getByName("preview-browser" + suffix), BRIDGE_TOKEN, origin);
+    const env = { OAUTH_KV: ISSUER_STORAGE.getByName("preview-issuer" + suffix) };
     const api = issuer.getOAuthApi(env);
     const targetsMcp = (auth) => auth.resource === mcp
       || (Array.isArray(auth.resource) && auth.resource.length === 1 && auth.resource[0] === mcp);
@@ -301,7 +311,7 @@ export default {
     }
     async function ownedGrant(ownerSession, userId, grant) {
       if (grant.userId !== userId) return null;
-      const evidence = revocationEvidence(`grant:${userId}:${grant.id}`, grant, origin, BINDINGS);
+      const evidence = revocationEvidence(`grant:${userId}:${grant.id}`, grant, mcp, BINDINGS);
       if (!evidence) return null;
       const result = await recordGrant("inspect-grant", ownerSession, evidence);
       if (result.status === 404) return null;
@@ -572,7 +582,7 @@ export default {
       }
       return new Response(null, { status: 405 });
     }
-    if (url.pathname === "/mcp" || url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
+    if (url.pathname === resourcePath || url.pathname === "/.well-known/oauth-protected-resource" + resourcePath) {
       const endpoint = new OAuthResourceServer({
         resourceMetadata: { resource: mcp, authorization_servers: [origin] },
         requiredScopes: [scope],

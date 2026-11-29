@@ -39,6 +39,15 @@ impl Mount {
         service_token: &str,
         binding: impl Fn(&str) -> Option<Binding> + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
+        Self::new_with_resource(issuer, &format!("{issuer}/mcp"), service_token, binding)
+    }
+
+    pub fn new_with_resource(
+        issuer: &str,
+        resource: &str,
+        service_token: &str,
+        binding: impl Fn(&str) -> Option<Binding> + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
         let url = reqwest::Url::parse(issuer)?;
         anyhow::ensure!(
             url.scheme() == "https" && url.origin().ascii_serialization() == issuer,
@@ -50,7 +59,7 @@ impl Mount {
         );
         Ok(Self {
             issuer: issuer.into(),
-            resource: format!("{issuer}/mcp"),
+            resource: resource.into(),
             service_digest: Sha256::digest(service_token).into(),
             binding: Arc::new(binding),
             participant: None,

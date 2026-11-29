@@ -26,6 +26,8 @@ pub struct Profile {
     bindings: HashMap<String, Binding>,
     #[serde(default)]
     shared_participants: HashMap<String, Vec<Binding>>,
+    #[serde(default)]
+    draft_rooms: bool,
 }
 
 #[derive(Deserialize)]
@@ -91,7 +93,7 @@ impl Profile {
             }
             _ => anyhow::bail!("Invalid MCP resource path for this issuer"),
         }
-        if !profile.shared_participants.is_empty() {
+        if profile.draft_rooms || !profile.shared_participants.is_empty() {
             anyhow::ensure!(
                 profile.dispatch_signer.is_some() && profile.https_enrollment.is_some(),
                 "EXP-711 shared dispatch requires a signer and isolated HTTPS enrollment"
@@ -226,7 +228,8 @@ impl Profile {
                 .ok_or_else(|| anyhow::anyhow!("Invalid scoped preview binding"))?;
             scopes.extend(scope.split_whitespace().map(str::to_owned));
         }
-        PreviewClient::new(origin, redirect, scopes.into_iter().collect::<Vec<_>>().join(" ")).map(Some)
+        let client = PreviewClient::new(origin, redirect, scopes.into_iter().collect::<Vec<_>>().join(" "))?;
+        Ok(Some(if self.draft_rooms { client.with_draft_rooms() } else { client }))
     }
 
     fn transport(&self, origin: &str) -> anyhow::Result<LoopbackOAuth> {
@@ -243,16 +246,33 @@ impl Profile {
         format!("{}{}", self.issuer, self.mcp_resource_path.as_deref().unwrap_or("/mcp"))
     }
 
-    pub fn dispatch(&self, origin: &str) -> anyhow::Result<Option<vlpds::xrpc::agent_dispatch_route::Mount>> {
+    pub fn rooms(&self, origin: &str) -> anyhow::Result<Option<vlpds::xrpc::agent_chat::browser_rooms::Mount>> {
+        if !self.draft_rooms {
+            return Ok(None);
+        }
+        let mount = vlpds::xrpc::agent_chat::browser_rooms::Mount::new(
+            &self.issuer,
+            &self.resource(),
+            self.transport(origin)?,
+            Vec::new(),
+        )?;
+        Ok(Some(mount.with_room_setup()))
+    }
+
+    pub fn dispatch(
+        &self,
+        origin: &str,
+        rooms: Option<vlpds::xrpc::agent_chat::browser_rooms::Mount>,
+    ) -> anyhow::Result<Option<vlpds::xrpc::agent_dispatch_route::Mount>> {
         self.dispatch_signer
             .as_deref()
             .map(|signer| {
                 use vlpds::xrpc::agent_dispatch_route::Mount;
                 let oauth = self.transport(origin)?;
-                if self.shared_participants.is_empty() {
+                if rooms.is_none() && self.shared_participants.is_empty() {
                     Mount::preview_runtime(signer, &self.issuer, &self.resource(), oauth)
                 } else {
-                    Mount::shared_preview_runtime(signer, &self.issuer, &self.resource(), oauth)
+                    Mount::shared_preview_runtime_with_rooms(signer, &self.issuer, &self.resource(), oauth, rooms)
                 }
             })
             .transpose()
@@ -266,6 +286,7 @@ impl Profile {
         })?;
         let participants = self.shared_participants.clone();
         let mount = mount.with_participants(move |owner| participants.get(owner).cloned().unwrap_or_default());
+        let mount = if self.draft_rooms { mount.with_setup_participants() } else { mount };
         if let Some(client) = client {
             return Ok(mount.with_https_enrollment(client, self.transport(origin)?));
         }
@@ -285,7 +306,11 @@ struct Callback {
 
 impl Profile {
     pub fn callback(&self, pds_origin: &str, client: Option<&PreviewClient>) -> anyhow::Result<axum::Router> {
-        use axum::{extract::Query, response::Html, routing::get};
+        use axum::{
+            extract::Query,
+            response::{Html, IntoResponse},
+            routing::get,
+        };
         if self.dispatch_signer.is_none() {
             return Ok(axum::Router::new());
         }
@@ -303,6 +328,7 @@ impl Profile {
         );
         let relay = reqwest::Url::parse(&format!("{}/spaces-callback", self.issuer))?;
         let issuer = pds_origin.to_owned();
+        let draft_rooms = self.draft_rooms;
         Ok(router.route(
             PREVIEW_CALLBACK,
             get(move |Query(input): Query<Callback>| async move {
@@ -316,6 +342,36 @@ impl Profile {
                     })
                 {
                     return Err(axum::http::StatusCode::BAD_REQUEST);
+                }
+                if let Some(room_state) = input.state.strip_prefix("room.") {
+                    if !draft_rooms {
+                        return Err(axum::http::StatusCode::BAD_REQUEST);
+                    }
+                    let (operation, nonce) = room_state.split_once('.').ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                    if operation.is_empty()
+                        || operation.len() > 64
+                        || !operation.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                        || nonce.len() != 43
+                        || !nonce.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                    {
+                        return Err(axum::http::StatusCode::BAD_REQUEST);
+                    }
+                    let mut target =
+                        reqwest::Url::parse(&format!("{issuer}/account/group-chat/chat-consent/{operation}"))
+                            .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?;
+                    target
+                        .query_pairs_mut()
+                        .append_pair("code", &input.code)
+                        .append_pair("state", &input.state)
+                        .append_pair("iss", &issuer);
+                    let fragment = target.query().map(str::to_owned);
+                    target.set_query(None);
+                    target.set_fragment(fragment.as_deref());
+                    return Ok((
+                        [("cache-control", "no-store"), ("referrer-policy", "no-referrer")],
+                        axum::response::Redirect::to(target.as_str()),
+                    )
+                        .into_response());
                 }
                 Ok((
                     [
@@ -339,8 +395,96 @@ impl Profile {
 </form>"#,
                         input.code, input.state
                     )),
-                ))
+                )
+                    .into_response())
             }),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn draft_callback_returns_to_room_with_fragment() {
+        let origin = "https://pds.example";
+        let mut profile: Profile = serde_json::from_value(serde_json::json!({
+            "recoveryListen": "127.0.0.1:12345",
+            "storage": {
+                "endpoint": "https://storage.example",
+                "bucket": "unused",
+                "accessKeyFile": "/unused",
+                "secretKeyFile": "/unused"
+            },
+            "wrappingKeyFile": "/unused",
+            "issuer": "https://chat.example",
+            "dispatchSigner": "did:example:signer",
+            "enrollmentRedirect": format!("{origin}{PREVIEW_CALLBACK}"),
+            "serviceTokenFile": "/unused",
+            "bindings": {},
+            "draftRooms": true
+        }))
+        .unwrap();
+        let private_space = "at:space/did:plc:abcdefghijklmnopqrstuvwx/com.example.mcpchat/privateroom";
+        let scope = credentials::requested_scope(&Binding {
+            agent: "did:plc:abcdefghijklmnopqrstuvwx".into(),
+            space: private_space.into(),
+        })
+        .unwrap();
+        let callback = format!("{origin}{PREVIEW_CALLBACK}");
+        let client = PreviewClient::new(origin, &callback, scope).unwrap();
+        let router = profile.callback(origin, Some(&client)).unwrap();
+        for path in [PREVIEW_CLIENT_PATH, PREVIEW_LOGIN_CLIENT_PATH] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(path).body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(metadata["scope"], "atproto");
+            assert_eq!(metadata["redirect_uris"], serde_json::json!([callback]));
+            assert!(!String::from_utf8_lossy(&body).contains("privateroom"));
+        }
+        let nonce = "a".repeat(43);
+        let request = |state: &str, issuer: &str| {
+            let mut target = reqwest::Url::parse(&format!("{origin}{PREVIEW_CALLBACK}")).unwrap();
+            target
+                .query_pairs_mut()
+                .append_pair("code", "test-code")
+                .append_pair("state", state)
+                .append_pair("iss", issuer);
+            Request::builder().uri(target.as_str()).body(axum::body::Body::empty()).unwrap()
+        };
+        let state = format!("room.draft1.{nonce}");
+        let response = router.clone().oneshot(request(&state, origin)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let target = reqwest::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        assert_eq!(target.origin().ascii_serialization(), origin);
+        assert_eq!(target.path(), "/account/group-chat/chat-consent/draft1");
+        assert!(target.query().is_none());
+        let fragment = target.fragment().unwrap();
+        assert!(fragment.contains("code=test-code"));
+        assert!(fragment.contains(&format!("state={state}")));
+        for (state, issuer) in
+            [("room.draft1.short", origin), ("room...bad", origin), (&state, "https://other.example")]
+        {
+            assert_eq!(router.clone().oneshot(request(state, issuer)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        }
+
+        profile.draft_rooms = false;
+        let legacy = profile.callback(origin, None).unwrap();
+        let response = legacy.clone().oneshot(request(&state, origin)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = legacy.oneshot(request("mcp-existing", origin)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let page = std::str::from_utf8(&body).unwrap();
+        assert!(page.contains("action=\"https://chat.example/spaces-callback\""));
+        assert!(page.contains("name=\"state\" value=\"mcp-existing\""));
     }
 }

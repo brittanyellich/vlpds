@@ -442,7 +442,7 @@ impl Bridge {
                 .any(|record| { record["authorDid"] == sent["authorDid"] && record["cid"] == sent["cid"] })));
         }
         if let Some(fixture) = &browser {
-            check_browser_rooms(s, fixture, [muse, duet]).await;
+            check_browser_rooms(s, srv, fixture, self, owner, [muse, duet]).await;
             for id in ["muse", "duet"] {
                 let page = Self::chat_result(self.chat_call(owner, id, HISTORY, history.clone()).await).await;
                 let rows = page["messages"].as_array().unwrap();
@@ -703,7 +703,7 @@ async fn browser_room_fixture(
     )
     .unwrap();
     let transport = LoopbackOAuth::with_listener(&s.app.public_url, &s.url).unwrap();
-    let mount = Mount::new(ISSUER, RESOURCE, transport, vec![room]).unwrap();
+    let mount = Mount::new(ISSUER, RESOURCE, transport, vec![room]).unwrap().with_room_setup();
     let scope = credentials::requested_scope(&Binding { agent: human.did.clone(), space: space.into() }).unwrap();
     let key = DpopKey::new();
     let flow = Flow::loopback(&scope, &key);
@@ -736,24 +736,513 @@ async fn browser_room_fixture(
     BrowserRoomFixture { mount, human, outsider }
 }
 
-async fn check_browser_rooms(s: &TestServer, fixture: &BrowserRoomFixture, agents: [&Account; 2]) {
+async fn check_browser_rooms(
+    s: &TestServer,
+    srv: &Srv,
+    fixture: &BrowserRoomFixture,
+    bridge: &Bridge,
+    owner: &Account,
+    agents: [&Account; 2],
+) {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let router = vlpds::server::public_router(&s.app).merge(fixture.mount.routes(s.app.clone()));
+    let transport =
+        vlpds::xrpc::agent_chat::oauth_client::LoopbackOAuth::with_listener(&s.app.public_url, &s.url).unwrap();
+    let chat = Mount::shared_preview_runtime_with_rooms(
+        &bridge.signer,
+        ISSUER,
+        RESOURCE,
+        transport,
+        Some(fixture.mount.clone()),
+    )
+    .unwrap();
+    let router = vlpds::server::public_router(&s.app)
+        .merge(fixture.mount.routes(s.app.clone()))
+        .merge(chat.routes(s.app.clone()));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut child = tokio::process::Command::new("node")
         .arg("ui/scripts/test-group-chat.mjs")
-        .arg(origin)
+        .arg(&origin)
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let input = json!({"human":fixture.human.handle,"outsider":fixture.outsider.handle,"password":oauth::PASSWORD,
+    let input = json!({"human":fixture.human.handle,"outsider":fixture.outsider.handle,"owner":owner.handle,"ownerDid":owner.did,"oauthOrigin":s.app.public_url,"password":oauth::PASSWORD,
         "authors":[agents[0].did,agents[1].did,fixture.human.did]});
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).await.unwrap();
     let status = tokio::time::timeout(std::time::Duration::from_secs(45), child.wait()).await.unwrap().unwrap();
     assert!(status.success());
+    let operation = "scopedcreation";
+    let input = json!({"operationId": operation, "title": "Scoped Space creation",
+        "agents": [agents[0].did, agents[1].did]});
+    let draft = srv
+        .http
+        .post(format!("{origin}/xrpc/vlpds.groupChat.prepareRoom"))
+        .bearer_auth(&owner.jwt)
+        .json(&input)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<J>()
+        .await
+        .unwrap();
+    let room_key = draft["spaceKey"].as_str().unwrap();
+    let request = json!({"operationId": operation});
+    let method = "vlpds.groupChat.createRoomSpace";
+    let without_consent =
+        srv.http.post(format!("{origin}/xrpc/{method}")).bearer_auth(&owner.jwt).json(&request).send().await.unwrap();
+    assert_eq!(without_consent.status(), 401);
+    let scope = format!(
+        "space:com.example.mcpchat?authority=self&skey={room_key}&collection={}&manage=create",
+        vlpds::xrpc::agent_chat::credentials::MESSAGE
+    );
+    let creator =
+        crate::common::spaces::SpaceClient::for_account(s, &owner.did, &owner.handle, &owner.jwt, &scope).await;
+    let write = |grant: &crate::common::spaces::SpaceClient, method: &str, data: J| {
+        let client = &srv.http;
+        let url = format!("{origin}/xrpc/{method}");
+        let htu = format!("{}/xrpc/{method}", s.app.public_url.trim_end_matches('/'));
+        let proof = grant.key.proof("POST", &htu, Some(&grant.access));
+        let request = client
+            .post(url)
+            .header("Authorization", format!("DPoP {}", grant.access))
+            .header("DPoP", proof)
+            .json(&data);
+        async move { request.send().await.unwrap() }
+    };
+    let created = write(&creator, method, request.clone()).await.error_for_status().unwrap().json::<J>().await.unwrap();
+    assert_eq!(created["space"], format!("at:space/{}/com.example.mcpchat/{room_key}", owner.did));
+    let retry = write(&creator, method, request.clone()).await.error_for_status().unwrap().json::<J>().await.unwrap();
+    assert_eq!(retry, created);
+    assert!(!write(&creator, method, json!({"operationId": "wrongroom"})).await.status().is_success());
+    let approve = "vlpds.groupChat.approveRoomMembers";
+    assert!(!write(&creator, approve, request.clone()).await.status().is_success());
+    let manager = crate::common::spaces::SpaceClient::for_account(
+        s,
+        &owner.did,
+        &owner.handle,
+        &owner.jwt,
+        &scope.replace("manage=create", "manage=update"),
+    )
+    .await;
+    assert_eq!(write(&manager, approve, request.clone()).await.status(), 200);
+    assert_eq!(write(&manager, approve, request.clone()).await.status(), 200);
+    let binding = Binding { agent: owner.did.clone(), space: created["space"].as_str().unwrap().into() };
+    let scope = vlpds::xrpc::agent_chat::credentials::requested_scope(&binding).unwrap();
+    let key = DpopKey::new();
+    let client = Flow::loopback(&scope, &key);
+    let tokens = oauth::grant(srv, &mut Browser::default(), &client, owner).await;
+    let refresh = tokens.refresh.as_deref().unwrap();
+    let draft_path = "/xrpc/vlpds.groupChat.prepareRoom";
+    let cannot_propose = srv
+        .http
+        .post(format!("{origin}{draft_path}"))
+        .header("Authorization", format!("DPoP {}", tokens.access))
+        .header("DPoP", key.proof("POST", &format!("{}{draft_path}", s.app.public_url), Some(&tokens.access)))
+        .json(&json!({"operationId": "chatgrantdraft", "title": "Unexpected", "agents": [agents[0].did]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cannot_propose.status(), 401);
+    let setup_scope =
+        format!("atproto rpc:vlpds.groupChat.prepareRoom?aud={}%23group_chat_setup", s.app.config.service_did);
+    let setup_key = DpopKey::new();
+    let setup_client = Flow::loopback(&setup_scope, &setup_key);
+    let setup_token = oauth::grant(srv, &mut Browser::default(), &setup_client, owner).await;
+    let setup_path = "/xrpc/vlpds.groupChat.prepareRoom";
+    let proposed = srv
+        .http
+        .post(format!("{origin}{setup_path}"))
+        .header("Authorization", format!("DPoP {}", setup_token.access))
+        .header(
+            "DPoP",
+            setup_key.proof("POST", &format!("{}{setup_path}", s.app.public_url), Some(&setup_token.access)),
+        )
+        .json(&json!({"operationId": "setupgrantdraft", "title": "Setup grant draft", "agents": [agents[0].did]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proposed.status(), 200);
+    assert_eq!(proposed.json::<J>().await.unwrap()["reviewPath"], "/account/group-chat/setup/setupgrantdraft");
+    let sign_in_only = "/xrpc/vlpds.groupChat.listRooms";
+    let cannot_read = srv
+        .http
+        .get(format!("{origin}{sign_in_only}"))
+        .header("Authorization", format!("DPoP {}", setup_token.access))
+        .header(
+            "DPoP",
+            setup_key.proof("GET", &format!("{}{sign_in_only}", s.app.public_url), Some(&setup_token.access)),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cannot_read.status(), 401);
+    let wrong_audience = "atproto rpc:vlpds.groupChat.prepareRoom?aud=did:web:other.example%23group_chat_setup";
+    let wrong_key = DpopKey::new();
+    let wrong_client = Flow::loopback(wrong_audience, &wrong_key);
+    let wrong_token = oauth::grant(srv, &mut Browser::default(), &wrong_client, owner).await;
+    let denied = srv
+        .http
+        .post(format!("{origin}{setup_path}"))
+        .header("Authorization", format!("DPoP {}", wrong_token.access))
+        .header(
+            "DPoP",
+            wrong_key.proof("POST", &format!("{}{setup_path}", s.app.public_url), Some(&wrong_token.access)),
+        )
+        .json(&json!({"operationId": "wrongaudience", "title": "Unexpected", "agents": [agents[0].did]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    for (method, nsid, body, status) in [
+        ("POST", "createRoomSpace", json!({"operationId": "setupgrantdraft"}), 403),
+        ("POST", "approveRoomMembers", json!({"operationId": "setupgrantdraft"}), 403),
+        ("GET", "getHistory?room=setupgrantdraft", J::Null, 401),
+        ("POST", "send", json!({"room": "setupgrantdraft", "messageId": "notallowed", "text": "No access"}), 401),
+    ] {
+        let path = format!("/xrpc/vlpds.groupChat.{nsid}");
+        let htu = format!("{}{}", s.app.public_url, path.split('?').next().unwrap());
+        let blocked = srv
+            .http
+            .request(method.parse().unwrap(), format!("{origin}{path}"))
+            .header("Authorization", format!("DPoP {}", setup_token.access))
+            .header("DPoP", setup_key.proof(method, &htu, Some(&setup_token.access)))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status().as_u16(), status, "{nsid}: {}", blocked.text().await.unwrap());
+    }
+
+    let outsider_auth = owner_credentials(s, &fixture.outsider).await;
+    assert!(fixture
+        .mount
+        .enroll(&s.app, &outsider_auth, operation, &client.client_id, &key.private_bytes(), refresh)
+        .await
+        .is_err());
+    let owner_auth = owner_credentials(s, owner).await;
+    assert!(fixture
+        .mount
+        .enroll(&s.app, &owner_auth, operation, &client.client_id, &key.private_bytes(), refresh)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message)));
+    let listing = srv
+        .http
+        .get(format!("{origin}/xrpc/vlpds.groupChat.listRooms"))
+        .bearer_auth(&owner.jwt)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<J>()
+        .await
+        .unwrap();
+    assert_eq!(listing["setupDrafts"][operation]["ownerChatReady"], true);
+    assert_eq!(listing["rooms"], json!([]));
+    for agent in agents {
+        let binding = Binding { agent: agent.did.clone(), space: created["space"].as_str().unwrap().into() };
+        assert!(vlpds::xrpc::agent_chat::credentials::enroll_agent(
+            &s.app,
+            &owner.did,
+            &binding,
+            &client.client_id,
+            &key.private_bytes(),
+            refresh,
+        )
+        .await
+        .is_err());
+        let scope = vlpds::xrpc::agent_chat::credentials::requested_scope(&binding).unwrap();
+        let agent_key = DpopKey::new();
+        let agent_client = Flow::loopback(&scope, &agent_key);
+        let tokens = oauth::grant(srv, &mut Browser::default(), &agent_client, agent).await;
+        assert!(vlpds::xrpc::agent_chat::credentials::enroll_agent(
+            &s.app,
+            &owner.did,
+            &binding,
+            &agent_client.client_id,
+            &agent_key.private_bytes(),
+            tokens.refresh.as_deref().unwrap(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message)));
+    }
+    let activate = || {
+        srv.http
+            .post(format!("{origin}/xrpc/vlpds.groupChat.activateRoom"))
+            .bearer_auth(&owner.jwt)
+            .json(&json!({"operationId": operation}))
+    };
+    let pending = activate().send().await.unwrap().json::<J>().await.unwrap();
+    assert_eq!(pending["error"], "RoomGrantsPending");
+
+    use tower::ServiceExt;
+    let service = "local-disposable-grant-service-key";
+    let recovery = vlpds::xrpc::agent_grant_recovery::http::Mount::new(ISSUER, service, |_| None)
+        .unwrap()
+        .with_setup_participants();
+    let recovery = recovery.private_router(s.app.clone());
+    let recover = |body: J| {
+        recovery.clone().oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/internal/agent-grant-recovery")
+                .header("Authorization", format!("Bearer {service}"))
+                .header("X-Vlpds-Owner-Session", format!("Bearer {}", owner.jwt))
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let identity = recover(json!({"operation": "owner"})).await.unwrap();
+    assert_eq!(identity.status(), 200);
+    let identity: J = serde_json::from_slice(&axum::body::to_bytes(identity.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(identity["did"], owner.did);
+    assert!(identity["binding"].is_null());
+    let participants = identity["participants"].as_array().unwrap();
+    assert_eq!(participants.iter().filter(|binding| binding["space"] == created["space"]).count(), 2);
+    for agent in agents {
+        assert!(participants.contains(&json!({"agent": agent.did, "space": created["space"]})));
+    }
+    let (space_prefix, _) = created["space"].as_str().unwrap().rsplit_once('/').unwrap();
+    let unapproved_space = format!("{space_prefix}/unapproved");
+    let wrong_space = recover(json!({
+        "operation": "begin-participant",
+        "approval": hex::encode(Sha256::digest("different-room")),
+        "clientId": "setup-client-0",
+        "binding": {"agent": agents[0].did, "space": unapproved_space},
+    }))
+    .await
+    .unwrap();
+    assert_eq!(wrong_space.status(), 403);
+    let list_rooms = || srv.http.get(format!("{origin}/xrpc/vlpds.groupChat.listRooms")).bearer_auth(&owner.jwt);
+    for (i, agent) in agents.iter().enumerate() {
+        let approval = hex::encode(Sha256::digest(format!("room-setup-{i}")));
+        let grant_id = format!("setupagent{i}");
+        let started = recover(json!({"operation": "begin-participant", "approval": approval,
+            "clientId": format!("setup-client-{i}"), "binding": {"agent": agent.did, "space": created["space"]}}))
+        .await
+        .unwrap();
+        assert_eq!(started.status(), 200);
+        let started: J =
+            serde_json::from_slice(&axum::body::to_bytes(started.into_body(), 4096).await.unwrap()).unwrap();
+        let approved = recover(json!({"operation": "approve", "approval": approval,
+            "clientId": format!("setup-client-{i}"), "grantId": grant_id, "correlation": started["correlation"]}))
+        .await
+        .unwrap();
+        assert_eq!(approved.status(), 204);
+        let listed: J = list_rooms().send().await.unwrap().json().await.unwrap();
+        let approved_agents = listed["setupDrafts"][operation]["approvedAgents"].as_array().unwrap();
+        assert_eq!(approved_agents.len(), i + 1);
+        for approved_agent in &agents[..=i] {
+            assert!(approved_agents.contains(&json!(approved_agent.did)));
+        }
+        assert_eq!(listed["rooms"], json!([]));
+        if i == 0 {
+            let pending: J = activate().send().await.unwrap().json().await.unwrap();
+            assert_eq!(pending["error"], "RoomGrantsPending");
+        }
+    }
+    assert_eq!(activate().send().await.unwrap().status(), 200);
+    let listed: J = list_rooms().send().await.unwrap().json().await.unwrap();
+    assert_eq!(listed["rooms"], json!([{"id": operation, "title": "Scoped Space creation"}]));
+
+    let sent = srv
+        .http
+        .post(format!("{origin}/xrpc/vlpds.groupChat.send"))
+        .bearer_auth(&owner.jwt)
+        .json(&json!({"room": operation, "messageId": "owner", "text": "Owner in new room"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<J>()
+        .await
+        .unwrap();
+    assert_eq!(sent["authorDid"], owner.did);
+    let chat_rpc = |id: &str, name: &str, arguments: J| {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+        .to_string();
+        let mut claims = bridge.claims(owner, id);
+        claims["body_sha256"] = json!(hex::encode(Sha256::digest(body.as_bytes())));
+        srv.http
+            .post(format!("{origin}/xrpc/{METHOD}"))
+            .bearer_auth(Bridge::sign(&bridge.key, &claims))
+            .body(body)
+            .send()
+    };
+    for (i, agent) in agents.iter().enumerate() {
+        let grant_id = format!("setupagent{i}");
+        let started = Bridge::chat_result(chat_rpc(&grant_id, "spaces_chat_start", json!({})).await.unwrap()).await;
+        assert_eq!(started["conversationId"], room_key);
+        let sent = Bridge::chat_result(
+            chat_rpc(
+                &grant_id,
+                "spaces_chat_send",
+                json!({
+                    "conversationId": room_key, "messageId": "agent", "text": "Agent in new room",
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sent["authorDid"], agent.did);
+    }
+    let history = Bridge::chat_result(
+        chat_rpc("setupagent1", "spaces_chat_history", json!({"conversationId": room_key})).await.unwrap(),
+    )
+    .await;
+    assert_eq!(history["messages"].as_array().unwrap().len(), 3, "{history}");
+    let browser_history = || srv.http.get(format!("{origin}/xrpc/vlpds.groupChat.getHistory?room={operation}"));
+    let browser_messages = browser_history()
+        .bearer_auth(&owner.jwt)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<J>()
+        .await
+        .unwrap();
+    assert_eq!(browser_messages["messages"].as_array().unwrap().len(), 3, "{browser_messages}");
+    assert_eq!(browser_history().bearer_auth(&fixture.outsider.jwt).send().await.unwrap().status(), 404);
+    let removal = manager
+        .post(
+            "com.atproto.memberspace.removeMembers",
+            json!({
+                "space": created["space"], "dids": [agents[0].did],
+            }),
+        )
+        .await;
+    assert_eq!(removal.status, 200);
+    let roster = recover(json!({"operation": "owner"})).await.unwrap();
+    assert_eq!(roster.status(), 200);
+    let roster: J = serde_json::from_slice(&axum::body::to_bytes(roster.into_body(), 8192).await.unwrap()).unwrap();
+    let room_choices: Vec<_> = roster["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|binding| binding["space"] == created["space"])
+        .collect();
+    assert_eq!(room_choices, vec![&json!({"agent": agents[1].did, "space": created["space"]})]);
+    let replay = write(&manager, approve, request).await;
+    assert_eq!(replay.json::<J>().await.unwrap()["error"], "MembershipAlreadySubmitted");
+    assert_eq!(
+        chat_rpc("setupagent0", "spaces_chat_history", json!({"conversationId": room_key})).await.unwrap().status(),
+        401
+    );
+    let surviving = Bridge::chat_result(
+        chat_rpc("setupagent1", "spaces_chat_history", json!({"conversationId": room_key})).await.unwrap(),
+    )
+    .await;
+    assert_eq!(surviving["messages"].as_array().unwrap().len(), 2, "{surviving}");
+    let browser_after = browser_history()
+        .bearer_auth(&owner.jwt)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<J>()
+        .await
+        .unwrap();
+    assert_eq!(browser_after["messages"].as_array().unwrap().len(), 2, "{browser_after}");
+    let renewed = srv
+        .http
+        .post(format!("{origin}/xrpc/vlpds.groupChat.beginOwnerChat"))
+        .bearer_auth(&owner.jwt)
+        .json(&json!({"operationId": operation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renewed.status(), 200, "{}", renewed.text().await.unwrap());
+    let listed: J = list_rooms().send().await.unwrap().json().await.unwrap();
+    let (single_operation, single_draft) = listed["setupDrafts"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, draft)| draft["title"] == "Single-agent setup draft")
+        .unwrap();
+    let single_key = single_draft["spaceKey"].as_str().unwrap();
+    let agent = agents[0];
+    let binding = Binding { agent: agent.did.clone(), space: format!("{space_prefix}/{single_key}") };
+    let scope = vlpds::xrpc::agent_chat::credentials::requested_scope(&binding).unwrap();
+    let key = DpopKey::new();
+    let client = Flow::loopback(&scope, &key);
+    let tokens = oauth::grant(srv, &mut Browser::default(), &client, agent).await;
+    assert!(vlpds::xrpc::agent_chat::credentials::enroll_agent(
+        &s.app,
+        &owner.did,
+        &binding,
+        &client.client_id,
+        &key.private_bytes(),
+        tokens.refresh.as_deref().unwrap(),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.message)));
+    let approval = hex::encode(Sha256::digest("single-agent-room"));
+    let issued = recover(json!({"operation": "begin-participant", "approval": approval,
+        "clientId": "single-client", "binding": binding}))
+    .await
+    .unwrap();
+    assert_eq!(issued.status(), 200);
+    let issued: J = serde_json::from_slice(&axum::body::to_bytes(issued.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        recover(json!({"operation": "approve", "approval": approval, "clientId": "single-client",
+        "grantId": "singleroomgrant", "correlation": issued["correlation"]}))
+        .await
+        .unwrap()
+        .status(),
+        204
+    );
+    assert_eq!(
+        srv.http
+            .post(format!("{origin}/xrpc/vlpds.groupChat.activateRoom"))
+            .bearer_auth(&owner.jwt)
+            .json(&json!({"operationId": single_operation}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let started = Bridge::chat_result(chat_rpc("singleroomgrant", "spaces_chat_start", json!({})).await.unwrap()).await;
+    assert_eq!(started["conversationId"], single_key, "{started}");
+    let wrong_room = Bridge::chat_result(
+        chat_rpc("singleroomgrant", "spaces_chat_history", json!({"conversationId": room_key})).await.unwrap(),
+    )
+    .await;
+    assert_eq!(wrong_room, json!({"code": "conversation_unavailable"}));
+    let sent = Bridge::chat_result(
+        chat_rpc(
+            "singleroomgrant",
+            "spaces_chat_send",
+            json!({"conversationId": single_key, "messageId": "singlemsg", "text": "Hello from the invited agent"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(sent["authorDid"], agent.did, "{sent}");
+    let history: J = srv
+        .http
+        .get(format!("{origin}/xrpc/vlpds.groupChat.getHistory?room={single_operation}"))
+        .bearer_auth(&owner.jwt)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history["messages"].as_array().unwrap().len(), 1);
     server.abort();
 }
 

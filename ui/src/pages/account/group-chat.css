@@ -20,8 +20,14 @@
   overflow-wrap: anywhere;
 }
 
-.group-chat-messages strong {
+.group-chat-messages strong,
+.group-chat-author summary {
   font-size: 0.875rem;
+}
+
+.group-chat-author summary {
+  cursor: pointer;
+  font-weight: 700;
 }
 
 .group-chat-messages p {

@@ -78,6 +78,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/.well-known/oauth-authorization-server", get(authorization_server_metadata).options(preflight))
         .route("/oauth/jwks", get(jwks).options(preflight))
         .route(client::FIRST_PARTY_PATH, get(first_party_metadata).options(preflight))
+        .route(&format!("{}{{key}}", client::PREVIEW_ROOM_CLIENT_PREFIX), get(draft_client_metadata))
         .route("/oauth/par", post(par).options(preflight))
         .route("/oauth/token", post(token).options(preflight))
         .route("/oauth/revoke", post(revoke).options(preflight))
@@ -93,6 +94,15 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/account/unlink", post(account_unlink))
         .route("/xrpc/vlpds.oauth.listSessions", get(xrpc_list_sessions))
         .route("/xrpc/vlpds.oauth.revokeSession", post(xrpc_revoke_session))
+}
+
+async fn draft_client_metadata(
+    State(app): AppState,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> Result<Response, StatusCode> {
+    let client = app.config.preview_oauth_client.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let metadata = client.draft_metadata(&app, &key).await.ok_or(StatusCode::NOT_FOUND)?;
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], axum::Json(metadata)).into_response())
 }
 
 /// Handle, DID or email to DID; global lookups, so any node can resolve.
@@ -1073,6 +1083,10 @@ async fn space_names(
 
 /// `RequestManager.setAuthorized`.
 async fn issue_code(app: &App, mut flow: Flow, did: &str) -> Response {
+    if flow.client.preview_subject.as_deref().is_some_and(|subject| subject != did) {
+        let _ = store::put_request(app, &flow.id, None).await;
+        return redirect_error(app, &flow.req.params, "access_denied", "The selected account cannot approve this room");
+    }
     if let Err(e) = ensure_active_any(app, did).await {
         let _ = store::put_request(app, &flow.id, None).await;
         return redirect_error(app, &flow.req.params, "access_denied", &format!("Account unavailable: {}", e.message));

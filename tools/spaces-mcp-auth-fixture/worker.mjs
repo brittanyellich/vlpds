@@ -182,7 +182,7 @@ async function consentPage(store, authorizationUrl, auth, verified, enrollmentOr
     <h1>Approve disposable Spaces chat</h1>
     ${verified ? `<p>Owner <code>${escapeHtml(verified.did)}</code></p>
     ${verified.participants?.length && !verified.shared ? "" : `<p>Agent <code>${escapeHtml(verified.binding.agent)}</code></p>`}
-    <p>Space <code>${escapeHtml(verified.binding.space)}</code></p>`
+    ${verified.binding ? `<p>Space <code>${escapeHtml(verified.binding.space)}</code></p>` : ""}`
     : "<p>Sign in with a disposable PDS owner account to review the requested access.</p>"}
     <p>Client <code>${escapeHtml(auth.clientId)}</code></p>
     <p>Resource <code>${escapeHtml(auth.resource)}</code></p>
@@ -190,7 +190,7 @@ async function consentPage(store, authorizationUrl, auth, verified, enrollmentOr
       <input type="hidden" name="consent" value="${id}">
       ${verified?.participants?.length && !verified.shared ? `<label>Agent <select name="participant" required>
         <option value="">Select an agent</option>
-        ${verified.participants.map(({ agent }, i) => `<option value="${i}">${escapeHtml(agent)}</option>`).join("")}
+        ${verified.participants.map(({ agent, space }, i) => `<option value="${i}">${escapeHtml(agent)} · ${escapeHtml(space)}</option>`).join("")}
       </select></label>` : ""}
       ${verified ? '<button>Approve access</button>'  : `<label>Owner handle <input name="handle" autocomplete="username" required></label>
       ${nativeSignIn ? "" : '<label>Password <input name="password" type="password" autocomplete="current-password" required></label>'}
@@ -323,7 +323,8 @@ export default {
       if (!identity.ok) return new Response(null, { status: 401 });
       const { did } = await identity.json();
       const userId = base64url(encoder.encode(did));
-      if (JSON.parse(BINDINGS)[userId]?.ownerDid !== did) return new Response(null, { status: 403 });
+      // The private owner lookup authenticates the DID. Grant inspection below
+      // separately proves the exact client, participant, and Space.
       const items = [];
       let cursor;
       do {
@@ -393,7 +394,7 @@ export default {
       const identity = await recordGrant("owner", ownerSession);
       if (!identity.ok) return new Response(null, { status: 401 });
       const { did, binding, participants } = await identity.json();
-      if (!binding?.agent || !binding?.space) return new Response(null, { status: 403 });
+      if (!participants?.length && (!binding?.agent || !binding?.space)) return new Response(null, { status: 403 });
       const auth = await api.parseAuthRequest(new Request(authorizationUrl));
       let enrolled = false;
       if (nativeSignIn && !participants?.length) {
@@ -465,7 +466,7 @@ export default {
           approvedBinding = pending.verified;
           if (approvedBinding.participants?.length && !approvedBinding.shared) {
             const choice = form.get("participant");
-            if (typeof choice !== "string" || !/^(0|[1-9][0-9]?)$/.test(choice)) return new Response(null, { status: 400 });
+            if (typeof choice !== "string" || !/^(0|[1-9][0-9]{0,2})$/.test(choice)) return new Response(null, { status: 400 });
             const binding = approvedBinding.participants[Number(choice)];
             if (!binding || !enrollmentRelay) return new Response(null, { status: 403 });
             const status = await recordGrant("participant-enrollment-status", ownerSession, { binding });
@@ -513,7 +514,11 @@ export default {
           // The issuer uses colon-delimited storage keys. Encode the DID
           // losslessly as its issuer subject and retain the DID for dispatch.
           const userId = base64url(encoder.encode(did));
-          if (JSON.parse(BINDINGS)[userId]?.ownerDid === did) owner = { userId };
+          if (JSON.parse(BINDINGS)[userId]?.ownerDid === did) {
+            owner = { userId };
+          } else if (approvedBinding?.shared && approvedBinding.did === did) {
+            owner = { userId, ownerDid: did };
+          }
         }
       } else if (!BRIDGE_TOKEN) {
         owner = owners.get(request.headers.get("X-Fixture-Owner"));
@@ -601,11 +606,13 @@ export default {
               const verified = await api.unwrapToken(authenticated.auth.token);
               if (!verified || verified.userId !== authenticated.auth.userId || !verified.grantId
                   || authenticated.auth.audience !== mcp) return new Response(null, { status: 401 });
-              const binding = JSON.parse(BINDINGS)[verified.userId];
-              if (!binding) return new Response(null, { status: 403 });
+              const ownerDid = JSON.parse(BINDINGS)[verified.userId]?.ownerDid ?? authenticated.props?.ownerDid;
+              if (typeof ownerDid !== "string" || base64url(encoder.encode(ownerDid)) !== verified.userId) {
+                return new Response(null, { status: 403 });
+              }
               body = await request.arrayBuffer();
               if (body.byteLength > 64 * 1024) return new Response(null, { status: 413 });
-              const assertion = await signDispatch(signer, origin, mcp, binding.ownerDid, verified.grantId, body);
+              const assertion = await signDispatch(signer, origin, mcp, ownerDid, verified.grantId, body);
               headers.set("Authorization", `Bearer ${assertion}`);
               target = new URL("/xrpc/" + signer.method, SPACES_URL);
             } else {

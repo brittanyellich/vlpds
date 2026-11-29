@@ -88,10 +88,34 @@ pub(crate) async fn start(
     agent: bool,
 ) -> XResult<Authorization> {
     verify_enrollment_binding(app, owner, binding, agent).await?;
+    start_bound(app, oauth, owner, binding, redirect, agent, None).await
+}
+
+pub(super) async fn start_browser(
+    app: &App,
+    oauth: &LoopbackOAuth,
+    owner: &str,
+    binding: &Binding,
+    redirect: &str,
+    operation: &str,
+) -> XResult<Authorization> {
+    start_bound(app, oauth, owner, binding, redirect, false, Some(operation)).await
+}
+
+async fn start_bound(
+    app: &App,
+    oauth: &LoopbackOAuth,
+    owner: &str,
+    binding: &Binding,
+    redirect: &str,
+    agent: bool,
+    browser_operation: Option<&str>,
+) -> XResult<Authorization> {
+    let browser = browser_operation.is_some();
     if oauth.origin() != app.public_url {
         return Err(denied());
     }
-    let row = state_row(binding, agent)?;
+    let row = consent_row(binding, agent, browser)?;
     let previous = app.get_private(owner, &row).await?;
     if let Some(ref raw) = previous {
         if decode(app, owner, &row, raw).await?.expires > now_secs() {
@@ -103,14 +127,18 @@ pub(crate) async fn start(
         if redirect != client.redirect() {
             return Err(denied());
         }
-        client.id().to_owned()
+        let subject = if agent { &binding.agent } else { owner };
+        client.scoped_client_id(app, subject, &scope).await.map_err(|_| denied())?
     } else {
         check_redirect(redirect).map_err(|_| denied())?;
         reqwest::Url::parse_with_params("http://localhost", [("scope", scope.as_str()), ("redirect_uri", redirect)])
             .map_err(|_| denied())?
             .to_string()
     };
-    let state = random_id("mcp-", 32);
+    let state = match browser_operation {
+        Some(operation) if app.config.preview_oauth_client.is_some() => random_id(&format!("room.{operation}."), 32),
+        _ => random_id("mcp-", 32),
+    };
     let verifier = Zeroizing::new(random_id("", 32));
     let challenge = b64u(Sha256::digest(verifier.as_bytes()));
     let key = SigningKey::generate();
@@ -123,8 +151,11 @@ pub(crate) async fn start(
         ("code_challenge", challenge.as_str()),
         ("code_challenge_method", "S256"),
     ];
-    if agent {
+    if agent || browser {
         fields.push(("login_hint", &binding.agent));
+    }
+    if browser && app.config.preview_oauth_client.is_none() {
+        fields.push(("response_mode", "fragment"));
     }
     let request_uri = oauth.par(&key, &fields).await.ok_or_else(denied)?;
     let pending = Pending {
@@ -169,13 +200,40 @@ pub(crate) async fn finish(
     oauth: &LoopbackOAuth,
     owner: &str,
     binding: &Binding,
+    callback: Callback<'_>,
+    agent: bool,
+) -> XResult<bool> {
+    finish_bound(app, oauth, owner, binding, callback, agent, false).await
+}
+
+pub(super) async fn finish_browser(
+    app: &App,
+    oauth: &LoopbackOAuth,
+    owner: &str,
+    binding: &Binding,
+    callback: Callback<'_>,
+) -> XResult<bool> {
+    finish_bound(app, oauth, owner, binding, callback, false, true).await
+}
+
+fn consent_row(binding: &Binding, agent: bool, browser: bool) -> XResult<String> {
+    let row = state_row(binding, agent)?;
+    Ok(if browser { format!("browser-{row}") } else { row })
+}
+
+async fn finish_bound(
+    app: &App,
+    oauth: &LoopbackOAuth,
+    owner: &str,
+    binding: &Binding,
     Callback { state, issuer, code }: Callback<'_>,
     agent: bool,
+    browser: bool,
 ) -> XResult<bool> {
     if issuer != app.public_url || oauth.origin() != issuer {
         return Err(denied());
     }
-    let row = state_row(binding, agent)?;
+    let row = consent_row(binding, agent, browser)?;
     let raw = app.get_private(owner, &row).await?.ok_or_else(denied)?;
     let pending = decode(app, owner, &row, &raw).await?;
     if &pending.binding != binding || !crate::auth::ct_eq(pending.state.as_bytes(), state.as_bytes()) {
@@ -187,14 +245,18 @@ pub(crate) async fn finish(
     {
         return Err(denied());
     }
-    verify_enrollment_binding(app, owner, binding, agent).await?;
+    if !browser {
+        verify_enrollment_binding(app, owner, binding, agent).await?;
+    }
     let key = Zeroizing::new(b64u_decode(&pending.private_key).ok_or_else(denied)?);
     let signing_key = SigningKey::from_slice(&key).map_err(|_| denied())?;
     let tokens = oauth
         .exchange(&signing_key, &pending.client, &pending.redirect, code, &pending.verifier)
         .await
         .ok_or_else(denied)?;
-    if agent {
+    if browser {
+        credentials::enroll_subject(app, binding, &pending.client, &key, &tokens.refresh, owner).await
+    } else if agent {
         credentials::enroll_agent(app, owner, binding, &pending.client, &key, &tokens.refresh).await
     } else {
         credentials::enroll(app, owner, binding, &pending.client, &key, &tokens.refresh).await

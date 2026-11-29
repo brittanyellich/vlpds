@@ -10,22 +10,28 @@ use vlpds::plc::{self, mock::MockPlc};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable workerd, OAuth bundle, Chrome and Moto executables"]
 async fn standalone_browser_consent_and_chat() {
-    standalone(false, false).await;
+    standalone(false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable workerd, OAuth bundle, Chrome and Moto executables"]
 async fn standalone_shared_browser_consent_and_chat() {
-    standalone(true, false).await;
+    standalone(true, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable workerd, OAuth bundle, Chrome and Moto executables"]
 async fn standalone_v1_browser_consent_and_chat() {
-    standalone(true, true).await;
+    standalone(true, true, false).await;
 }
 
-async fn standalone(shared: bool, versioned: bool) {
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires built account UI, disposable workerd, OAuth bundle, Chrome and Moto executables"]
+async fn standalone_draft_v1_browser_consent_and_chat() {
+    standalone(true, true, true).await;
+}
+
+async fn standalone(shared: bool, versioned: bool, draft_ui: bool) {
     let plc = MockPlc::start().await;
     let rotation = Keypair::generate();
     let audience = "did:web:preview-pds.invalid";
@@ -36,6 +42,8 @@ async fn standalone(shared: bool, versioned: bool) {
         .arg("tools/spaces-mcp-auth-fixture/check-standalone-preview.mjs")
         .arg(env!("CARGO_BIN_EXE_vlpds"))
         .args(inputs)
+        .env("EXP713_DRAFT_SMOKE", if draft_ui { "1" } else { "0" })
+        .env("EXP713_DRAFT_UI", if draft_ui { "1" } else { "0" })
         .env("EXP713_V1_SMOKE", if versioned { "1" } else { "0" })
         .env("EXP711_SHARED_SMOKE", if shared { "1" } else { "0" })
         .stdin(std::process::Stdio::piped())

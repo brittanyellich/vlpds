@@ -18,6 +18,8 @@ const SESSION_SECONDS: i64 = 300;
 #[derive(Serialize, Deserialize)]
 struct Pending {
     owner: String,
+    #[serde(default)]
+    setup: bool,
     verifier: String,
     key: String,
     expires: i64,
@@ -26,6 +28,8 @@ struct Pending {
 #[derive(Serialize, Deserialize)]
 struct AppSession {
     owner: String,
+    #[serde(default)]
+    setup: bool,
     oauth_session: String,
     expires: i64,
 }
@@ -53,7 +57,7 @@ pub(crate) async fn owner_for_handle(app: &App, handle: &str) -> Option<String> 
     app.resolve_handle(&handle).await.ok()?
 }
 
-pub(crate) async fn start(app: &App, oauth: &LoopbackOAuth, owner: &str) -> Option<Value> {
+pub(crate) async fn start(app: &App, oauth: &LoopbackOAuth, owner: &str, setup: bool) -> Option<Value> {
     let client = app.config.preview_oauth_client.as_ref()?.identity();
     if oauth.origin() != app.public_url || internal::account_anywhere(app, owner).await.ok()?.status.is_some() {
         return None;
@@ -79,6 +83,7 @@ pub(crate) async fn start(app: &App, oauth: &LoopbackOAuth, owner: &str) -> Opti
         .await?;
     let pending = Pending {
         owner: owner.into(),
+        setup,
         verifier: verifier.to_string(),
         key: b64u(key.to_bytes()),
         expires: now_secs() + 120,
@@ -117,17 +122,18 @@ pub(crate) async fn finish(
     if did != pending.owner || internal::account_anywhere(app, &did).await.ok()?.status.is_some() {
         return None;
     }
-    let session = AppSession { owner: did, oauth_session: sid, expires: now_secs() + SESSION_SECONDS };
+    let session =
+        AppSession { owner: did, setup: pending.setup, oauth_session: sid, expires: now_secs() + SESSION_SECONDS };
     let clear = Zeroizing::new(serde_json::to_vec(&session).ok()?);
     app.secrets.wrap(Purpose::SpacesChatCredential, &session_subject(app), &clear).await.ok()
 }
 
-pub(crate) async fn verify(app: &App, authorization: &str) -> Option<String> {
+pub(crate) async fn verify(app: &App, authorization: &str, setup: bool) -> Option<String> {
     let client = app.config.preview_oauth_client.as_ref()?.identity();
     let token = authorization.strip_prefix("Preview ")?;
     let clear = app.secrets.unwrap(Purpose::SpacesChatCredential, &session_subject(app), token).await.ok()?;
     let claims: AppSession = serde_json::from_slice(&clear.plaintext).ok()?;
-    if claims.expires <= now_secs() {
+    if claims.setup != setup || claims.expires <= now_secs() {
         return None;
     }
     let session = store::get_session(app, &claims.owner, &claims.oauth_session).await.ok()??;

@@ -53,6 +53,7 @@ pub struct Client {
     /// Inline `jwks` or fetched `jwks_uri`.
     pub jwks: Vec<J>,
     pub loopback: bool,
+    pub(crate) preview_subject: Option<String>,
 }
 
 impl Client {
@@ -568,6 +569,7 @@ pub fn first_party_metadata(public_url: &str) -> J {
     })
 }
 
+pub const PREVIEW_ROOM_CLIENT_PREFIX: &str = "/exp713/room-client/";
 pub const PREVIEW_CLIENT_PATH: &str = "/exp711/client-metadata.json";
 pub const PREVIEW_LOGIN_CLIENT_PATH: &str = "/exp711/sign-in-client.json";
 pub const PREVIEW_CALLBACK: &str = "/exp711/spaces-callback";
@@ -579,6 +581,7 @@ pub struct PreviewClient {
     redirect: String,
     scopes: String,
     origin: String,
+    draft_rooms: bool,
 }
 
 impl PreviewClient {
@@ -597,11 +600,55 @@ impl PreviewClient {
             redirect: redirect.into(),
             scopes,
             origin: origin.into(),
+            draft_rooms: false,
         };
         parse_client_id(&client.id, true).map_err(|_| anyhow::anyhow!("Invalid preview OAuth client ID"))?;
         validate_metadata(&client.id, client.registration(), false, true)
             .map_err(|_| anyhow::anyhow!("Invalid preview OAuth client metadata"))?;
         Ok(client)
+    }
+
+    pub fn with_draft_rooms(mut self) -> Self {
+        self.draft_rooms = true;
+        self
+    }
+
+    pub(crate) fn draft_rooms_enabled(&self) -> bool {
+        self.draft_rooms
+    }
+
+    pub(crate) fn is_draft_client(&self, id: &str) -> bool {
+        self.draft_rooms
+            && id.strip_prefix(&format!("{}{PREVIEW_ROOM_CLIENT_PREFIX}", self.origin)).is_some_and(|key| {
+                key.len() == 43 && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+    }
+
+    pub(crate) async fn scoped_client_id(
+        &self,
+        app: &crate::xrpc::App,
+        subject: &str,
+        scope: &str,
+    ) -> Result<String, OAuthError> {
+        use crate::xrpc::cas::{Cond, Op};
+        if !self.draft_rooms {
+            return Ok(self.id.clone());
+        }
+        let raw = serde_json::to_vec(&(subject, scope))
+            .map_err(|_| OAuthError::server_error("Room registration unavailable"))?;
+        let key = super::util::derive_secret(&app.config.jwt_secret, "preview-room-client");
+        let hash = super::util::b64u(super::util::hmac_sha256(&key, &[&raw]));
+        let id = format!("{}{PREVIEW_ROOM_CLIENT_PREFIX}{hash}", self.origin);
+        let routing = client_routing(&id);
+        let name = "preview-room-registration";
+        let outcome = app
+            .private_cas(&routing, vec![Cond::eq(name, None)], vec![Op::put(name, Some(raw.clone().into()))])
+            .await
+            .map_err(|_| OAuthError::server_error("Room registration unavailable"))?;
+        if !outcome.applied && app.get_private(&routing, name).await.ok().flatten().as_deref() != Some(raw.as_slice()) {
+            return Err(OAuthError::server_error("Room registration unavailable"));
+        }
+        Ok(id)
     }
 
     pub fn id(&self) -> &str {
@@ -627,6 +674,18 @@ impl PreviewClient {
             "dpop_bound_access_tokens": true,
         })
     }
+    pub(crate) async fn draft_metadata(&self, app: &crate::xrpc::App, key: &str) -> Option<J> {
+        let id = format!("{}{PREVIEW_ROOM_CLIENT_PREFIX}{key}", self.origin);
+        if !self.is_draft_client(&id) {
+            return None;
+        }
+        let client = get_client_for_app(app, &id).await.ok()?;
+        let mut metadata = self.metadata();
+        metadata["client_id"] = json!(id);
+        metadata["redirect_uris"] = json!(client.redirect_uris);
+        Some(metadata)
+    }
+
     fn registration(&self) -> J {
         // The authorization server enforces the configured Space scopes.
         // The public client document must not disclose owner DIDs or Space keys.
@@ -636,10 +695,35 @@ impl PreviewClient {
     }
 }
 
+fn room_management_scope(scope: &str) -> bool {
+    scope.split_whitespace().any(|scope| {
+        scope.starts_with("space:com.example.mcpchat?")
+            && scope.split('&').any(|part| matches!(part, "manage=create" | "manage=update"))
+    })
+}
+
 pub async fn get_client_for_app(app: &crate::xrpc::App, id: &str) -> Result<Arc<Client>, OAuthError> {
     if let Some(preview) = &app.config.preview_oauth_client {
         if id == preview.id {
             return Ok(Arc::new(validate_metadata(id, preview.registration(), false, app.config.dev_mode)?));
+        }
+        if preview.is_draft_client(id) {
+            let invalid = || OAuthError::invalid_client("Unknown private room client");
+            let raw = app
+                .get_private(&client_routing(id), "preview-room-registration")
+                .await
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            let (subject, scope): (String, String) = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+            let redirect = if room_management_scope(&scope) {
+                format!("{}{FIRST_PARTY_ACCOUNT_CALLBACK}", preview.origin)
+            } else {
+                preview.redirect.clone()
+            };
+            let scoped = PreviewClient { id: id.into(), scopes: scope, redirect, ..preview.clone() };
+            let mut client = validate_metadata(id, scoped.registration(), false, app.config.dev_mode)?;
+            client.preview_subject = Some(subject);
+            return Ok(Arc::new(client));
         }
         let identity = preview.identity();
         if id == identity.id {
@@ -960,6 +1044,7 @@ fn validate_metadata(client_id: &str, md: J, loopback: bool, dev_mode: bool) -> 
         auth_method,
         jwks,
         loopback,
+        preview_subject: None,
         metadata: md,
     })
 }
@@ -968,6 +1053,69 @@ fn validate_metadata(client_id: &str, md: J, loopback: bool, dev_mode: bool) -> 
 mod tests {
     use super::*;
     use p256::elliptic_curve::Generate;
+
+    #[tokio::test]
+    async fn draft_client_registration_keeps_subject_and_exact_scope() {
+        let origin = "https://pds.example.com";
+        let redirect = format!("{origin}{PREVIEW_CALLBACK}");
+        let preview = PreviewClient::new(origin, &redirect, "atproto".into()).unwrap().with_draft_rooms();
+        let app = crate::server::build(crate::server::Config {
+            public_url: origin.into(),
+            dev_mode: true,
+            preview_oauth_client: Some(preview.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let owner = "did:plc:abcdefghijklmnopqrstuvwx";
+        let agent = "did:plc:bcdefghijklmnopqrstuvwxy";
+        let binding = crate::xrpc::agent_dispatch::Binding {
+            agent: agent.into(),
+            space: format!("at:space/{owner}/com.example.mcpchat/privateroom"),
+        };
+        let scope = crate::xrpc::agent_chat::credentials::requested_scope(&binding).unwrap();
+        let id = preview.scoped_client_id(&app, agent, &scope).await.unwrap();
+        assert!(preview.is_draft_client(&id));
+        assert!(!id.contains("privateroom"));
+        assert_eq!(preview.scoped_client_id(&app, agent, &scope).await.unwrap(), id);
+        assert_ne!(preview.scoped_client_id(&app, owner, &scope).await.unwrap(), id);
+        let configured = PreviewClient::new(origin, &redirect, scope.clone()).unwrap().with_draft_rooms();
+        assert_eq!(configured.scoped_client_id(&app, agent, &scope).await.unwrap(), id);
+        let legacy = PreviewClient::new(origin, &redirect, scope.clone()).unwrap();
+        assert_eq!(legacy.scoped_client_id(&app, agent, &scope).await.unwrap(), legacy.id());
+        let client = get_client_for_app(&app, &id).await.unwrap();
+        assert_eq!(client.preview_subject.as_deref(), Some(agent));
+        assert_eq!(client.scopes.join(" "), scope);
+        assert_eq!(client.default_redirect_uri(), Some(redirect.as_str()));
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+        let router = crate::server::public_router(&app);
+        let request = |url: &str| Request::get(url).body(axum::body::Body::empty()).unwrap();
+        let response = router.clone().oneshot(request(&id)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let metadata: J = serde_json::from_slice(&body).unwrap();
+        assert_eq!(metadata["client_id"], id);
+        assert_eq!(metadata["scope"], "atproto");
+        assert_eq!(metadata["redirect_uris"], json!([redirect]));
+        assert!(!metadata.to_string().contains("privateroom"));
+        assert!(!metadata.to_string().contains(agent));
+
+        let unknown = format!("{origin}/exp713/room-client/{}", "a".repeat(43));
+        assert!(get_client_for_app(&app, &unknown).await.is_err());
+        assert_eq!(router.clone().oneshot(request(&unknown)).await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        for phase in ["create", "update"] {
+            let scope = format!("atproto space:com.example.mcpchat?authority=self&skey=privateroom&collection=com.example.mcpchat.message&manage={phase}");
+            let id = preview.scoped_client_id(&app, owner, &scope).await.unwrap();
+            let client = get_client_for_app(&app, &id).await.unwrap();
+            assert_eq!(client.preview_subject.as_deref(), Some(owner));
+            assert_eq!(client.scopes.join(" "), scope);
+            assert_eq!(client.default_redirect_uri(), Some(format!("{origin}{FIRST_PARTY_ACCOUNT_CALLBACK}").as_str()),);
+            assert!(!client.allows_redirect_uri(&redirect));
+        }
+    }
 
     #[test]
     fn first_party_client_validates() {
@@ -1123,6 +1271,7 @@ mod tests {
             auth_method: "private_key_jwt".into(),
             jwks: vec![jwk],
             loopback: false,
+            preview_subject: None,
         };
         let issuer = "https://pds.example";
         let sign = |exp: i64| {

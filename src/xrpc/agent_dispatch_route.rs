@@ -154,7 +154,17 @@ impl Mount {
         resource: &str,
         oauth: super::agent_chat::oauth_client::LoopbackOAuth,
     ) -> anyhow::Result<Self> {
-        Self::shared_mount(signer, issuer, resource, oauth, None, None)
+        Self::shared_preview_runtime_with_rooms(signer, issuer, resource, oauth, None)
+    }
+
+    pub fn shared_preview_runtime_with_rooms(
+        signer: &str,
+        issuer: &str,
+        resource: &str,
+        oauth: super::agent_chat::oauth_client::LoopbackOAuth,
+        rooms: Option<super::agent_chat::browser_rooms::Mount>,
+    ) -> anyhow::Result<Self> {
+        Self::shared_mount(signer, issuer, resource, oauth, None, rooms)
     }
 
     fn shared_mount(

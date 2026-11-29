@@ -52,8 +52,11 @@ try {
     return route.fulfill({ json: { ...operation, status, ...(status === 'ready' && { did: agentDid }) } })
   })
 
-  await page.goto(origin + '/account')
-  await page.getByLabel('Agent handle').fill('agent.example.com')
+  const handoff = origin + '/account/agents/new?handle=agent.example.com&owner=alice.example.com'
+  await page.goto(handoff)
+  const handleField = page.getByLabel('Agent handle')
+  await handleField.waitFor()
+  assert.equal(await handleField.inputValue(), 'agent.example.com')
   await page.getByLabel('Agent email').fill('disposable@example.com')
   await page.getByLabel('Agent password').fill('synthetic agent password')
   const invite = page.getByLabel('Invite code (required)')
@@ -91,6 +94,9 @@ try {
 
   await page.evaluate((session) => sessionStorage.setItem('vlpds.session', JSON.stringify(session)), bob)
   await page.reload()
+  await page.getByText('Sign out and sign in as that owner', { exact: false }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Create agent', exact: true }).count(), 0)
+  await page.goto(origin + '/account')
   await page.getByRole('button', { name: 'Create agent', exact: true }).waitFor()
   assert.equal(await page.getByText(agentDid, { exact: true }).count(), 0)
   assert.equal(requested.length, aliceChecks)

@@ -23,7 +23,7 @@ function ownerCall<T>(owner: string, method: string, options: CallOpts): Promise
   return call<T>(method, { ...options, auth: `Bearer ${session.accessJwt}` })
 }
 
-export function CreateAgent({ owner }: { owner: string }) {
+export function CreateAgent({ owner, suggestedHandle }: { owner: string; suggestedHandle?: string }) {
   const policy = useLoad<{ inviteCodeRequired?: boolean }>(() => call('com.atproto.server.describeServer'), [])
   const inviteRequired = policy.data?.inviteCodeRequired
   const key = `vlpds.agent.provision.${owner}`
@@ -124,7 +124,7 @@ export function CreateAgent({ owner }: { owner: string }) {
       {canSubmit && (
         <form onSubmit={submit} autoComplete="off">
           <Field label="Agent handle">
-            <input name="handle" required defaultValue={operation?.handle} readOnly={result?.status === 'reserved'} />
+            <input name="handle" required defaultValue={operation?.handle ?? suggestedHandle} readOnly={result?.status === 'reserved'} />
           </Field>
           <Field label="Agent email">
             <input name="email" type="email" required />

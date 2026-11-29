@@ -9,13 +9,16 @@ function requireLoopback(address, label) {
   }
 }
 
-export function previewConfig({ listener, backend, bindings, bridgeToken, signer, ownerPds, ownerPdsOrigin, fixtureTests = true, enrollmentRelay = false, atprotoSignIn = false, storage = "./issuer-state" }) {
+export function previewConfig({ listener, backend, bindings, bridgeToken, signer, ownerPds, ownerPdsOrigin, fixtureTests = true, enrollmentRelay = false, atprotoSignIn = false, resourcePath, storage = "./issuer-state" }) {
   requireLoopback(listener, "Listener");
   requireLoopback(backend, "Spaces backend");
   if (listener === backend) throw new Error("Listener and Spaces backend must be distinct");
   if (Boolean(bridgeToken) !== Boolean(signer)) throw new Error("Signed dispatch requires both fixture inputs");
 
   if (signer) requireLoopback(ownerPds, "Owner PDS");
+  if (resourcePath !== undefined && (resourcePath !== "/mcp/v1" || !signer)) {
+    throw new Error("Versioned resource requires a signed loopback fixture");
+  }
   const literal = JSON.stringify;
   const protocol = signer ? "https" : "http";
   const socket = signer
@@ -36,6 +39,7 @@ const config :Workerd.Config = (
                 (name = "FIXTURE_TESTS", text = ${literal(String(fixtureTests))}),
                 (name = "ISSUER_STORAGE", durableObjectNamespace = "PreviewIssuerStorage"),
                 (name = "ORIGIN", text = ${literal(protocol + "://" + listener)}),
+                ${resourcePath === undefined ? "" : `(name = "MCP_RESOURCE_PATH", text = ${literal(resourcePath)}),`}
                 (name = "SPACES", service = "spaces"),
                 (name = "SPACES_URL", text = ${literal("http://" + backend + "/mcp")}),
                 (name = "BINDINGS", text = ${literal(bindings)}),

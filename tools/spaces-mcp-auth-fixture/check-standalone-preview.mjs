@@ -56,6 +56,8 @@ try {
   const [pds, recovery, worker, storage, clientListener, pdsTls, metrics] = sockets.map((socket) => `127.0.0.1:${socket.address().port}`);
   for (const socket of sockets) await new Promise((resolve) => socket.close(resolve));
   const issuer = `https://${worker}`;
+  const versioned = Boolean(local) && process.env.EXP713_V1_SMOKE === "1";
+  const resourcePath = versioned ? "/mcp/v1" : "/mcp";
   const serviceToken = randomSecret();
   const storageOrigin = `http://${storage}`;
   const bucket = "exp711-standalone";
@@ -121,6 +123,7 @@ try {
   }
   const profileConfig = {
     recoveryListen: recovery, wrappingKeyFile, issuer, serviceTokenFile, bindings: {},
+    ...(versioned && { mcpResourcePath: resourcePath }),
     dispatchSigner: signer.iss, enrollmentRedirect: `${pdsOrigin}/exp711/spaces-callback`,
     ...(local && { httpsEnrollment: { pdsIssuer: pdsOrigin, fixtureTls: {
       caFile: join(directory, "issuer-cert.pem"), listener: pdsTls, plcOrigin: local.plc,
@@ -230,6 +233,7 @@ try {
   const config = await packagePreview({
     directory, provider, listener: worker, backend: recovery, ownerPds: pds, ownerPdsOrigin: pdsOrigin,
     bindings: local ? JSON.stringify({ [Buffer.from(did).toString("base64url")]: { ownerDid: did } }) : "{}",
+    ...(versioned && { resourcePath }),
     bridgeToken: serviceToken, fixtureTests: false, enrollmentRelay: true, atprotoSignIn: Boolean(local), signer,
   });
   function startWorker() {
@@ -242,8 +246,18 @@ try {
   const metadata = await ready(workerProcess, metadataPath);
   const oauth = await metadata.json();
   assert.equal(oauth.issuer, issuer);
-  const resource = await fetch(issuer + "/.well-known/oauth-protected-resource/mcp");
-  assert.equal((await resource.json()).resource, issuer + "/mcp");
+  const resource = await fetch(issuer + "/.well-known/oauth-protected-resource" + resourcePath);
+  const protectedResource = await resource.json();
+  assert.equal(protectedResource.resource, issuer + resourcePath);
+  assert.deepEqual(protectedResource.authorization_servers, [issuer]);
+  const challenge = await fetch(issuer + resourcePath, { method: "POST" });
+  assert.equal(challenge.status, 401);
+  assert.ok(challenge.headers.get("WWW-Authenticate").includes(
+    issuer + "/.well-known/oauth-protected-resource" + resourcePath));
+  if (versioned) {
+    assert.equal((await fetch(issuer + "/mcp", { method: "POST" })).status, 404);
+    assert.equal((await fetch(issuer + "/.well-known/oauth-protected-resource/mcp")).status, 404);
+  }
   assert.equal((await fetch(issuer + "/fixture/revoke")).status, 404);
   await stop(first);
   profileConfig.bindings[did] = binding;
@@ -341,7 +355,7 @@ try {
       })).status, 403);
     }
 
-    const resource = issuer + "/mcp";
+    const resource = issuer + resourcePath;
     async function authorizeClient(name, enroll, participant = 0) {
       const register = await fetch(oauth.registration_endpoint, {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -361,6 +375,11 @@ try {
       const invalid = new URL(start);
       invalid.searchParams.set("redirect_uri", redirect + "-unregistered");
       const refused = await fetch(invalid, { redirect: "manual" });
+      if (versioned) {
+        const wrongAudience = new URL(start);
+        wrongAudience.searchParams.set("resource", issuer + "/mcp");
+        assert.equal((await fetch(wrongAudience, { redirect: "manual" })).status, 400);
+      }
       assert.equal(refused.status, 400, "an unregistered callback must be refused before consent");
       assert.equal(refused.headers.get("Location"), null);
       await browser.navigate(start);
@@ -425,6 +444,12 @@ try {
       protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "standalone-smoke", version: "1" },
     });
     assert.equal(initialized.protocolVersion, "2025-06-18");
+    const listing = await rpc("tools/list", {});
+    assert.deepEqual(listing.tools.map(({ name, inputSchema }) => [name, inputSchema.required]), [
+      ["spaces_chat_start", []],
+      ["spaces_chat_send", ["conversationId", "messageId", "text"]],
+      ["spaces_chat_history", ["conversationId"]],
+    ]);
     const conversationId = "preview";
     assert.deepEqual(await call("spaces_chat_start", {}), { conversationId });
     const args = { conversationId, messageId: "standalone", text: "Synthetic standalone preview" };

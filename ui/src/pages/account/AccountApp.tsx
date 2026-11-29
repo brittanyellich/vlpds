@@ -9,6 +9,7 @@ import { disconnect, finishCallback, holdsSession } from '../../lib/spaces'
 import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
 import { Overview } from './Overview'
+import { GroupChat } from './GroupChat'
 import { Identity } from './Identity'
 import { Security } from './Security'
 import { Collections, Records, RecordView } from './Repo'
@@ -56,6 +57,8 @@ function SignedIn({ p }: { p: string }) {
   let page: JSX.Element
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
+  else if (p === '/account/group-chat') page = <GroupChat key={s.did} />
+  else if ((m = match('/account/group-chat/:room', p))) page = <GroupChat key={s.did} room={m.room} />
   else if (p === '/account/identity') page = <Identity />
   else if (p === '/account/security') page = <Security />
   else if (p === '/account/repo') page = <Collections />

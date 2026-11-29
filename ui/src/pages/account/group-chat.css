@@ -1,0 +1,44 @@
+.group-chat-rooms,
+.group-chat-messages {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.group-chat-rooms a {
+  display: block;
+  padding: 0.65rem 0;
+}
+
+.group-chat-rooms a[aria-current="page"] {
+  font-weight: 700;
+}
+
+.group-chat-messages li {
+  border-bottom: 1px solid var(--rule);
+  padding: 0.75rem 0;
+  overflow-wrap: anywhere;
+}
+
+.group-chat-messages strong {
+  font-size: 0.875rem;
+}
+
+.group-chat-messages p {
+  margin: 0.25rem 0 0;
+  white-space: pre-wrap;
+}
+
+.group-chat-compose {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.group-chat-compose textarea {
+  min-height: 5rem;
+}
+
+.group-chat-compose button {
+  justify-self: end;
+}

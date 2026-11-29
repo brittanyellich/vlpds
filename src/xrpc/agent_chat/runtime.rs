@@ -31,6 +31,12 @@ impl ScopedSession for Session {
 }
 
 impl Session {
+    /// The room gateway checks the human session, exact room and membership
+    /// before opening the scoped OAuth session for this author.
+    pub(super) async fn open_browser(app: &App, scope: SessionScope, oauth: LoopbackOAuth) -> Option<Self> {
+        Self::open_for(app, scope, oauth, true).await
+    }
+
     pub async fn open(app: &App, scope: SessionScope, listener: &str) -> Option<Self> {
         let oauth = LoopbackOAuth::with_listener(&app.public_url, listener).ok()?;
         Self::open_with(app, scope, oauth).await
@@ -92,7 +98,7 @@ impl Session {
         }
     }
 
-    async fn credential(&self) -> Option<Zeroizing<String>> {
+    pub(super) async fn credential(&self) -> Option<Zeroizing<String>> {
         let request = self
             .oauth
             .xrpc(Method::GET, "com.atproto.space.getDelegationToken")?
@@ -217,6 +223,59 @@ impl Session {
     }
 }
 
+impl Session {
+    pub(super) async fn send_record(&self, message_id: &str, text: &str, credential: &str) -> ToolResult {
+        let record = json!({"$type": MESSAGE, "text": text});
+        let response = self.create(MESSAGE, message_id, &record).await?;
+        let status = response.status();
+        let body: J = response.json().await.map_err(|_| "storage_error")?;
+        let stored = if status.is_success() {
+            body
+        } else if body["error"] == "RecordAlreadyExists" {
+            let existing = self
+                .read(
+                    "com.atproto.space.getRecord",
+                    self.author(),
+                    credential,
+                    &[("collection", MESSAGE), ("rkey", message_id)],
+                )
+                .await?;
+            if existing["value"] != record {
+                return Err("idempotency_conflict");
+            }
+            existing
+        } else {
+            return Err("storage_error");
+        };
+        let cid = stored["cid"].as_str().ok_or("storage_error")?;
+        Ok(json!({"messageId": message_id, "authorDid": self.author(), "cid": cid}))
+    }
+
+    pub(super) async fn history_with_credential(&self, credential: &str, repos: &[&str]) -> ToolResult {
+        let mut messages = Vec::new();
+        for repo in repos {
+            let mut cursor = None::<String>;
+            loop {
+                let mut query = vec![("collection", MESSAGE), ("limit", "50")];
+                if let Some(cursor) = &cursor {
+                    query.push(("cursor", cursor));
+                }
+                let body = self.read("com.atproto.space.listRecords", repo, credential, &query).await?;
+                for record in body["records"].as_array().ok_or("storage_error")? {
+                    messages.push(json!({"authorDid": repo, "messageId": record["rkey"], "cid": record["cid"],
+                        "text": record["value"]["text"]}));
+                }
+                let Some(next) = body["cursor"].as_str() else { break };
+                if cursor.as_deref() == Some(next) {
+                    return Err("storage_error");
+                }
+                cursor = Some(next.to_owned());
+            }
+        }
+        Ok(json!({"conversationId": self.conversation(), "messages": messages}))
+    }
+}
+
 impl ChatSession for Session {
     fn conversation(&self) -> &str {
         self.scope.conversation()
@@ -243,57 +302,14 @@ impl ChatSession for Session {
 
     async fn send(&self, message_id: &str, text: &str) -> ToolResult {
         let credential = self.active_thread().await?;
-        let record = json!({"$type": MESSAGE, "text": text});
-        let response = self.create(MESSAGE, message_id, &record).await?;
-        let status = response.status();
-        let body: J = response.json().await.map_err(|_| "storage_error")?;
-        let stored = if status.is_success() {
-            body
-        } else if body["error"] == "RecordAlreadyExists" {
-            let existing = self
-                .read(
-                    "com.atproto.space.getRecord",
-                    self.author(),
-                    &credential,
-                    &[("collection", MESSAGE), ("rkey", message_id)],
-                )
-                .await?;
-            if existing["value"] != record {
-                return Err("idempotency_conflict");
-            }
-            existing
-        } else {
-            return Err("storage_error");
-        };
-        let cid = stored["cid"].as_str().ok_or("storage_error")?;
-        Ok(json!({"messageId": message_id, "authorDid": self.author(), "cid": cid}))
+        self.send_record(message_id, text, &credential).await
     }
 
     async fn history(&self) -> ToolResult {
         let credential = self.active_thread().await?;
-        let mut messages = Vec::new();
         let legacy = [self.scope.owner(), self.binding().agent.as_str()];
         let shared: Vec<_> = self.shared_repos.iter().flatten().map(String::as_str).collect();
         let repos = if self.shared_repos.is_some() { shared.as_slice() } else { &legacy };
-        for repo in repos {
-            let mut cursor = None::<String>;
-            loop {
-                let mut query = vec![("collection", MESSAGE), ("limit", "50")];
-                if let Some(cursor) = &cursor {
-                    query.push(("cursor", cursor));
-                }
-                let body = self.read("com.atproto.space.listRecords", repo, &credential, &query).await?;
-                for record in body["records"].as_array().ok_or("storage_error")? {
-                    messages.push(json!({"authorDid": repo, "messageId": record["rkey"], "cid": record["cid"],
-                        "text": record["value"]["text"]}));
-                }
-                let Some(next) = body["cursor"].as_str() else { break };
-                if cursor.as_deref() == Some(next) {
-                    return Err("storage_error");
-                }
-                cursor = Some(next.to_owned());
-            }
-        }
-        Ok(json!({"conversationId": self.conversation(), "messages": messages}))
+        self.history_with_credential(&credential, repos).await
     }
 }

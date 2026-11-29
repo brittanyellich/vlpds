@@ -124,7 +124,18 @@ impl Mount {
         issuer: &str,
         resource: &str,
         oauth: super::agent_chat::oauth_client::LoopbackOAuth,
+        participant_grants: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        Self::shared_runtime_with_rooms(signer, issuer, resource, oauth, participant_grants, None)
+    }
+
+    pub fn shared_runtime_with_rooms(
+        signer: &str,
+        issuer: &str,
+        resource: &str,
+        oauth: super::agent_chat::oauth_client::LoopbackOAuth,
         mut participant_grants: Vec<String>,
+        rooms: Option<super::agent_chat::browser_rooms::Mount>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!((1..=16).contains(&participant_grants.len()), "Expected one to sixteen shared MCP grants");
         anyhow::ensure!(
@@ -133,7 +144,7 @@ impl Mount {
         );
         participant_grants.sort_unstable();
         participant_grants.dedup();
-        Self::shared_mount(signer, issuer, resource, oauth, Some(participant_grants))
+        Self::shared_mount(signer, issuer, resource, oauth, Some(participant_grants), rooms)
     }
 
     pub fn shared_preview_runtime(
@@ -141,7 +152,7 @@ impl Mount {
         issuer: &str,
         oauth: super::agent_chat::oauth_client::LoopbackOAuth,
     ) -> anyhow::Result<Self> {
-        Self::shared_mount(signer, issuer, &format!("{issuer}/mcp"), oauth, None)
+        Self::shared_mount(signer, issuer, &format!("{issuer}/mcp"), oauth, None, None)
     }
 
     fn shared_mount(
@@ -150,10 +161,11 @@ impl Mount {
         resource: &str,
         oauth: super::agent_chat::oauth_client::LoopbackOAuth,
         participant_grants: Option<Vec<String>>,
+        rooms: Option<super::agent_chat::browser_rooms::Mount>,
     ) -> anyhow::Result<Self> {
         let participant_grants = Arc::new(participant_grants);
         let mut mount = Self::with_admission(signer, issuer, resource, move |app, admission, body| {
-            let (oauth, participant_grants) = (oauth.clone(), participant_grants.clone());
+            let (oauth, participant_grants, rooms) = (oauth.clone(), participant_grants.clone(), rooms.clone());
             async move {
                 let grant = admission.grant();
                 let mut dynamic;
@@ -179,6 +191,9 @@ impl Mount {
                             repos.push(peer.agent);
                         }
                     }
+                }
+                if let Some(rooms) = &rooms {
+                    repos.extend(rooms.current_humans(&app, &admission.binding.space, grant, &repos).await);
                 }
                 repos.sort_unstable();
                 repos.dedup();

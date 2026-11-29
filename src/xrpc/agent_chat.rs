@@ -1,5 +1,6 @@
 //! Stateless MCP tool handler for a preauthorized, scoped Spaces session.
 
+pub mod browser_rooms;
 pub mod credentials;
 pub mod enrollment;
 pub(crate) mod login;

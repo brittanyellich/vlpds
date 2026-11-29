@@ -98,7 +98,7 @@ pub async fn enroll_agent(
     enroll_subject(app, binding, client, key, refresh, &binding.agent).await
 }
 
-async fn enroll_subject(
+pub(super) async fn enroll_subject(
     app: &App,
     binding: &Binding,
     client: &str,

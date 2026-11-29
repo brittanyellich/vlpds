@@ -1,0 +1,106 @@
+name: Complete a published PDS deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: Verified published image SHA-256 from the deploy job (64 hex characters)
+        required: true
+        type: string
+      revision:
+        description: Exact source commit from that deploy job (40 hex characters)
+        required: true
+        type: string
+      ui_asset:
+        description: Expected public UI entry from that deploy job
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: crate-pds-cloudflare-production
+  cancel-in-progress: false
+
+jobs:
+  complete:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: production
+    steps:
+      - name: Verify published image and complete the guarded switch
+        env:
+          DEPLOY_TOKEN: ${{ secrets.VLPDS_DEPLOY_TOKEN }}
+          ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DIGEST: ${{ inputs.digest }}
+          REVISION: ${{ inputs.revision }}
+          UI_ASSET: ${{ inputs.ui_asset }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ACCOUNT_ID" =~ ^[a-f0-9]{32}$ && "$DEPLOY_TOKEN" =~ ^[a-f0-9]{64}$ &&
+             "$DIGEST" =~ ^[a-f0-9]{64}$ && "$REVISION" =~ ^[a-f0-9]{40}$ &&
+             "$UI_ASSET" =~ ^/assets/index-[A-Za-z0-9_-]+[.]js$ ]] || {
+            echo 'Invalid deployment receipt or missing production authorization.' >&2
+            exit 1
+          }
+          image="registry.cloudflare.com/$ACCOUNT_ID/vlpds@sha256:$DIGEST"
+          status_url=https://admin.crate.social/_deploy/status
+          auth="Authorization: Bearer $DEPLOY_TOKEN"
+          status() {
+            curl -fsS --max-time 10 -H "$auth" -H 'Cache-Control: no-store' "$status_url"
+          }
+          matches() {
+            jq -e --arg image "$image" '.desired == $image and .running == true' >/dev/null
+          }
+          health() {
+            curl -fsS --max-time 10 https://pds.crate.social/xrpc/_health
+          }
+          check_public() {
+            health | jq -e --arg suffix "+$REVISION" '.version | endswith($suffix)' >/dev/null &&
+            curl -fsS --max-time 10 -H 'Cache-Control: no-cache' https://pds.crate.social/account |
+              grep -F "src=\"$UI_ASSET\"" >/dev/null &&
+            curl -fsS --max-time 10 "https://pds.crate.social$UI_ASSET" >/dev/null
+          }
+
+          # Check the live baseline first, then use freshly read deploy state.
+          health | jq -e '.version | type == "string" and length > 0' >/dev/null
+          before=$(status)
+          if ! matches <<< "$before"; then
+            echo 'The Worker does not report the expected desired image and a running baseline. Restart was not requested.' >&2
+            exit 1
+          fi
+          previous=$(jq -er --arg prefix "registry.cloudflare.com/$ACCOUNT_ID/" '
+            .current | select(type == "string") | select(startswith($prefix)) | ltrimstr($prefix) |
+            select(test("^(vlpds|crate-pds-pds-pds)@sha256:[a-f0-9]{64}$"))
+          ' <<< "$before")
+          if [[ "$previous" == "vlpds@sha256:$DIGEST" ]] && check_public; then
+            echo 'The published image, revision and UI are already live.'
+            exit 0
+          fi
+
+          # A single attempt. The server independently refuses a stale digest.
+          echo 'Requesting one guarded restart.'
+          if ! code=$(curl -fsS --max-time 75 --output /dev/null --write-out '%{http_code}' -X POST \
+                -H "$auth" -H "X-Deploy-Image: $image" https://admin.crate.social/_deploy/restart) ||
+              [[ "$code" != 202 ]]; then
+            echo 'Restart was not acknowledged. Inspect production status before any further action.' >&2
+            exit 1
+          fi
+          for i in $(seq 1 40); do
+            if after=$(status); then
+              if ! jq -e --arg image "$image" '.desired == $image' <<< "$after" >/dev/null; then
+                echo 'The desired image changed during verification.' >&2
+                exit 1
+              fi
+              if jq -e --arg image "$image" '.current == $image and .running == true' <<< "$after" >/dev/null &&
+                  check_public; then
+                printf 'Verified PDS revision %s and UI %s. Previous image: %s\n' "$REVISION" "$UI_ASSET" "$previous"
+                exit 0
+              fi
+            fi
+            if [[ "$i" -lt 40 ]]; then sleep 5; fi
+          done
+          echo 'The restart was accepted, but the new image and UI could not be verified.' >&2
+          exit 1

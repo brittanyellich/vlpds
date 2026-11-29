@@ -333,6 +333,7 @@ impl Bridge {
         owner: &Account,
         muse: &Account,
         duet: &Account,
+        with_browser: bool,
     ) {
         use crate::common::spaces::SpaceClient;
         use vlpds::xrpc::agent_chat::{credentials, oauth_client::LoopbackOAuth, HISTORY, SEND, START};
@@ -396,8 +397,20 @@ impl Bridge {
             .ok();
 
         let oauth = LoopbackOAuth::with_listener(&s.app.public_url, &s.url).unwrap();
-        let mount =
-            Mount::shared_runtime(&self.signer, ISSUER, RESOURCE, oauth, vec!["muse".into(), "duet".into()]).unwrap();
+        let browser = if with_browser {
+            Some(browser_room_fixture(s, srv, &binding.space, &manager, [muse, duet]).await)
+        } else {
+            None
+        };
+        let mount = Mount::shared_runtime_with_rooms(
+            &self.signer,
+            ISSUER,
+            RESOURCE,
+            oauth,
+            vec!["muse".into(), "duet".into()],
+            browser.as_ref().map(|fixture| fixture.mount.clone()),
+        )
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         self.url = format!("http://{}/xrpc/{METHOD}", listener.local_addr().unwrap());
         let router = mount.routes(s.app.clone());
@@ -428,8 +441,25 @@ impl Bridge {
                 .iter()
                 .any(|record| { record["authorDid"] == sent["authorDid"] && record["cid"] == sent["cid"] })));
         }
+        if let Some(fixture) = &browser {
+            check_browser_rooms(s, fixture, [muse, duet]).await;
+            for id in ["muse", "duet"] {
+                let page = Self::chat_result(self.chat_call(owner, id, HISTORY, history.clone()).await).await;
+                let rows = page["messages"].as_array().unwrap();
+                assert_eq!(rows.len(), 3, "{page}");
+                assert!(
+                    rows.iter().any(|row| row["authorDid"] == fixture.human.did
+                        && row["text"] == "Browser-authored workshop message"),
+                    "{page}"
+                );
+            }
+        }
 
-        revoke(&s.app, &owner_auth, grant(owner, "muse")).await.unwrap_or_else(|e| panic!("{}", e.message));
+        if let Some(fixture) = &browser {
+            check_browser_history_revocation(s, fixture, owner, &owner_auth, muse).await;
+        } else {
+            revoke(&s.app, &owner_auth, grant(owner, "muse")).await.unwrap_or_else(|e| panic!("{}", e.message));
+        }
         assert_ne!(muse.did, duet.did);
         assert_eq!(self.chat_call(owner, "muse", HISTORY, history.clone()).await.status(), 401);
         let denied = json!({"conversationId": "sharedagents", "messageId": "blocked", "text": "Revoked grant"});
@@ -439,8 +469,9 @@ impl Bridge {
         assert_eq!(sent["authorDid"], duet.did);
         let page = Self::chat_result(self.chat_call(owner, "duet", HISTORY, history).await).await;
         let messages = page["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        assert!(messages.iter().all(|record| record["authorDid"] == duet.did));
+        assert_eq!(messages.iter().filter(|record| record["authorDid"] == duet.did).count(), 2);
+        assert!(messages.iter().all(|record| record["authorDid"] != muse.did));
+        assert_eq!(messages.len(), if with_browser { 3 } else { 2 });
         server.abort();
     }
 
@@ -631,4 +662,141 @@ async fn signed_dispatch_authentication_is_behind_global_ip_limit() {
     for status in [401, 429] {
         assert_eq!(client.post(&url).send().await.unwrap().status(), status);
     }
+}
+
+struct BrowserRoomFixture {
+    mount: vlpds::xrpc::agent_chat::browser_rooms::Mount,
+    human: Account,
+    outsider: Account,
+}
+
+async fn browser_room_fixture(
+    s: &TestServer,
+    srv: &Srv,
+    space: &str,
+    manager: &crate::common::spaces::SpaceClient,
+    agents: [&Account; 2],
+) -> BrowserRoomFixture {
+    use vlpds::xrpc::agent_chat::{
+        browser_rooms::{Mount, Room},
+        credentials,
+        oauth_client::LoopbackOAuth,
+    };
+
+    let human = oauth::create_account(srv, "roomhuman").await;
+    let outsider = oauth::create_account(srv, "roomguest").await;
+    manager
+        .post(
+            "com.atproto.memberspace.putMembers",
+            json!({
+                "space": space, "members": [{"did":human.did,"read":true,"write":true}],
+            }),
+        )
+        .await
+        .ok();
+    let room = Room::new(
+        "privateroom",
+        "Private agent workshop",
+        space,
+        vec![human.did.clone()],
+        vec![(agents[0].did.clone(), "muse".into()), (agents[1].did.clone(), "duet".into())],
+    )
+    .unwrap();
+    let transport = LoopbackOAuth::with_listener(&s.app.public_url, &s.url).unwrap();
+    let mount = Mount::new(ISSUER, RESOURCE, transport, vec![room]).unwrap();
+    let scope = credentials::requested_scope(&Binding { agent: human.did.clone(), space: space.into() }).unwrap();
+    let key = DpopKey::new();
+    let flow = Flow::loopback(&scope, &key);
+    let tokens = oauth::grant(srv, &mut Browser::default(), &flow, &human).await;
+    let human_session = owner_credentials(s, &human).await;
+    assert!(mount
+        .enroll(
+            &s.app,
+            &human_session,
+            "privateroom",
+            &flow.client_id,
+            &key.private_bytes(),
+            tokens.refresh.as_deref().unwrap()
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message)));
+    let outside_auth = owner_credentials(s, &outsider).await;
+    assert!(mount
+        .enroll(
+            &s.app,
+            &outside_auth,
+            "privateroom",
+            &flow.client_id,
+            &key.private_bytes(),
+            tokens.refresh.as_deref().unwrap()
+        )
+        .await
+        .is_err());
+
+    BrowserRoomFixture { mount, human, outsider }
+}
+
+async fn check_browser_rooms(s: &TestServer, fixture: &BrowserRoomFixture, agents: [&Account; 2]) {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = vlpds::server::public_router(&s.app).merge(fixture.mount.routes(s.app.clone()));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut child = tokio::process::Command::new("node")
+        .arg("ui/scripts/test-group-chat.mjs")
+        .arg(origin)
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let input = json!({"human":fixture.human.handle,"outsider":fixture.outsider.handle,"password":oauth::PASSWORD,
+        "authors":[agents[0].did,agents[1].did,fixture.human.did]});
+    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).await.unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(45), child.wait()).await.unwrap().unwrap();
+    assert!(status.success());
+    server.abort();
+}
+
+async fn check_browser_history_revocation(
+    s: &TestServer,
+    fixture: &BrowserRoomFixture,
+    owner: &Account,
+    owner_auth: &vlpds::xrpc::authn::Credentials,
+    revoked: &Account,
+) {
+    use tower::ServiceExt;
+    let reached = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let hook = {
+        let (reached, resume) = (reached.clone(), resume.clone());
+        Arc::new(move |point: &str| {
+            let (reached, resume) = (reached.clone(), resume.clone());
+            let wait = point == "browser_room_before_history_response";
+            Box::pin(async move {
+                if wait {
+                    reached.notify_one();
+                    resume.notified().await;
+                }
+            }) as futures::future::BoxFuture<'static, ()>
+        })
+    };
+    set_pause_hook(&fixture.human.did, Some(hook));
+    let request = axum::http::Request::get("/xrpc/vlpds.groupChat.getHistory?room=privateroom")
+        .header("authorization", format!("Bearer {}", fixture.human.jwt))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let history = fixture.mount.routes(s.app.clone()).oneshot(request);
+    let (response, ()) = tokio::join!(history, async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified()).await.unwrap();
+        revoke(&s.app, owner_auth, grant(owner, "muse")).await.unwrap_or_else(|e| panic!("{}", e.message));
+        resume.notify_one();
+    });
+    set_pause_hook(&fixture.human.did, None);
+    let response = response.unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let page: J = serde_json::from_slice(&bytes).unwrap();
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{page}");
+    assert!(messages.iter().all(|message| message["authorDid"] != revoked.did), "{page}");
 }

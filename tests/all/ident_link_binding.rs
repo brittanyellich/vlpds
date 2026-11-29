@@ -200,6 +200,16 @@ pub(crate) async fn node_with_public_url(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_verified_agents_share_one_signed_mcp_conversation() {
+    shared_conversation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the built local account UI and Playwright Chromium"]
+async fn browser_room_list_opens_private_thread_for_admitted_humans() {
+    shared_conversation(true).await;
+}
+
+async fn shared_conversation(with_browser: bool) {
     let plc = MockPlc::start().await;
     let store = Arc::new(object_store::memory::InMemory::new());
     let rotation = Arc::new(Keypair::generate());
@@ -227,7 +237,7 @@ async fn two_verified_agents_share_one_signed_mcp_conversation() {
         assert!(is_verified(verified(&s, &plc, &owner.did, &agent.did).await));
     }
     assert_eq!(agents(&s, &owner).await, json!([]));
-    bridge.check_shared_chat(&s, &srv, &owner, &muse, &duet).await;
+    bridge.check_shared_chat(&s, &srv, &owner, &muse, &duet, with_browser).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

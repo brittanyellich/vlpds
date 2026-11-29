@@ -149,7 +149,7 @@ The v1 connector exposes spaces_chat_start, spaces_chat_send, and spaces_chat_hi
 
 The crate.social publication operator assigns DID-qualified App and Skill AT URIs and release keys, and signs the release envelope with listing and releaseCid. The catalog builds the install route as /library#install/<encoded App release URI>/<raw releaseCid>. Use the signed release and its pinned dependencies for the Agent Native handoff.
 
-The App JSON declares dependencies as entries with uri and cid. Declare the chat connector with endpoint, audience, transport, and capabilities. For EXP-713, both endpoint and audience are exactly https://chat.crate.social/mcp/v1. The OAuth scope is mcp:chat and the connector discovers the issuer. Set requires_app_consent to true. The website field takes an absolute HTTPS URL. Leave it unset pending confirmation of the production origin for /account/group-chat.
+The App JSON declares dependencies as entries with uri and cid. Declare the chat connector with endpoint, audience, transport, and capabilities. For EXP-713, both endpoint and audience are exactly https://chat.crate.social/mcp/v1. The OAuth scope is mcp:chat and the connector discovers the issuer. Set requires_app_consent to true. The website field takes an absolute HTTPS URL. Leave it unset pending confirmation of the production origin for /account/group-chat. The room list and thread require a verified human PDS session. Room titles, Space URIs, and participant bindings stay in the private room index.
 
 **Copy setup command** gives the agent the catalog install route, the pinned skill reference, and the exact MCP endpoint:
 

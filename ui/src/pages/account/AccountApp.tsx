@@ -8,7 +8,8 @@ import { ACCOUNT_CALLBACK_PATH } from '../../lib/oauth'
 import { disconnect, finishCallback, holdsSession } from '../../lib/spaces'
 import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
-import { Overview } from './Overview'
+import { loadSession, Overview } from './Overview'
+import { CreateAgent } from './CreateAgent'
 import { GroupChat, OwnerChatConsentCallback } from './GroupChat'
 import { Identity } from './Identity'
 import { Security } from './Security'
@@ -51,12 +52,31 @@ export function AccountApp({ path }: { path: string }) {
   return <SignedIn p={p} />
 }
 
+function AgentSignup() {
+  const session = useSession()!
+  const query = useSearch()
+  const info = useLoad(loadSession, [session.did])
+  const owner = query.get('owner')
+  const suggested = query.get('handle') ?? ''
+  const handle = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(suggested)
+    && suggested.length <= 253 ? suggested : ''
+  if (info.error) return <ErrorNotice error={info.error} />
+  if (!info.data) return <Loading />
+  const account = info.data
+  if (!account.active || account.did !== session.did) return <Notice kind="warn">Sign in with an active owner account.</Notice>
+  if (owner && owner !== account.did && owner.toLowerCase() !== account.handle.toLowerCase()) {
+    return <Notice kind="warn">This setup is for {owner}. Sign out and sign in as that owner to continue.</Notice>
+  }
+  return <CreateAgent key={account.did + ':' + handle} owner={account.did} suggestedHandle={handle} />
+}
+
 function SignedIn({ p }: { p: string }) {
   const s = useSession()!
   const spaces = useLoad(() => serverRunsSpaces(acall), [s.did]).data
   let page: JSX.Element
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
+  else if (p === '/account/agents/new') page = <AgentSignup />
   else if (p === '/account/group-chat') page = <GroupChat key={s.did} />
   else if ((m = match('/account/group-chat/chat-consent/:operation', p))) page = <OwnerChatConsentCallback operation={m.operation} />
   else if ((m = match('/account/group-chat/setup/:setup', p))) page = <GroupChat key={`${s.did}/setup/${m.setup}`} setup={m.setup} />

@@ -103,14 +103,21 @@ jobs:
       - name: Switch container image gracefully
         run: |
           set -euo pipefail
+          desired=
           for i in $(seq 1 20); do
-            if curl --fail --silent --show-error -H "Authorization: Bearer $DEPLOY_TOKEN" \
-                https://admin.crate.social/_deploy/status > "$RUNNER_TEMP/status.json"; then break; fi
-            sleep 3
+            if curl --fail --silent --show-error --max-time 10 -H "Authorization: Bearer $DEPLOY_TOKEN" \
+                https://admin.crate.social/_deploy/status > "$RUNNER_TEMP/status.json" &&
+                desired=$(node scripts/prepare-deploy.mjs --verify-desired "$RUNNER_TEMP/status.json" 2>/dev/null) &&
+                test -n "$desired" && test "$desired" != undefined; then
+              break
+            fi
+            desired=
+            if [ "$i" -lt 20 ]; then sleep 3; fi
           done
-          test -s "$RUNNER_TEMP/status.json"
-          desired=$(node scripts/prepare-deploy.mjs --verify-desired "$RUNNER_TEMP/status.json")
-          test -n "$desired" && test "$desired" != undefined
+          if [ -z "$desired" ]; then
+            echo 'The Worker did not report the verified image before the retry limit. Restart was not requested.' >&2
+            exit 1
+          fi
           if [ "$OPERATION" = rollback ]; then
             test "$desired" = "$ROLLBACK_IMAGE" || { echo 'Worker image map does not match requested rollback digest.' >&2; exit 1; }
           fi

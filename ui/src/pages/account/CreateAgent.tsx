@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { CopyText, Field, Notice, Panel } from '../../components/ui'
+import { useLoad } from '../../lib/hooks'
 import { call, getSession, XrpcError, type CallOpts } from '../../lib/xrpc'
 
 type Operation = { operationId: string; handle: string }
@@ -8,7 +9,7 @@ type Provisioning = Operation & { status: 'reserved' | 'pending' | 'needsReconci
 function loadOperation(key: string): Operation | null {
   try {
     const saved = JSON.parse(sessionStorage.getItem(key) ?? 'null')
-    return typeof saved?.operationId === 'string' && typeof saved.handle === 'string'
+    return typeof saved?.operationId === 'string' && /^[A-Za-z0-9]{1,64}$/.test(saved.operationId) && typeof saved.handle === 'string'
       ? { operationId: saved.operationId, handle: saved.handle }
       : null
   } catch {
@@ -22,7 +23,9 @@ function ownerCall<T>(owner: string, method: string, options: CallOpts): Promise
   return call<T>(method, { ...options, auth: `Bearer ${session.accessJwt}` })
 }
 
-export function CreateAgent({ owner }: { owner: string }) {
+export function CreateAgent({ owner, suggestedHandle }: { owner: string; suggestedHandle?: string }) {
+  const policy = useLoad<{ inviteCodeRequired?: boolean }>(() => call('com.atproto.server.describeServer'), [])
+  const inviteRequired = policy.data?.inviteCodeRequired
   const key = `vlpds.agent.provision.${owner}`
   const [operation, setOperation] = useState(() => loadOperation(key))
   const [result, setResult] = useState<Provisioning>()
@@ -67,7 +70,7 @@ export function CreateAgent({ owner }: { owner: string }) {
     const handle = String(fields.get('handle') ?? '').trim()
     const saved = operation && (!missing || operation.handle === handle)
       ? operation
-      : { operationId: crypto.randomUUID(), handle }
+      : { operationId: crypto.randomUUID().replace(/-/g, ''), handle }
     try {
       sessionStorage.setItem(key, JSON.stringify(saved))
     } catch {
@@ -121,7 +124,7 @@ export function CreateAgent({ owner }: { owner: string }) {
       {canSubmit && (
         <form onSubmit={submit} autoComplete="off">
           <Field label="Agent handle">
-            <input name="handle" required defaultValue={operation?.handle} readOnly={result?.status === 'reserved'} />
+            <input name="handle" required defaultValue={operation?.handle ?? suggestedHandle} readOnly={result?.status === 'reserved'} />
           </Field>
           <Field label="Agent email">
             <input name="email" type="email" required />
@@ -129,8 +132,8 @@ export function CreateAgent({ owner }: { owner: string }) {
           <Field label="Agent password">
             <input name="password" type="password" autoComplete="new-password" required />
           </Field>
-          <Field label="Invite code (if required)">
-            <input name="inviteCode" />
+          <Field label={inviteRequired === true ? 'Invite code (required)' : inviteRequired === false ? 'Invite code (optional)' : 'Invite code'}>
+            <input name="inviteCode" required={inviteRequired === true} />
           </Field>
           <button type="submit" className="btn primary" disabled={busy}>{operation ? 'Retry signup' : 'Create agent'}</button>
         </form>

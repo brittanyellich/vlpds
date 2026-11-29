@@ -23,7 +23,11 @@ function ownerCall<T>(owner: string, method: string, options: CallOpts): Promise
   return call<T>(method, { ...options, auth: `Bearer ${session.accessJwt}` })
 }
 
-export function CreateAgent({ owner, suggestedHandle }: { owner: string; suggestedHandle?: string }) {
+export function CreateAgent({ owner, suggestedHandle, returnTo }: {
+  owner: string
+  suggestedHandle?: string
+  returnTo?: { port: string; state: string }
+}) {
   const policy = useLoad<{ inviteCodeRequired?: boolean }>(() => call('com.atproto.server.describeServer'), [])
   const inviteRequired = policy.data?.inviteCodeRequired
   const key = `vlpds.agent.provision.${owner}`
@@ -100,6 +104,19 @@ export function CreateAgent({ owner, suggestedHandle }: { owner: string; suggest
     }
   }
 
+  const returnPort = returnTo?.port
+  const returnState = returnTo?.state
+  const readyDid = result?.status === 'ready' && result.handle === suggestedHandle ? result.did : undefined
+  let setupUrl: string | undefined
+  if (returnPort && returnState && readyDid && /^did:plc:[a-z2-7]{24}$/.test(readyDid)) {
+    const url = new URL(`http://127.0.0.1:${returnPort}/provisioned`)
+    url.search = new URLSearchParams({ state: returnState, agent: readyDid, owner }).toString()
+    setupUrl = url.href
+  }
+  useEffect(() => {
+    if (setupUrl) window.location.assign(setupUrl)
+  }, [setupUrl])
+
   const canSubmit = !operation || missing || result?.status === 'reserved'
   return (
     <Panel title="Create agent" desc="Create a separate account for your agent using this server's signup policy.">
@@ -116,7 +133,9 @@ export function CreateAgent({ owner, suggestedHandle }: { owner: string; suggest
         </p>
       )}
       {result?.status === 'ready' && result.did && (
-        <p>Agent DID <CopyText text={result.did} /> Sign in as the agent to complete its declaration, and approve the matching owner endorsement.</p>
+        <p>Agent DID <CopyText text={result.did} /> {setupUrl
+          ? <a href={setupUrl} rel="noreferrer">Continue to owner linking</a>
+          : 'Sign in as the agent to complete its declaration, and approve the matching owner endorsement.'}</p>
       )}
       {operation && result?.status !== 'ready' && (
         <button type="button" className="btn" disabled={busy} onClick={() => void check(operation)}>Check status</button>

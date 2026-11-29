@@ -14,7 +14,7 @@ try {
   const owner = (name) => ({ did: `did:plc:${name}`, handle: `${name}.example.com`, accessJwt: name, refreshJwt: name })
   const alice = owner('alice')
   const bob = owner('bob')
-  const agentDid = 'did:plc:disposableagent'
+  const agentDid = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa'
   let operation
   let status = 'pending'
   let posts = 0
@@ -90,6 +90,15 @@ try {
   assert.equal(posts, 1)
   assert.ok(requested.length >= 3)
   assert.ok(requested.every((id) => id === operation.operationId))
+  const returnState = 'a'.repeat(64)
+  await page.route('http://127.0.0.1:19437/provisioned?**', (route) => route.fulfill({ body: 'Returned to setup' }))
+  await page.goto(handoff + '&returnPort=19437&state=' + returnState)
+  await page.waitForURL('http://127.0.0.1:19437/provisioned?**')
+  const returned = new URL(page.url())
+  assert.deepEqual(Object.fromEntries(returned.searchParams), { state: returnState, agent: agentDid, owner: alice.did })
+  assert.equal(posts, 1)
+  await page.goto(handoff)
+  await page.getByText('Agent account ready.').waitFor()
   const aliceChecks = requested.length
 
   await page.evaluate((session) => sessionStorage.setItem('vlpds.session', JSON.stringify(session)), bob)

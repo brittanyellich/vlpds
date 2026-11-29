@@ -29,6 +29,7 @@ pub struct Mount {
     service_digest: [u8; 32],
     binding: Arc<BindingLookup>,
     participant: Option<Arc<ParticipantLookup>>,
+    setup_participants: bool,
     enrollment_redirect: Option<String>,
     enrollment_oauth: Option<crate::xrpc::agent_chat::oauth_client::LoopbackOAuth>,
 }
@@ -63,6 +64,7 @@ impl Mount {
             service_digest: Sha256::digest(service_token).into(),
             binding: Arc::new(binding),
             participant: None,
+            setup_participants: false,
             enrollment_redirect: None,
             enrollment_oauth: None,
         })
@@ -89,6 +91,21 @@ impl Mount {
         self
     }
 
+    pub fn with_setup_participants(mut self) -> Self {
+        self.setup_participants = true;
+        self
+    }
+
+    async fn participants(&self, app: &App, owner: &str) -> Vec<Binding> {
+        let mut bindings = self.participant.as_ref().map(|allowed| allowed(owner)).unwrap_or_default();
+        if self.setup_participants {
+            if let Ok(setup) = crate::xrpc::agent_chat::browser_rooms::setup_participant_bindings(app, owner).await {
+                bindings.extend(setup);
+            }
+        }
+        bindings
+    }
+
     pub fn private_router(&self, app: Arc<App>) -> Router {
         Router::new().route(PATH, post(request)).layer(DefaultBodyLimit::max(16 * 1024)).with_state((app, self.clone()))
     }
@@ -107,7 +124,11 @@ struct Evidence {
 #[serde(tag = "operation", rename_all = "kebab-case")]
 enum Operation {
     Owner,
+    SetupOwner,
     LoginStart {
+        handle: String,
+    },
+    SetupLoginStart {
         handle: String,
     },
     LoginFinish {
@@ -198,13 +219,19 @@ async fn request(
                 denied()
             };
         }
-        Operation::LoginStart { handle } => {
+        Operation::LoginStart { handle } | Operation::SetupLoginStart { handle } => {
             let Some(oauth) = &mount.enrollment_oauth else { return denied() };
             let Some(owner) = login::owner_for_handle(&app, handle).await else { return denied() };
-            if (mount.binding)(&owner).is_none() {
+            let setup = matches!(operation, Operation::SetupLoginStart { .. });
+            let allowed = if setup {
+                mount.setup_participants
+            } else {
+                (mount.binding)(&owner).is_some() || !mount.participants(&app, &owner).await.is_empty()
+            };
+            if !allowed {
                 return denied();
             }
-            return match login::start(&app, oauth, &owner).await {
+            return match login::start(&app, oauth, &owner, setup).await {
                 Some(started) => ([(header::CACHE_CONTROL, "no-store")], Json(started)).into_response(),
                 None => denied(),
             };
@@ -223,8 +250,15 @@ async fn request(
     let Some(session) = single_header(&headers, OWNER_SESSION_HEADER) else {
         return denied();
     };
+    if matches!(operation, Operation::SetupOwner) {
+        if !mount.setup_participants {
+            return denied();
+        }
+        let Some(owner) = login::verify(&app, session.to_str().unwrap_or(""), true).await else { return denied() };
+        return ([(header::CACHE_CONTROL, "no-store")], Json(json!({"did": owner}))).into_response();
+    }
     let recovery = if session.as_bytes().starts_with(b"Preview ") {
-        let Some(owner) = login::verify(&app, session.to_str().unwrap_or("")).await else { return denied() };
+        let Some(owner) = login::verify(&app, session.to_str().unwrap_or(""), false).await else { return denied() };
         Recovery::for_preview_owner(&app, owner)
     } else {
         let (parts, _) =
@@ -240,7 +274,7 @@ async fn request(
         | Operation::ParticipantEnrollmentStatus { .. }
         | Operation::ParticipantEnrollmentStart { .. }
         | Operation::ParticipantEnrollmentFinish { .. } => enroll(&app, &mount, recovery.owner(), operation).await,
-        _ => execute(&mount, &recovery, operation).await,
+        _ => execute(&app, &mount, &recovery, operation).await,
     };
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
@@ -258,9 +292,7 @@ async fn enroll(app: &App, mount: &Mount, owner: &str, operation: Operation) -> 
     };
     let agent = participant.is_some();
     let binding = match participant {
-        Some(binding) if mount.participant.as_ref().is_some_and(|allowed| allowed(owner).contains(binding)) => {
-            binding.clone()
-        }
+        Some(binding) if mount.participants(app, owner).await.contains(binding) => binding.clone(),
         Some(_) => return denied(),
         None => match (mount.binding)(owner) {
             Some(binding) => binding,
@@ -310,21 +342,24 @@ async fn enroll(app: &App, mount: &Mount, owner: &str, operation: Operation) -> 
     }
 }
 
-async fn execute(mount: &Mount, recovery: &Recovery<'_>, operation: Operation) -> Response {
+async fn execute(app: &App, mount: &Mount, recovery: &Recovery<'_>, operation: Operation) -> Response {
     let denied = || StatusCode::FORBIDDEN.into_response();
     match operation {
-        Operation::LoginStart { .. }
+        Operation::SetupOwner
+        | Operation::LoginStart { .. }
+        | Operation::SetupLoginStart { .. }
         | Operation::LoginFinish { .. }
         | Operation::EnrollmentStatus
         | Operation::IssuerRevoked { .. } => denied(),
-        Operation::Owner => match (mount.binding)(recovery.owner()) {
-            Some(binding) => {
-                let participants =
-                    mount.participant.as_ref().map(|allowed| allowed(recovery.owner())).unwrap_or_default();
-                Json(json!({"did": recovery.owner(), "binding": binding, "participants": participants})).into_response()
+        Operation::Owner => {
+            let owner = recovery.owner();
+            let binding = (mount.binding)(owner);
+            let participants = mount.participants(app, owner).await;
+            if binding.is_none() && participants.is_empty() {
+                return denied();
             }
-            None => denied(),
-        },
+            Json(json!({"did": owner, "binding": binding, "participants": participants})).into_response()
+        }
         operation @ (Operation::Begin { .. } | Operation::BeginParticipant { .. }) => {
             let shared = matches!(operation, Operation::BeginParticipant { .. });
             let (approval, client_id, binding) = match operation {
@@ -333,7 +368,7 @@ async fn execute(mount: &Mount, recovery: &Recovery<'_>, operation: Operation) -
                 _ => unreachable!(),
             };
             let permitted = if shared {
-                mount.participant.as_ref().is_some_and(|allowed| allowed(recovery.owner()).contains(&binding))
+                mount.participants(app, recovery.owner()).await.contains(&binding)
             } else {
                 (mount.binding)(recovery.owner()).as_ref() == Some(&binding)
             };

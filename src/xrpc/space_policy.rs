@@ -179,7 +179,7 @@ fn req_bool(v: &J, k: &str) -> XResult<bool> {
 /// given (normalized; one this host doesn't implement is
 /// UnsupportedPolicy), which publishes itself if it asks to. `skey` a TID unless
 /// given. Over a deleted space's tombstone it starts fresh.
-async fn create_space(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J>) -> XResult<Json<J>> {
+pub(super) async fn create_space(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J>) -> XResult<Json<J>> {
     spaces(&app)?;
     let did = creds.user_did()?.to_string();
     let space_type = inp.get("spaceType").and_then(|t| t.as_str()).unwrap_or("");
@@ -379,7 +379,7 @@ fn req_array<'a>(v: &'a J, k: &str) -> XResult<&'a Vec<J>> {
 /// commit; one without write leaves the writer set (and registered syncers
 /// are told). A DID listed twice takes its last entry. PolicyMismatch
 /// outside a memberspace.
-async fn put_members(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J>) -> XResult<StatusCode> {
+pub(super) async fn put_members(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J>) -> XResult<StatusCode> {
     spaces(&app)?;
     let space = req_space(&inp)?;
     let mut members = Vec::new();

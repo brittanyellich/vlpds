@@ -1554,7 +1554,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .as_ref()
         .map(|profile| profile.recovery(&args.public_url, preview_oauth_client.as_ref()))
         .transpose()?;
-    let preview_dispatch = preview.as_ref().map(|profile| profile.dispatch(&args.public_url)).transpose()?.flatten();
+    let preview_rooms = preview.as_ref().map(|profile| profile.rooms(&args.public_url)).transpose()?.flatten();
+    let preview_dispatch = preview
+        .as_ref()
+        .map(|profile| profile.dispatch(&args.public_url, preview_rooms.clone()))
+        .transpose()?
+        .flatten();
     let preview_callback = preview
         .as_ref()
         .map(|profile| profile.callback(&args.public_url, preview_oauth_client.as_ref()))
@@ -1835,6 +1840,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         tokio::spawn(server::serve(listener, router))
     });
     let mut router = server::public_router(&app);
+    if let Some(rooms) = preview_rooms {
+        router = router.merge(rooms.routes(app.clone()));
+    }
     if let Some(callback) = preview_callback {
         router = router.merge(callback);
     }

@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { request as httpRequest } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline";
@@ -90,6 +90,8 @@ try {
   const pem = await readFile(join(directory, "issuer-cert.pem"), "utf8");
   setDefaultCACertificates([...getCACertificates("default"), pem]);
   const pdsOrigin = local ? `https://preview-pds.example.com:${pdsTls.split(":")[1]}` : `http://${pds}`;
+  const draftSmoke = Boolean(local) && process.env.EXP713_DRAFT_SMOKE === "1";
+  const draftUi = draftSmoke && process.env.EXP713_DRAFT_UI === "1";
   const privatePds = `http://${pds}`;
   const fetchPds = (url, options) => fetch(url.replace(pdsOrigin, local ? `https://${pdsTls}` : pdsOrigin), options);
   if (local) {
@@ -105,7 +107,26 @@ try {
     ]);
     pdsProxy = createHttpsServer({ cert: pem, key }, (request, response) => {
       const { pathname } = new URL(request.url, pdsOrigin);
-      if (!oauthRoutes.has(pathname)) {
+      if (draftSmoke && !draftUi && request.method === "GET" &&
+          ["/account/oauth/callback", "/account/group-chat/chat-consent/httpsdraft"].includes(pathname)) {
+        response.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" })
+          .end("<title>Disposable draft callback</title>");
+        return;
+      }
+      const draftUiRoute = draftUi && (
+        pathname.startsWith("/assets/") || pathname.startsWith("/account/group-chat/") ||
+        [
+          "/.well-known/oauth-protected-resource", "/account/group-chat", "/account/oauth/callback", "/xrpc/vlpds.groupChat.listRooms",
+          "/xrpc/vlpds.groupChat.registerRoomManagement", "/xrpc/vlpds.groupChat.createRoomSpace",
+          "/xrpc/vlpds.groupChat.approveRoomMembers", "/xrpc/vlpds.groupChat.beginOwnerChat",
+          "/xrpc/vlpds.groupChat.finishOwnerChat", "/xrpc/vlpds.groupChat.activateRoom",
+          "/xrpc/vlpds.groupChat.prepareRoom", "/xrpc/vlpds.groupChat.getHistory", "/xrpc/vlpds.groupChat.send",
+        ].includes(pathname)
+      );
+      const draftSignIn = draftUi && request.method === "POST" && pathname === "/xrpc/com.atproto.server.createSession";
+      const draftMetadata = draftSmoke && request.method === "GET" &&
+        /^\/exp713\/room-client\/[A-Za-z0-9_-]{43}$/.test(pathname);
+      if (!oauthRoutes.has(pathname) && !draftUiRoute && !draftSignIn && !draftMetadata) {
         response.writeHead(404).end();
         return;
       }
@@ -122,6 +143,7 @@ try {
       pdsProxy.once("error", reject).listen(Number(pdsTls.split(":")[1]), "127.0.0.1", resolve));
   }
   const profileConfig = {
+    ...(draftSmoke && { draftRooms: true }),
     recoveryListen: recovery, wrappingKeyFile, issuer, serviceTokenFile, bindings: {},
     ...(versioned && { mcpResourcePath: resourcePath }),
     dispatchSigner: signer.iss, enrollmentRedirect: `${pdsOrigin}/exp711/spaces-callback`,
@@ -133,6 +155,7 @@ try {
   await writeFile(profile, JSON.stringify(profileConfig), { mode: 0o600 });
   const args = [...(local ? [] : ["--dev-mode"]), "--spaces", "--crawlers", "127.0.0.1:1", "--metrics-listen", metrics, "--listen", pds, "--public-url", pdsOrigin,
     "--exp711-preview-profile", profile, "--service-did", signer.aud, "--plc-mode", local ? "directory" : "unregistered", "--shards", "4", "--memory-budget-mb", "8192", "--handle-domain", "vlpds.test"];
+  if (draftUi) args.push("--ui-dir", resolve("ui/dist"));
   if (local) {
     const rotation = join(directory, "rotation-key");
     await writeFile(rotation, local.rotation, { mode: 0o600 });
@@ -183,6 +206,7 @@ try {
 
   const shared = Boolean(local) && process.env.EXP711_SHARED_SMOKE === "1";
   const agents = [];
+  let draftOperation = "httpsdraft";
   let browser;
   let binding = { agent: "did:web:preview-agent.invalid", space: `at:space/${did}/com.example.mcpchat/preview` };
   if (local) {
@@ -217,22 +241,165 @@ try {
       });
       assert.equal(endorsement.status, 200, await endorsement.clone().text());
     }
-    const created = await setup("com.atproto.space.createSpace", {
-      spaceType: "com.example.mcpchat", skey: "preview", policy: { $type: "com.atproto.memberspace.policy" },
-    });
-    assert.equal(created.status, 200, await created.clone().text());
-    const { space } = await created.json();
-    assert.equal(space, binding.space);
-    const member = await setup("com.atproto.memberspace.putMembers", {
-      space, members: agents.map(({ did }) => ({ did, read: true, write: true })),
-    });
-    assert.equal(member.status, 200, await member.clone().text());
-    binding = { agent: agents[0].did, space };
-    if (shared) profileConfig.sharedParticipants = { [did]: agents.map((agent) => ({ agent: agent.did, space })) };
+    if (draftSmoke) {
+      const request = (method, body) => fetch(privatePds + "/xrpc/vlpds.groupChat." + method, {
+        method: "POST", headers: { Authorization: `Bearer ${accessJwt}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      let spaceKey;
+      async function clickSetup(label) {
+        await browser.wait(`(() => {
+          const button = Array.from(document.querySelectorAll("button")).find((button) =>
+            !button.disabled && button.textContent.trim() === ${JSON.stringify(label)});
+          if (!button) return false;
+          setTimeout(() => button.click(), 0);
+          return true;
+        })()`, label);
+      }
+      if (draftUi) {
+        await browser.navigate(pdsOrigin + "/account/group-chat");
+        await browser.wait('Boolean(document.querySelector(".signin input[type=password]"))', "app owner sign-in");
+        await browser.evaluate(`(() => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+          for (const [selector, value] of [
+            [".signin input[type=text]", "preview.vlpds.test"],
+            [".signin input[type=password]", ${JSON.stringify(password)}],
+          ]) {
+            const field = document.querySelector(selector);
+            setter.call(field, value);
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          return true;
+        })()`);
+        await clickSetup("Sign in");
+        await browser.wait('Boolean(document.querySelector("#room-title"))', "signed-in room list");
+        await browser.evaluate(`(() => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+          for (const [index, value] of ["Disposable HTTPS draft", ...${JSON.stringify(agents.map(({ did }) => did))}].entries()) {
+            const field = document.querySelector(index ? "#room-agent-" + (index - 1) : "#room-title");
+            setter.call(field, value);
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          return true;
+        })()`);
+        await clickSetup("Save room setup");
+        const href = await browser.wait(`location.pathname.startsWith("/account/group-chat/setup/") &&
+          document.body.textContent.includes("Review room setup") && location.href`, "saved room draft review");
+        draftOperation = new URL(href).pathname.split("/").at(-1);
+        assert.match(draftOperation, /^[a-z0-9]+$/);
+        const listing = await fetch(privatePds + "/xrpc/vlpds.groupChat.listRooms", {
+          headers: { Authorization: `Bearer ${accessJwt}` },
+        });
+        assert.equal(listing.status, 200);
+        spaceKey = (await listing.json()).setupDrafts[draftOperation].spaceKey;
+        const setupUrl = pdsOrigin + "/account/group-chat/setup/" + draftOperation;
+        await browser.navigate(setupUrl);
+        await browser.wait('document.body.textContent.includes("Review room setup")', "signed-in draft review");
+        console.log("Passed real HTTPS app room draft creation");
+        console.log("Passed real HTTPS app sign-in before room setup");
+        for (const [authorize, apply] of [
+          ["Authorize Space creation", "Create private Space"],
+          ["Authorize member access", "Add agents"],
+        ]) {
+          await clickSetup(authorize);
+          await browser.pdsConsent(pdsOrigin, "preview.vlpds.test", password);
+          await browser.wait(`location.href === ${JSON.stringify(setupUrl)}`, "app room management callback");
+          await clickSetup(apply);
+        }
+        await browser.wait('document.body.textContent.includes("The invited agents are Space members.")',
+          "app room membership");
+        console.log("Passed the real HTTPS account UI creation and membership callbacks");
+      } else {
+        const prepared = await request("prepareRoom", { operationId: draftOperation, title: "Disposable HTTPS draft", agents: agents.map(({ did }) => did) });
+        assert.equal(prepared.status, 200, await prepared.clone().text());
+        ({ spaceKey } = await prepared.json());
+        for (const [phase, method] of [["create", "createRoomSpace"], ["update", "approveRoomMembers"]]) {
+          const registered = await request("registerRoomManagement", { operationId: draftOperation });
+          assert.equal(registered.status, 200, await registered.clone().text());
+          const { clientId, scope } = await registered.json();
+          assert.ok(scope.includes(`skey=${spaceKey}&`));
+          assert.ok(scope.endsWith(`manage=${phase}`));
+          const apply = await authorizeSetup(browser, pdsOrigin, pdsOrigin + "/account/oauth/callback",
+            "preview.vlpds.test", password, scope,
+            (url, options) => url.includes("/xrpc/") ? fetch(url.replace(pdsOrigin, privatePds), options) : fetchPds(url, options),
+            undefined, clientId);
+          const applied = await apply("vlpds.groupChat." + method, { operationId: draftOperation });
+          assert.equal(applied.status, 200, await applied.clone().text());
+        }
+      }
+      const unknownClient = await fetchPds(pdsOrigin + "/exp713/room-client/" + "z".repeat(43));
+      assert.equal(unknownClient.status, 404);
+      const roster = await probe(`http://${recovery}`, accessJwt);
+      assert.equal(roster.status, 200);
+      assert.deepEqual((await roster.json()).participants.map(({ agent }) => agent).sort(), agents.map(({ did }) => did).sort());
+      if (draftUi) {
+        await clickSetup("Authorize owner chat");
+      } else {
+        const beginChat = await request("beginOwnerChat", { operationId: draftOperation });
+        assert.equal(beginChat.status, 200, await beginChat.clone().text());
+        const { authorizationUrl } = await beginChat.json();
+        await browser.navigate(authorizationUrl);
+      }
+      const clientId = await browser.wait(`location.pathname === "/oauth/authorize" &&
+        new URLSearchParams(location.search).get("client_id")`, "room chat client registration");
+      const metadata = await fetchPds(clientId);
+      assert.equal(metadata.status, 200);
+      assert.equal(metadata.headers.get("cache-control"), "no-store");
+      const registration = await metadata.json();
+      assert.equal(registration.client_id, clientId);
+      assert.deepEqual(registration.redirect_uris, [profileConfig.enrollmentRedirect]);
+      assert.equal(registration.scope, "atproto");
+      assert.ok(!JSON.stringify(registration).includes(spaceKey));
+      await browser.pdsConsent(pdsOrigin, "preview.vlpds.test", password);
+      if (draftUi) {
+        const setupUrl = pdsOrigin + "/account/group-chat/setup/" + draftOperation;
+        await browser.wait(`location.href === ${JSON.stringify(setupUrl)} &&
+          document.body.textContent.includes("Owner chat access is approved.")`, "app owner consent callback");
+        const setupEndpoint = await browser.evaluate('document.querySelector("#room-mcp-endpoint")?.value');
+        assert.equal(setupEndpoint, issuer + resourcePath);
+        await browser.evaluate(`Object.defineProperty(navigator, "clipboard", {
+          value: { writeText: async (text) => { window.copiedEndpoint = text } },
+        }) && true`);
+        await clickSetup("Copy MCP endpoint");
+        await browser.wait('document.body.textContent.includes("Endpoint copied.")', "clipboard confirmation");
+        assert.equal(await browser.wait('window.copiedEndpoint', "copied MCP endpoint"), issuer + resourcePath);
+        const setupSpace = await browser.evaluate('document.querySelector("#room-consent-space")?.value');
+        assert.equal(setupSpace, `at:space/${did}/com.example.mcpchat/${spaceKey}`);
+        console.log("Passed the real HTTPS account UI owner chat callback");
+      } else {
+        const destination = pdsOrigin + "/account/group-chat/chat-consent/" + draftOperation + "#";
+        const returned = new URL(await browser.wait(
+          `location.href.startsWith(${JSON.stringify(destination)}) && location.href`, "owner chat callback",
+        ));
+        const params = new URLSearchParams(returned.hash.slice(1));
+        const completion = { operationId: draftOperation, code: params.get("code"), state: params.get("state"), issuer: params.get("iss") };
+        assert.equal(completion.issuer, pdsOrigin);
+        const finished = await request("finishOwnerChat", completion);
+        assert.equal(finished.status, 200, await finished.clone().text());
+        assert.deepEqual(await finished.json(), { ownerChatReady: true });
+        assert.equal((await request("finishOwnerChat", completion)).ok, false);
+      }
+      console.log("Passed separate owner chat consent and callback for an HTTPS draft");
+      console.log("Passed registered HTTPS OAuth creation and membership consent for a browser room draft");
+      binding = { agent: agents[0].did, space: `at:space/${did}/com.example.mcpchat/${spaceKey}` };
+    } else {
+      const created = await setup("com.atproto.space.createSpace", {
+        spaceType: "com.example.mcpchat", skey: "preview", policy: { $type: "com.atproto.memberspace.policy" },
+      });
+      assert.equal(created.status, 200, await created.clone().text());
+      const { space } = await created.json();
+      assert.equal(space, binding.space);
+      const member = await setup("com.atproto.memberspace.putMembers", {
+        space, members: agents.map(({ did }) => ({ did, read: true, write: true })),
+      });
+      assert.equal(member.status, 200, await member.clone().text());
+      binding = { agent: agents[0].did, space };
+      if (shared) profileConfig.sharedParticipants = { [did]: agents.map((agent) => ({ agent: agent.did, space })) };
+    }
   }
   const config = await packagePreview({
     directory, provider, listener: worker, backend: recovery, ownerPds: pds, ownerPdsOrigin: pdsOrigin,
-    bindings: local ? JSON.stringify({ [Buffer.from(did).toString("base64url")]: { ownerDid: did } }) : "{}",
+    bindings: local && !draftSmoke ? JSON.stringify({ [Buffer.from(did).toString("base64url")]: { ownerDid: did } }) : "{}",
     ...(versioned && { resourcePath }),
     bridgeToken: serviceToken, fixtureTests: false, enrollmentRelay: true, atprotoSignIn: Boolean(local), signer,
   });
@@ -260,7 +427,7 @@ try {
   }
   assert.equal((await fetch(issuer + "/fixture/revoke")).status, 404);
   await stop(first);
-  profileConfig.bindings[did] = binding;
+  if (!draftSmoke) profileConfig.bindings[did] = binding;
   await writeFile(profile, JSON.stringify(profileConfig), { mode: 0o600 });
   const activePds = await startPds();
   const resumed = await signIn("createSession");
@@ -269,7 +436,14 @@ try {
   assert.equal(credentials.did, did);
   const owner = await probe(`http://${recovery}`, credentials.accessJwt);
   assert.equal(owner.status, 200);
-  assert.deepEqual(await owner.json(), { did, binding, participants: profileConfig.sharedParticipants?.[did] ?? [] });
+  const consentRoster = await owner.json();
+  assert.equal(consentRoster.did, did);
+  assert.deepEqual(consentRoster.binding, draftSmoke ? null : binding);
+  const expectedParticipants = draftSmoke
+    ? agents.map(({ did: agent }) => ({ agent, space: binding.space }))
+    : profileConfig.sharedParticipants?.[did] ?? [];
+  const sorted = (participants) => participants.toSorted((a, b) => a.agent.localeCompare(b.agent));
+  assert.deepEqual(sorted(consentRoster.participants), sorted(expectedParticipants));
   assert.equal((await probe(`http://${recovery}`)).status, 403);
   const callback = await fetchPds(profileConfig.enrollmentRedirect + "?" + new URLSearchParams({
     iss: pdsOrigin, code: "cod-fixture.value", state: "mcp-unknown",
@@ -340,6 +514,42 @@ try {
     });
     assert.equal(alternate.status, 200);
     const { did: alternateDid } = await alternate.json();
+    const emptyChat = await recoveryRequest("login-start", { handle: alternateHandle });
+    assert.equal(emptyChat.status, 403);
+    const emptySetup = await recoveryRequest("setup-login-start", { handle: alternateHandle });
+    assert.equal(emptySetup.status, draftSmoke ? 200 : 403);
+    if (draftSmoke) {
+      async function finishIdentity(started, handle, password, expectedDid) {
+        assert.equal(started.status, 200);
+        const pending = await started.json();
+        await browser.navigate(pending.authorizationUrl);
+        await browser.pdsConsent(pdsOrigin, handle, password, expectedDid);
+        await browser.wait('document.title === "Return to Spaces preview"', "owner identity callback");
+        const code = await browser.evaluate('document.querySelector("input[name=code]").value');
+        const done = await recoveryRequest("login-finish", {
+          issuer: pdsOrigin, state: pending.state, context: pending.context, code,
+        });
+        assert.equal(done.status, 200);
+        const { session } = await done.json();
+        return (operation) => fetch(`http://${recovery}${grantPath}`, {
+          method: "POST", headers: {
+            Authorization: `Bearer ${serviceToken}`, "Content-Type": "application/json",
+            "X-Vlpds-Owner-Session": `Preview ${session}`,
+          }, body: JSON.stringify({ operation }),
+        });
+      }
+      const setupSession = await finishIdentity(emptySetup, alternateHandle, alternatePassword, alternateDid);
+      const setupOwner = await setupSession("setup-owner");
+      assert.equal(setupOwner.status, 200);
+      assert.deepEqual(await setupOwner.json(), { did: alternateDid });
+      assert.equal((await setupSession("owner")).status, 403);
+
+      const chatStart = await recoveryRequest("login-start", { handle: "preview.vlpds.test" });
+      const chatSession = await finishIdentity(chatStart, "preview.vlpds.test", password, did);
+      assert.equal((await chatSession("owner")).status, 200);
+      assert.equal((await chatSession("setup-owner")).status, 403);
+      console.log("Passed zero-room setup identity consent without chat admission");
+    }
     const mismatch = await recoveryRequest("login-start", { handle: "preview.vlpds.test" });
     assert.equal(mismatch.status, 200);
     const pendingLogin = await mismatch.json();
@@ -393,7 +603,9 @@ try {
       await browser.wait(`document.body.textContent.includes(${JSON.stringify(binding.space)})`, "Worker binding review");
       await browser.submit('form[action="/authorize"] button', shared ? { participant } : {});
       if (enroll) {
-        const subject = shared ? agents[participant] : { handle: "preview.vlpds.test", password, did };
+        const selected = draftSmoke ? consentRoster.participants[participant]?.agent : agents[participant]?.did;
+        const subject = shared ? agents.find(({ did }) => did === selected) : { handle: "preview.vlpds.test", password, did };
+        assert.ok(subject, "The selected agent must exist in the disposable roster");
         await browser.pdsConsent(pdsOrigin, subject.handle, subject.password, subject.did);
         await browser.wait('document.title === "Return to Spaces preview"', "PDS callback relay page");
         await stop(workerProcess);
@@ -424,7 +636,9 @@ try {
       assert.equal(token.resource, resource);
       return { ...token, client_id };
     }
-    let token = await authorizeClient("Standalone client A", true);
+    const participantChoice = (index) => draftSmoke
+      ? consentRoster.participants.findIndex(({ agent }) => agent === agents[index].did) : index;
+    let token = await authorizeClient("Standalone client A", true, participantChoice(0));
     async function rpc(method, params) {
       const reply = await fetch(resource, {
         method: "POST", headers: {
@@ -450,7 +664,7 @@ try {
       ["spaces_chat_send", ["conversationId", "messageId", "text"]],
       ["spaces_chat_history", ["conversationId"]],
     ]);
-    const conversationId = "preview";
+    const conversationId = binding.space.split("/").at(-1);
     assert.deepEqual(await call("spaces_chat_start", {}), { conversationId });
     const args = { conversationId, messageId: "standalone", text: "Synthetic standalone preview" };
     const sent = await call("spaces_chat_send", args);
@@ -464,7 +678,7 @@ try {
       conversationId, messages: [{ ...sent, text: args.text }],
     });
     const firstToken = token;
-    token = await authorizeClient("Standalone client B", shared, 1);
+    token = await authorizeClient("Standalone client B", shared, participantChoice(1));
     if (shared) {
       assert.notEqual(agents[0].did, agents[1].did);
       assert.deepEqual(await call("spaces_chat_start", {}), { conversationId });
@@ -478,10 +692,78 @@ try {
         assert.deepEqual(history.messages.map(({ authorDid }) => authorDid).sort(), agents.map(({ did }) => did).sort());
       }
     }
+    if (draftSmoke) {
+      if (draftUi) {
+        await browser.navigate(pdsOrigin + "/account/group-chat/setup/" + draftOperation);
+        await browser.wait(`(() => {
+          const button = Array.from(document.querySelectorAll("button")).find((button) =>
+            !button.disabled && button.textContent.trim() === "Activate room");
+          if (!button) return false;
+          setTimeout(() => button.click(), 0);
+          return true;
+        })()`, "Activate room");
+        await browser.wait(`location.pathname === ${JSON.stringify("/account/group-chat/" + draftOperation)} &&
+          document.body.textContent.includes("Synthetic standalone preview") &&
+          document.body.textContent.includes("Second agent") &&
+          Boolean(document.querySelector('a[aria-current="page"][href="/account/group-chat/${draftOperation}"]'))`,
+          "active room and shared history in the owner UI");
+        console.log("Passed HTTPS account UI activation and shared history after both agent approvals");
+      } else {
+        const activate = await fetch(privatePds + "/xrpc/vlpds.groupChat.activateRoom", {
+          method: "POST", headers: { Authorization: `Bearer ${credentials.accessJwt}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ operationId: draftOperation }),
+        });
+        assert.equal(activate.status, 200, await activate.clone().text());
+      }
+      const history = await fetch(privatePds + "/xrpc/vlpds.groupChat.getHistory?room=" + draftOperation, {
+        headers: { Authorization: `Bearer ${credentials.accessJwt}` },
+      });
+      assert.equal(history.status, 200, await history.clone().text());
+      assert.deepEqual((await history.json()).messages.map(({ authorDid }) => authorDid).sort(),
+        agents.map(({ did }) => did).sort());
+      const ownerHeaders = { Authorization: `Bearer ${credentials.accessJwt}` };
+      const listing = await fetch(privatePds + "/xrpc/vlpds.groupChat.listRooms", { headers: ownerHeaders });
+      assert.equal(listing.status, 200);
+      assert.deepEqual((await listing.json()).rooms, [{ id: draftOperation, title: "Disposable HTTPS draft" }]);
+      if (draftUi) {
+        await browser.evaluate(`(() => {
+          const input = document.querySelector("#group-message");
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+          setter.call(input, "Disposable owner reply");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          return true;
+        })()`);
+        await browser.wait(`(() => {
+          const button = document.querySelector("#group-message")?.form?.querySelector("button[type=submit]");
+          if (!button || button.disabled) return false;
+          setTimeout(() => button.click(), 0);
+          return true;
+        })()`, "send owner message");
+        await browser.wait(`document.querySelector('[aria-label="Messages"]').textContent.includes("Disposable owner reply")`,
+          "owner message in the browser thread");
+      } else {
+        const ownerMessage = await fetch(privatePds + "/xrpc/vlpds.groupChat.send", {
+          method: "POST", headers: { ...ownerHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({ room: draftOperation, messageId: "ownerreply", text: "Disposable owner reply" }),
+        });
+        assert.equal(ownerMessage.status, 200, await ownerMessage.clone().text());
+        assert.equal((await ownerMessage.json()).authorDid, did);
+      }
+      const secondToken = token;
+      for (const agentToken of [firstToken, secondToken]) {
+        token = agentToken;
+        const thread = await call("spaces_chat_history", { conversationId });
+        assert.ok(thread.messages.some(({ authorDid, text }) => authorDid === did && text === "Disposable owner reply"));
+        assert.deepEqual(thread.messages.map(({ authorDid }) => authorDid).sort(),
+          [did, ...agents.map(({ did }) => did)].sort());
+      }
+      token = secondToken;
+      console.log("Passed draft-backed HTTPS Worker consent, room activation and owner history for two agents");
+    }
     assert.notEqual(token.client_id, firstToken.client_id);
     if (shared) {
       const survivingToken = token;
-      token = await authorizeClient("Standalone repeat consent", false, 1);
+      token = await authorizeClient("Standalone repeat consent", false, participantChoice(1));
       assert.notEqual(token.client_id, survivingToken.client_id);
       assert.equal((await call("spaces_chat_send", { ...args, messageId: "repeatconsent" })).authorDid, agents[1].did);
       token = survivingToken;
@@ -564,9 +846,23 @@ try {
       }) });
       assert.equal(deniedRefresh.status, 400);
       assert.equal((await deniedRefresh.json()).error, "invalid_grant");
+      if (draftSmoke) {
+        const { client_id, refresh_token } = token;
+        assert.ok(refresh_token, "The surviving connector must retain an offline grant");
+        const refreshed = await fetch(oauth.token_endpoint, {
+          method: "POST", body: new URLSearchParams({ client_id, grant_type: "refresh_token", refresh_token, resource }),
+        });
+        assert.equal(refreshed.status, 200, await refreshed.clone().text());
+        token = { ...await refreshed.json(), client_id };
+        assert.equal(token.resource, resource);
+      }
       const history = await call("spaces_chat_history", { conversationId });
       assert.ok(history.messages.some(({ authorDid }) => authorDid === agents[0].did));
       assert.ok(history.messages.some(({ authorDid }) => authorDid === agents[1].did));
+      if (draftSmoke) {
+        assert.ok(history.messages.some(({ authorDid, text }) => authorDid === did && text === "Disposable owner reply"));
+        console.log("Passed surviving connector refresh and exact-room history after restart and peer revocation");
+      }
     }
     let privateStatus;
     for (let attempt = 0; attempt < 30 && privateStatus !== 401; attempt++) {

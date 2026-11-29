@@ -57,18 +57,25 @@ export function useSpacesSession(did: string): State {
 
 let callback: Promise<void> | undefined
 let callbackError: unknown
+let groupChatCallbackError: unknown
 
 /** On {@link ACCOUNT_CALLBACK_PATH}: redeems the code (once, however often it's called). */
 export function finishCallback(): Promise<void> {
   callback ??= finishSignIn('/account/spaces')
     .then(() => undefined)
     .catch((e) => {
-      callbackError = e
+      if (location.pathname.startsWith('/account/group-chat/setup/')) groupChatCallbackError = e
+      else callbackError = e
     })
     .finally(() => {
       loadedFor = undefined
     })
   return callback
+}
+
+export async function groupChatOAuthReady(): Promise<void> {
+  await callback
+  if (groupChatCallbackError) throw groupChatCallbackError
 }
 
 export function connect(did: string, scope: string, returnTo: string) {

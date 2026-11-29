@@ -114,7 +114,7 @@ export async function startBrowser({ chrome, directory, pem, env, processes }) {
 
 const hash = (value) => createHash("sha256").update(value).digest("base64url");
 
-export async function authorizeSetup(browser, pdsOrigin, redirect, handle, password, scope, fetchPds = fetch, rejectedClient) {
+export async function authorizeSetup(browser, pdsOrigin, redirect, handle, password, scope, fetchPds = fetch, rejectedClient, registeredClient) {
   const key = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
   const { kty, crv, x, y } = await crypto.subtle.exportKey("jwk", key.publicKey);
   const encode = (object) => Buffer.from(JSON.stringify(object)).toString("base64url");
@@ -139,10 +139,11 @@ export async function authorizeSetup(browser, pdsOrigin, redirect, handle, passw
   }
   const verifier = randomUUID() + randomUUID();
   const state = randomUUID();
-  const client = rejectedClient ?? ("http://localhost?" + new URLSearchParams({ scope, redirect_uri: redirect }));
+  const client = rejectedClient ?? registeredClient ?? ("http://localhost?" + new URLSearchParams({ scope, redirect_uri: redirect }));
   const form = (path, body) => dpop(pdsOrigin + path, { method: "POST", body: new URLSearchParams(body) });
   const par = await form("/oauth/par", {
     client_id: client, response_type: "code", redirect_uri: redirect, scope, state,
+    ...(registeredClient && { response_mode: "fragment" }),
     code_challenge: hash(verifier), code_challenge_method: "S256",
   });
   if (rejectedClient) {
@@ -157,12 +158,13 @@ export async function authorizeSetup(browser, pdsOrigin, redirect, handle, passw
   await browser.navigate(pdsOrigin + "/oauth/authorize?" + new URLSearchParams({ client_id: client, request_uri }));
   await browser.pdsConsent(pdsOrigin, handle, password);
   const callback = new URL(await browser.wait(
-    `location.href.startsWith(${JSON.stringify(redirect + "?")}) && location.href`, "setup callback",
+    `location.href.startsWith(${JSON.stringify(redirect + (registeredClient ? "#" : "?"))}) && location.href`, "setup callback",
   ));
-  assert.equal(callback.searchParams.get("state"), state);
-  assert.equal(callback.searchParams.get("iss"), pdsOrigin);
+  const params = registeredClient ? new URLSearchParams(callback.hash.slice(1)) : callback.searchParams;
+  assert.equal(params.get("state"), state);
+  assert.equal(params.get("iss"), pdsOrigin);
   const exchanged = await form("/oauth/token", {
-    client_id: client, grant_type: "authorization_code", code: callback.searchParams.get("code"), redirect_uri: redirect,
+    client_id: client, grant_type: "authorization_code", code: params.get("code"), redirect_uri: redirect,
     code_verifier: verifier,
   });
   if (!exchanged.ok) assert.fail("Setup token exchange failed: " + await exchanged.text());

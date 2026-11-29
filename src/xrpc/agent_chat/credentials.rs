@@ -69,7 +69,10 @@ pub async fn open(
 /// the exact configured Space and dedicated client. The caller supplies
 /// the binding and expected client from trusted preview configuration.
 fn configured_client(app: &App, client: &str) -> bool {
-    app.config.preview_oauth_client.as_ref().is_none_or(|preview| client == preview.id())
+    app.config
+        .preview_oauth_client
+        .as_ref()
+        .is_none_or(|preview| client == preview.id() || preview.is_draft_client(client))
 }
 
 pub(crate) async fn enroll(
@@ -147,7 +150,7 @@ pub(crate) async fn is_agent_enrolled(app: &App, owner: &str, binding: &Binding)
     is_subject_enrolled(app, &binding.agent, binding).await
 }
 
-async fn is_subject_enrolled(app: &App, subject: &str, binding: &Binding) -> XResult<bool> {
+pub(super) async fn is_subject_enrolled(app: &App, subject: &str, binding: &Binding) -> XResult<bool> {
     let Some(grant) = Rotation::new(app, subject, binding)?.ready_grant().await? else { return Ok(false) };
     let expected = requested_scope(binding).ok_or_else(denied)?;
     live_grant(app, subject, &grant, &expected).await

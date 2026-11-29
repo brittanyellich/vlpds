@@ -239,12 +239,12 @@ export const ACCOUNT_CALLBACK_PATH = '/account/oauth/callback'
 export type ClientInfo = { clientId: string; redirectUri: string }
 
 /** Null where no client can work: plain http on anything but 127.0.0.1 / [::1]. */
-export function clientInfo(callback: string = CALLBACK_PATH): ClientInfo | null {
+export function clientInfo(callback: string = CALLBACK_PATH, loopbackScope = CLIENT_SCOPE): ClientInfo | null {
   const redirectUri = `${location.origin}${callback}`
   if (location.protocol === 'https:') return { clientId: `${location.origin}/oauth/client-metadata.json`, redirectUri }
   // RFC 8252 loopback: an atproto AS synthesizes the metadata from the id
   if (location.protocol === 'http:' && (location.hostname === '127.0.0.1' || location.hostname === '[::1]')) {
-    return { clientId: `http://localhost?${new URLSearchParams({ redirect_uri: redirectUri, scope: CLIENT_SCOPE })}`, redirectUri }
+    return { clientId: `http://localhost?${new URLSearchParams({ redirect_uri: redirectUri, scope: loopbackScope })}`, redirectUri }
   }
   return null
 }
@@ -308,6 +308,9 @@ export type SignIn = {
   scope: string
   /** The redirect URI's path: {@link CALLBACK_PATH} unless given. */
   callback?: string
+  /** For a per-operation loopback client, declare only its requested scopes. */
+  exactLoopbackScope?: boolean
+  registeredClientId?: string
   /** Where the callback leaves the address bar (the callback page's area by default). */
   returnTo?: string
 }
@@ -315,8 +318,17 @@ export type SignIn = {
 /** Starts a sign-in: PAR, then the browser goes to the authorization page
  * and comes back to the callback. Doesn't return when it works. */
 export async function beginSignIn(s: SignIn): Promise<void> {
-  const client = clientInfo(s.callback)
+  const client = clientInfo(s.callback, s.exactLoopbackScope ? s.scope : CLIENT_SCOPE)
   if (!client) throw new OAuthError('unsupported', 'Signing in with OAuth needs this page on https (or http://127.0.0.1 for development).')
+  if (s.registeredClientId) {
+    const registered = new URL(s.registeredClientId)
+    if (registered.origin !== location.origin || registered.protocol !== 'https:' ||
+        !/^\/exp713\/room-client\/[A-Za-z0-9_-]{43}$/.test(registered.pathname) ||
+        registered.search || registered.hash || registered.username || registered.password) {
+      throw new OAuthError('unsupported', 'Invalid room OAuth client registration.')
+    }
+    client.clientId = registered.href
+  }
   const server = await discover(s.pds)
   const { id: keyId, pair } = await newKey()
   try {

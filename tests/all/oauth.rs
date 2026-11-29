@@ -747,6 +747,95 @@ async fn scope_enforcement() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_room_client_issues_code_only_for_registered_subject() {
+    use vlpds::oauth::{
+        client::{PreviewClient, PREVIEW_CALLBACK, PREVIEW_ROOM_CLIENT_PREFIX},
+        util::client_routing,
+    };
+    use vlpds::xrpc::{
+        agent_chat::credentials,
+        agent_dispatch::Binding,
+        cas::{Cond, Op},
+    };
+
+    let origin = "https://pds.example.com";
+    let redirect = format!("{origin}{PREVIEW_CALLBACK}");
+    let preview = PreviewClient::new(origin, &redirect, "atproto".into()).unwrap().with_draft_rooms();
+    let s = spawn_with(|cfg| {
+        cfg.spaces = true;
+        cfg.preview_oauth_client = Some(preview);
+    })
+    .await;
+    let owner = create_account(&s, "roomowner").await;
+    let agent = create_account(&s, "roomagent").await;
+    let binding =
+        Binding { agent: agent.did.clone(), space: format!("at:space/{}/com.example.mcpchat/privateroom", owner.did) };
+    let scope = credentials::requested_scope(&binding).unwrap();
+    let id = format!("{origin}{PREVIEW_ROOM_CLIENT_PREFIX}{}", "a".repeat(43));
+    let name = "preview-room-registration";
+    let registration = serde_json::to_vec(&(&agent.did, &scope)).unwrap();
+    assert!(
+        s.app
+            .private_cas(
+                &client_routing(&id),
+                vec![Cond::eq(name, None)],
+                vec![Op::put(name, Some(registration.into()))]
+            )
+            .await
+            .ok()
+            .unwrap()
+            .applied
+    );
+
+    let key = DpopKey::new();
+    let flow = Flow::new(&id, &redirect, &scope, &key);
+    let p = pkce();
+    let request_uri = flow.request_uri(&s, &p, "wrong-subject").await;
+    let (status, headers, _) = browser_consent(&s, &mut Browser::default(), &flow, &owner, &request_uri, &[]).await;
+    assert_eq!(status, 303);
+    let (_, result) = location_params(&headers);
+    assert_eq!(result.get("error").map(String::as_str), Some("access_denied"));
+    assert!(!result.contains_key("code"));
+
+    let wrong_scope = scope.replace("privateroom", "otherroom");
+    let wrong_room = Flow::new(&id, &redirect, &wrong_scope, &key);
+    assert_eq!(wrong_room.par(&s, &pkce(), "wrong-room").await.body["error"], "invalid_scope");
+
+    let issued = grant(&s, &mut Browser::default(), &flow, &agent).await;
+    assert_eq!(issued.scope, scope);
+    let refreshed = tokens(&refresh(&s, &flow, issued.refresh.as_deref().unwrap(), &[]).await);
+    assert_eq!(refreshed.scope, scope);
+
+    let account_callback = format!("{origin}/account/oauth/callback");
+    for (phase, opaque) in [("create", "b"), ("update", "c")] {
+        let management_scope = format!(
+            "atproto space:com.example.mcpchat?authority=self&skey=privateroom&collection={}&manage={phase}",
+            credentials::MESSAGE,
+        );
+        let id = format!("{origin}{PREVIEW_ROOM_CLIENT_PREFIX}{}", opaque.repeat(43));
+        let registration = serde_json::to_vec(&(&owner.did, &management_scope)).unwrap();
+        assert!(
+            s.app
+                .private_cas(
+                    &client_routing(&id),
+                    vec![Cond::eq(name, None)],
+                    vec![Op::put(name, Some(registration.into()))]
+                )
+                .await
+                .ok()
+                .unwrap()
+                .applied
+        );
+
+        let wrong_callback = Flow::new(&id, &redirect, &management_scope, &key);
+        assert_eq!(wrong_callback.par(&s, &pkce(), "wrong-callback").await.status, 400);
+        let flow = Flow::new(&id, &account_callback, &management_scope, &key);
+        let issued = grant(&s, &mut Browser::default(), &flow, &owner).await;
+        assert_eq!(issued.scope, management_scope.replace("authority=self", &format!("authority={}", owner.did)));
+    }
+}
+
 /// app.bsky.notification.{register,unregister}Push over OAuth (reference
 /// registerPush.ts): the token needs `rpc:{lxm}?aud={serviceDid}#bsky_notif`;
 /// without it, 403 ScopeMissingError naming that scope, and nothing is sent.

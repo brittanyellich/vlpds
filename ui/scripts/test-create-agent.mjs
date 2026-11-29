@@ -19,9 +19,15 @@ try {
   let status = 'pending'
   let posts = 0
   const requested = []
-  await page.addInitScript((session) => {
-    if (!sessionStorage.getItem('vlpds.session')) sessionStorage.setItem('vlpds.session', JSON.stringify(session))
-  }, alice)
+  const legacyId = '00000000-0000-4000-8000-000000000000'
+  await page.addInitScript(({ session, legacyId }) => {
+    if (!sessionStorage.getItem('vlpds.session')) {
+      sessionStorage.setItem('vlpds.session', JSON.stringify(session))
+      sessionStorage.setItem('vlpds.agent.provision.did:plc:alice', JSON.stringify({ operationId: legacyId, handle: 'agent.example.com' }))
+    }
+  }, { session: alice, legacyId })
+  await page.route('**/xrpc/com.atproto.server.describeServer', (route) =>
+    route.fulfill({ json: { inviteCodeRequired: true } }))
   await page.route('**/xrpc/com.atproto.server.getSession', (route) => {
     const account = route.request().headers().authorization === 'Bearer alice' ? alice : bob
     return route.fulfill({ json: { did: account.did, handle: account.handle, active: true } })
@@ -30,6 +36,7 @@ try {
     posts++
     const { operationId, handle, ...signup } = route.request().postDataJSON()
     assert.equal(route.request().headers().authorization, 'Bearer alice')
+    assert.match(operationId, /^[A-Za-z0-9]{1,64}$/)
     assert.deepEqual(signup, {
       email: 'disposable@example.com',
       password: 'synthetic agent password',
@@ -49,7 +56,13 @@ try {
   await page.getByLabel('Agent handle').fill('agent.example.com')
   await page.getByLabel('Agent email').fill('disposable@example.com')
   await page.getByLabel('Agent password').fill('synthetic agent password')
-  await page.getByLabel('Invite code (if required)').fill('synthetic-invite')
+  const invite = page.getByLabel('Invite code (required)')
+  await invite.waitFor()
+  await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+  assert.equal(await invite.evaluate((input) => input.validity.valueMissing), true)
+  assert.equal(posts, 0)
+  assert.deepEqual(requested, [])
+  await invite.fill('synthetic-invite')
   await page.getByRole('button', { name: 'Create agent', exact: true }).click()
   await page.getByText('Signup is pending. Check status to resume.').waitFor()
   const persisted = await page.evaluate(() => ({

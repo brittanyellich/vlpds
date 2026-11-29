@@ -67,7 +67,11 @@ function AgentSignup() {
   if (owner && owner !== account.did && owner.toLowerCase() !== account.handle.toLowerCase()) {
     return <Notice kind="warn">This setup is for {owner}. Sign out and sign in as that owner to continue.</Notice>
   }
-  return <CreateAgent key={account.did + ':' + handle} owner={account.did} suggestedHandle={handle} />
+  const port = query.get('returnPort') ?? ''
+  const state = query.get('state') ?? ''
+  const returnTo = owner && handle && /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535 &&
+    /^[a-f0-9]{64}$/.test(state) ? { port, state } : undefined
+  return <CreateAgent returnTo={returnTo} key={account.did + ':' + handle} owner={account.did} suggestedHandle={handle} />
 }
 
 function SignedIn({ p }: { p: string }) {

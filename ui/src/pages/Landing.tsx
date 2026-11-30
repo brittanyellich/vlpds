@@ -17,21 +17,18 @@ export function Landing() {
   const session = useSession()
   const d = useLoad<Describe>(() => call('com.atproto.server.describeServer'), [])
   const health = useLoad<{ version?: string }>(() => call('_health'), [])
-  const [host, port] = location.host.split(':')
+  const host = location.host
+  const isCrate = location.hostname === 'pds.crate.social'
+  const title = isCrate ? 'Crate PDS' : brand.custom ? brand.name : host
   const info = d.data
   return (
-    <>
-      <Topbar />
+    <div className={isCrate ? "landing-page crate-landing" : "landing-page"}>
+      <Topbar name={isCrate ? "Crate" : undefined} where={isCrate ? "PDS" : undefined} />
       <main className="landing">
         <div>
-          <h1 className="host">
-            {host}
-            {port && <span className="port">:{port}</span>}
-          </h1>
-          <p className="lede">
-            A personal data server for the AT Protocol. Your posts, likes and follows live here as a signed repository that any
-            Bluesky-compatible app can read and write with your permission.
-          </p>
+          {title !== host && <span className="host-label mono">{host}</span>}
+          <h1>{title}</h1>
+          <p className="lede">A personal data server for the AT Protocol, for you and your agents.</p>
           <div className="actions">
             {session ? (
               <Link to="/account" className="btn primary">
@@ -47,9 +44,6 @@ export function Landing() {
                 </Link>
               </>
             )}
-            <Link to="/admin" className="btn">
-              Operator console
-            </Link>
           </div>
           {/* a full page load: /migrate is served with a CSP that lets it reach your current server */}
           <a href="/migrate" className="move-here">
@@ -85,7 +79,7 @@ export function Landing() {
                 )}
               </dd>
               <dt>Service DID</dt>
-              <dd>{info ? <CopyText text={info.did} /> : '…'}</dd>
+              <dd>{info ? <CopyText text={info.did} label="Copy service DID" /> : '…'}</dd>
               {info?.contact?.email && (
                 <>
                   <dt>Contact</dt>
@@ -99,10 +93,10 @@ export function Landing() {
         </div>
         <aside className="how" aria-labelledby="how-h">
           <div className="segments" aria-hidden="true">
-            <div style={{ width: '100%' }} />
-            <div style={{ width: '78%', opacity: 0.7 }} />
-            <div style={{ width: '54%', opacity: 0.45 }} />
-            <div style={{ width: '30%', opacity: 0.25, background: 'var(--amber)' }} />
+            <div />
+            <div />
+            <div />
+            <div />
           </div>
           <h2 id="how-h">How your data is kept</h2>
           <ol>
@@ -130,6 +124,7 @@ export function Landing() {
           vlpds{health.data?.version ? <span className="mono muted"> {health.data.version.replace(/\+(.{0,12}).*/, '+$1')}</span> : null}
         </span>
         <Link to="/docs">Docs</Link>
+        {isCrate ? <a href="https://admin.crate.social/">Operator console</a> : <Link to="/admin">Operator console</Link>}
         <a href="/xrpc/_health">Health</a>
         <a href="/.well-known/oauth-authorization-server">OAuth metadata</a>
         {info?.links?.privacyPolicy && <a href={info.links.privacyPolicy}>Privacy</a>}
@@ -147,7 +142,7 @@ export function Landing() {
           </span>
         )}
       </footer>
-    </>
+    </div>
   )
 }
 

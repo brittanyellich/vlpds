@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {test} from 'node:test';
 import {OperatorGateway, operatorPath, readCookie, secure} from '../src/operator.ts';
 import {validateJsonSize} from '../src/oauth-fetch.ts';
@@ -35,7 +36,14 @@ test('cookie parser rejects duplicates and malformed tokens', () => {
 test('anonymous and expired sessions cannot reach upstream', async () => {
   const {gateway,records,calls,upstream,req} = fixture();
   const landing = await gateway.handle(req('/'),upstream);
-  assert.match(landing.headers.get('content-security-policy')!, /form-action 'self' https:\/\/bsky\.social;/);
+  const policy = landing.headers.get('content-security-policy')!;
+  assert.match(policy, /form-action 'self' https:\/\/bsky\.social;/);
+  const html = await landing.text();
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)?.[1];
+  assert.ok(style);
+  const hash = createHash('sha256').update(style).digest('base64');
+  assert.ok(policy.split('; ').includes(`style-src 'sha256-${hash}'`));
+  assert.match(html, /<form method="post" action="\/operator\/login">\s*<button type="submit">Sign in with Atmosphere<\/button>/);
   assert.equal((await gateway.handle(req('/xrpc/vlpds.admin.getClusterStatus'),upstream)).status,401);
   records.set(`session:${session}`,{value:did,expires:0});
   assert.equal((await gateway.handle(req('/xrpc/vlpds.admin.getClusterStatus',{headers:{cookie:`__Host-crate-operator=${session}`}}),upstream)).status,401);

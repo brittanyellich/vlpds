@@ -48,8 +48,125 @@ export function secure(response: Response): Response {
   for (const key of [...headers.keys()]) if (key.startsWith('access-control-')) headers.delete(key);
   return new Response(response.body, { status: response.status, headers });
 }
-function page(message = 'Sign in to the operator console'): Response {
-  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>crate.social operator</title><body><main><h1>${message}</h1><p>Only the authorized Atmosphere account can administer this PDS.</p><form method="post" action="/operator/login"><button>Sign in with Atmosphere</button></form></main></body></html>`, { headers: {'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'none'; form-action 'self' https://bsky.social; frame-ancestors 'none'; base-uri 'none'"} });
+// The sign-in template test verifies the CSP hash against the rendered style block.
+function page(): Response {
+  return new Response(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crate operator sign-in</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: #eceae3;
+      --sheet: #f8f7f3;
+      --ink: #1f2a24;
+      --muted: #4e5a53;
+      --line: #c9c6bc;
+      --accent: #2d5a43;
+      --hover: #234b36;
+      --button-ink: #fff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #191f1b;
+        --sheet: #242c27;
+        --ink: #eef3eb;
+        --muted: #c2d1c4;
+        --line: #5a6c5d;
+        --accent: #a9e0bf;
+        --hover: #c1ebd2;
+        --button-ink: #18231a;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+      min-height: 100svh;
+      margin: 0;
+      padding: 1rem;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.5 system-ui, sans-serif;
+    }
+    main {
+      width: min(100%, 30rem);
+      padding: clamp(1.5rem, 5vw, 2.75rem);
+      border: 1px solid var(--line);
+      border-radius: 1rem;
+      background: var(--sheet);
+      box-shadow: 0 12px 32px rgb(0 0 0 / 8%);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: .55rem;
+      color: var(--accent);
+      font-size: 1.125rem;
+      font-weight: 750;
+    }
+    h1 {
+      margin: 1.5rem 0 .75rem;
+      font-size: clamp(1.875rem, 5vw, 2.5rem);
+      line-height: 1.08;
+      letter-spacing: -.035em;
+      text-wrap: balance;
+    }
+    p { margin: 0; color: var(--muted); }
+    form { margin-top: 1.75rem; }
+    button {
+      width: 100%;
+      min-height: 3rem;
+      padding: .65rem 1rem;
+      border: 1px solid transparent;
+      border-radius: .6rem;
+      background: var(--accent);
+      color: var(--button-ink);
+      font: inherit;
+      font-weight: 650;
+      cursor: pointer;
+    }
+    button:hover { background: var(--hover); }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="brand">
+        <svg viewBox="0 0 256 256" width="34" height="34" aria-hidden="true">
+          <g fill="#d7f6e3" stroke="#257651" stroke-width="9" stroke-linejoin="round" stroke-linecap="round">
+            <path d="M26 68 128 25 230 68 230 190 128 233 26 190Z"/>
+            <path d="M26 68 128 111 230 68M128 111V233" fill="none"/>
+            <path d="M60 82 162 39M94 97 196 54" fill="none"/>
+            <path d="M43 101V174M111 129V204M145 129V204M213 101V174" fill="none"/>
+            <path d="M43 165 94 116 111 134 60 184Z"/>
+            <path d="M145 165 213 136" fill="none"/>
+            <path d="M26 68 128 111 230 68V95L128 138 26 95Z"/>
+            <path d="M26 174 128 217 230 174V201L128 244 26 201Z" transform="translate(0 -11)"/>
+          </g>
+          <g fill="#257651">
+            <circle cx="40" cy="87" r="4.5"/><circle cx="114" cy="118" r="4.5"/><circle cx="142" cy="118" r="4.5"/><circle cx="216" cy="87" r="4.5"/>
+            <circle cx="40" cy="181" r="4.5"/><circle cx="114" cy="212" r="4.5"/><circle cx="142" cy="212" r="4.5"/><circle cx="216" cy="181" r="4.5"/>
+          </g>
+        </svg>
+      <span>crate.social</span>
+    </header>
+    <h1>Sign in to the operator console</h1>
+    <p>Only the authorized Atmosphere account can administer this PDS.</p>
+    <form method="post" action="/operator/login">
+      <button type="submit">Sign in with Atmosphere</button>
+    </form>
+  </main>
+</body>
+</html>`, {
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'content-security-policy': "default-src 'none'; style-src 'sha256-cNJX817vprSaGU7ov4QucGaaPY9h5ehtHoAumW2LK/s='; form-action 'self' https://bsky.social; frame-ancestors 'none'; base-uri 'none'",
+    },
+  });
 }
 interface Expiring<T> { value: T; expires: number }
 export class OperatorGateway {

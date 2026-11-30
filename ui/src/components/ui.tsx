@@ -408,13 +408,13 @@ export function ThemeToggle() {
   )
 }
 
-export function Topbar({ where, children }: { where?: string; children?: ReactNode }) {
+export function Topbar({ where, children, name = brand.name }: { where?: string; children?: ReactNode; name?: string }) {
   return (
     <>
       <header className="topbar">
-        <Link to="/" className="wordmark" aria-label={`${brand.name} home`}>
-          {brand.logo ? <img className="logo" src={brand.logo} alt={brand.wordmark ? brand.name : ''} /> : <I.Mark />}
-          {!brand.wordmark && brand.name}
+        <Link to="/" className="wordmark" aria-label={`${name} home`}>
+          {brand.logo ? <img className="logo" src={brand.logo} alt={brand.wordmark ? name : ''} /> : <I.Mark />}
+          {!brand.wordmark && name}
           {where && <span className="where">{where}</span>}
         </Link>
         <div className="spacer" />

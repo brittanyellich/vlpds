@@ -586,9 +586,14 @@ fn stale_or_unavailable(cached: Option<Arc<Ctl>>, now: u64) -> XResult<Arc<Ctl>>
 }
 
 pub(super) fn ctl_changed(app: &App, did: &str) {
-    let e = ext(app);
-    e.gen.fetch_add(1, Ordering::SeqCst);
-    e.ctl.write().remove(did);
+    ext(app).ctl_changed(did);
+}
+
+impl Ext {
+    pub(super) fn ctl_changed(&self, did: &str) {
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        self.ctl.write().remove(did);
+    }
 }
 
 pub(super) async fn put_sec(app: &App, did: &str, muts: Vec<Mutation>) -> XResult<()> {

@@ -122,8 +122,8 @@ pub(super) async fn private_cas_local(
     conds: Vec<Cond>,
     ops: Vec<Op>,
 ) -> Result<Outcome, XrpcError> {
-    let lock = super::server::ext(app).cas_locks.get(routing);
-    let _g = lock.lock().await;
+    let ext = super::server::ext(app);
+    let guard = ext.cas_locks.get(routing).lock_owned().await;
     let p = app.partition(routing)?;
     for c in &conds {
         let Cond::Eq { name, val } = c;
@@ -164,15 +164,34 @@ pub(super) async fn private_cas_local(
     if !muts.is_empty() {
         let sec = state::private_key(routing, super::server::SEC);
         let touches_sec = muts.iter().any(|m| m.key.starts_with(&sec));
-        let r = super::write_private_local(&p, muts).await;
-        if touches_sec {
-            super::server::ctl_changed(app, routing);
-        }
-        r?;
-        if lockout {
-            app.changes.emit("lockout", routing, super::changes::now_ms());
-            app.changes.account(routing);
-        }
+        let ack = match super::enqueue_private_write(&p, muts).await {
+            Ok(ack) => ack,
+            Err(error) => {
+                if touches_sec {
+                    ext.ctl_changed(routing);
+                }
+                return Err(error);
+            }
+        };
+        // Once queued, cancellation of the caller cannot cancel the mutation.
+        // Transfer the lock and post-write effects before yielding again.
+        let shard = p.id;
+        let changes = app.changes.clone();
+        let routing = routing.to_owned();
+        tokio::spawn(async move {
+            let result = super::await_private_write(shard, ack).await;
+            if touches_sec {
+                ext.ctl_changed(&routing);
+            }
+            if result.is_ok() && lockout {
+                changes.emit("lockout", &routing, super::changes::now_ms());
+                changes.account(&routing);
+            }
+            drop(guard);
+            result
+        })
+        .await
+        .map_err(|_| XrpcError::internal("private write completion stopped"))??;
     }
     Ok(Outcome { applied: true, deleted })
 }

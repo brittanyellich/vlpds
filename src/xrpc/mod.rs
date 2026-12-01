@@ -517,6 +517,15 @@ pub(crate) async fn write_private_local(
     p: &crate::partition::Partition,
     muts: Vec<vlsync_store::segment::Mutation>,
 ) -> Result<(), XrpcError> {
+    await_private_write(p.id, enqueue_private_write(p, muts).await?).await
+}
+
+type PrivateWriteAck = oneshot::Receiver<Result<(), Arc<anyhow::Error>>>;
+
+async fn enqueue_private_write(
+    p: &crate::partition::Partition,
+    muts: Vec<vlsync_store::segment::Mutation>,
+) -> Result<PrivateWriteAck, XrpcError> {
     let (tx, rx) = oneshot::channel();
     let entry = crate::partition::LogEntry {
         shard: p.id,
@@ -530,11 +539,15 @@ pub(crate) async fn write_private_local(
         totals: None,
     };
     p.tx.send(entry).await.map_err(|_| XrpcError::internal("partition sequencer gone"))?;
+    Ok(rx)
+}
+
+async fn await_private_write(shard: vlsync_store::slots::ShardId, rx: PrivateWriteAck) -> Result<(), XrpcError> {
     rx.await.map_err(|_| XrpcError::internal("log dropped write"))?.map_err(|e| {
         if e.to_string() == crate::nodelog::NOT_HELD {
             return XrpcError::unavailable(
                 crate::forward::SHARD_MOVED,
-                format!("partition {} closed under this write", p.id),
+                format!("partition {shard} closed under this write"),
             );
         }
         XrpcError::internal(e.to_string())

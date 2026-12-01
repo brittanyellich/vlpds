@@ -454,3 +454,61 @@ async fn space_write_failing_after_it_applied_is_unknown() {
     let got = auth.get("com.atproto.space.getRecord", &q).await;
     assert_eq!(got.status, 200, "the write was applied: {got:?}");
 }
+
+/// A queued write survives cancellation of its observer. Its successor must
+/// check the state produced by that write, even while the store is paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_private_cas_orders_rotation_and_marker_retry() {
+    use bytes::Bytes;
+    use vlpds::xrpc::cas::{Cond, Op};
+
+    let store = HookedStore::new(&Arc::default());
+    let s = cluster_node("mc", store.clone(), 4, |c| c.hedge_after = Duration::from_secs(3600)).await;
+    let acct = s.create_account("marker").await;
+    let did = acct.did;
+    let grant = "test/marker-grant";
+    let marker = "test/accepted-marker";
+    let old = Bytes::from_static(b"generation-one");
+    let new = Bytes::from_static(b"generation-two");
+    let unique = format!("accepted-{}", tag());
+    let value = Bytes::copy_from_slice(unique.as_bytes());
+    let seed = s
+        .app
+        .private_cas(&did, vec![Cond::eq(grant, None)], vec![Op::put(grant, Some(old.clone()))])
+        .await
+        .map_err(|e| e.error)
+        .unwrap();
+    assert!(seed.applied);
+
+    let mut held = store.arm(Stage::BeforePut, Act::Pause, &unique);
+    let app = s.app.clone();
+    let routing = did.clone();
+    let writes = vec![Op::put(grant, Some(new.clone())), Op::put(marker, Some(value.clone()))];
+    let conditions = vec![Cond::eq(grant, Some(old.clone())), Cond::eq(marker, None)];
+    let request = tokio::spawn(async move { app.private_cas(&routing, conditions, writes).await.map_err(|e| e.error) });
+    held.wait("conditional write enqueued and awaiting segment storage").await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    let stale = s.app.private_cas(
+        &did,
+        vec![Cond::eq(grant, Some(old))],
+        vec![Op::put("test/stale-marker", Some(value.clone()))],
+    );
+    let duplicate = s.app.private_cas(
+        &did,
+        vec![Cond::eq(marker, None)],
+        vec![Op::put(marker, Some(Bytes::from_static(b"duplicate")))],
+    );
+    tokio::pin!(stale, duplicate);
+    assert!(futures::poll!(&mut stale).is_pending());
+    assert!(futures::poll!(&mut duplicate).is_pending());
+    drop(held);
+    let (stale, duplicate) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(stale, duplicate) }).await.unwrap();
+    assert!(!stale.map_err(|e| e.error).unwrap().applied);
+    assert!(!duplicate.map_err(|e| e.error).unwrap().applied);
+    assert_eq!(s.app.get_private(&did, grant).await.map_err(|e| e.error).unwrap(), Some(new));
+    assert_eq!(s.app.get_private(&did, marker).await.map_err(|e| e.error).unwrap(), Some(value));
+    assert_eq!(s.app.get_private(&did, "test/stale-marker").await.map_err(|e| e.error).unwrap(), None);
+}

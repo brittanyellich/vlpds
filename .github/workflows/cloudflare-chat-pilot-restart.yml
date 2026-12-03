@@ -27,7 +27,7 @@ jobs:
           : "${ACCOUNT_ID:?Use the protected Cloudflare account ID}"
           [[ "$DEPLOY_TOKEN" =~ ^[a-f0-9]{64}$ && "$ACCOUNT_ID" =~ ^[a-f0-9]{32}$ ]] || exit 1
 
-          image="registry.cloudflare.com/$ACCOUNT_ID/exp713-chat-production-pilot@sha256:854108cf0ec2cca1caadab6a6ba2bbe0b66daa9c0cb27934c3e8d78cfab37939"
+          image="registry.cloudflare.com/$ACCOUNT_ID/exp713-chat-production-pilot@sha256:b33676d1b280fbdfe199ac5cabcd302baa01f67fd24d1ef397b18d897b064c3b"
           pds=https://pds.crate.social
           admin=https://admin.crate.social
 

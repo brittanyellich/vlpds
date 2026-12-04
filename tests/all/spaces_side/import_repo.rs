@@ -757,6 +757,48 @@ async fn refuses_a_commit_for_another_account_or_data() {
     assert_eq!(head(&o.bob, &elsewhere).await.map(|h| h.1), Some(for_other.commit.data.to_vec()));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn import_rebuilds_published_collections_from_current_metadata() {
+    let o = one().await;
+    o.alice
+        .post(
+            "com.atproto.space.updateSpace",
+            json!({
+                "space": o.space, "policy": memberspace(json!({"publishMembers":true,"publishPolicy":true}))
+            }),
+        )
+        .await
+        .ok();
+    let rev = rev_ago(Duration::from_secs(60));
+    for actor in [&o.alice, &o.bob] {
+        let archive = records(RepoBuilder::new(&o.space, &actor.did, &rev), 1)
+            .record(
+                "com.atproto.memberspace.member",
+                "stale",
+                json!({"$type":"com.atproto.memberspace.member","read":true,"write":true}),
+            )
+            .record(
+                "com.atproto.space.policy",
+                "self",
+                json!({"$type":"com.atproto.space.policy","policy":personalspace()}),
+            )
+            .build()
+            .star();
+        import_repo(actor, &archive).await.ok();
+        let rows = all_records(actor, &o.space).await;
+        assert!(rows.iter().any(|r| r["rkey"] == "imp0000"));
+        assert!(rows.iter().all(|r| r["rkey"] != "stale"));
+        if actor.did == o.alice.did {
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().any(|r| r["rkey"] == o.bob.did));
+            assert!(rows.iter().any(|r| r["value"]["policy"]["publishMembers"] == true));
+        } else {
+            assert_eq!(rows.len(), 1);
+        }
+        expect_set_hash_matches_store(actor, &o.space).await;
+    }
+}
+
 /// The authority's own repo comes after its space: an archive of alice's
 /// repo in a space of hers that doesn't exist is SpaceNotFound, and once
 /// she makes the space it imports. A member's repo needs no space here:

@@ -123,11 +123,11 @@ pub enum SpaceOp {
     /// once.
     ClaimLapsed { ids: Vec<[u8; 32]>, now: u64 },
     /// space.importRepo: claims the space for an import (`nonce`); the
-    /// account's writes there wait it out. With `replace`, a repo there has
+    /// account's writes there wait it out. With an ordinary record count, a repo there has
     /// its head taken away, so what's staged is never served until the
     /// commit; without, only a repo with no head is claimed: to clear rows
     /// left under it.
-    ImportBegin { nonce: u64, replace: bool },
+    ImportBegin { nonce: u64, ordinary: Option<u64> },
     /// The imported records are durable in `sR`: the head goes in at a new
     /// rev after `prev` (the archive's and the replaced repo's), with an
     /// empty oplog.
@@ -502,12 +502,18 @@ impl SpaceNeed {
                 self.head(st, sid, uri);
             }
             SpaceOp::ImportSpaceMeta { .. } => self.host(st, sid, uri),
-            SpaceOp::ImportBegin { .. } | SpaceOp::Claim { .. } => self.head(st, sid, uri),
-            SpaceOp::ImportCommit { .. } | SpaceOp::Clear { .. } => {
+            SpaceOp::ImportBegin { ordinary: None, .. } | SpaceOp::Claim { .. } => self.head(st, sid, uri),
+            SpaceOp::ImportBegin { ordinary: Some(_), .. } | SpaceOp::ImportCommit { .. } | SpaceOp::Clear { .. } => {
                 self.head(st, sid, uri);
                 if authority(uri) == Some(did) {
                     self.host(st, sid, uri);
                     self.writer(st, sid, did);
+                    if !matches!(req.op, SpaceOp::Clear { .. })
+                        && !st.hosts.get(&sid).is_some_and(|h| h.members_complete)
+                        && !self.member_lists.contains(&sid)
+                    {
+                        self.member_lists.push(sid);
+                    }
                 }
             }
             SpaceOp::Register { id, evict, .. } => {
@@ -1013,6 +1019,37 @@ fn importable(head: &SpaceHead, uri: &str, replace: bool) -> Result<(), SpaceErr
     }
 }
 
+/// Check the restored size before removing the old head. The worker holds
+/// configuration changes off under the claim, so this count stays current.
+pub fn check_import_size(
+    st: &mut SpaceStates,
+    did: &str,
+    sid: SpaceId,
+    uri: &str,
+    ordinary: u64,
+    max: u64,
+) -> Result<(), SpaceError> {
+    if authority(uri) != Some(did) {
+        return Ok(());
+    }
+    let host = live_host(st, sid)?;
+    let policy = &host.space.as_ref().expect("live").policy;
+    let members = if policy.publishes_members() {
+        if !host.members_complete {
+            return Err(internal("space member list not loaded"));
+        }
+        host.members.values().flatten().count() as u64
+    } else {
+        0
+    };
+    if ordinary + u64::from(policy.publishes_policy()) + members > max {
+        return Err(SpaceError::Write(WriteError::Invalid(format!(
+            "Space repo record limit reached: at most {max} records"
+        ))));
+    }
+    Ok(())
+}
+
 /// importRepo's claim. Some(the head's delete) when a repo is there: it's
 /// replaced, its rows swept under the claim before the new ones stage.
 pub fn import_begin(
@@ -1050,12 +1087,42 @@ pub fn import_commit(
     sid: SpaceId,
     uri: &Arc<str>,
     prev: Option<Tid>,
-    hash: LtHash,
-    records: u64,
+    mut hash: LtHash,
+    mut records: u64,
+    max_records: u64,
     clock_id: u64,
 ) -> Result<BuiltWrite, SpaceError> {
     importable(st.repos.get(&sid).ok_or_else(|| internal("space head not loaded"))?, uri, true)?;
-    new_head(st, did, sid, uri, tid::next_rev(prev, clock_id), hash, records, 0, Vec::new(), clock_id)
+    let rev = tid::next_rev(prev, clock_id);
+    let mut muts = Vec::new();
+    if authority(uri) == Some(did) {
+        let host = live_host(st, sid)?;
+        let policy = &host.space.as_ref().expect("live").policy;
+        let mut add = |path: String, (cid, bytes): (Cid, Bytes)| {
+            hash.add(&format!("{path}/{cid}"));
+            muts.push(put(state::space_record_key(did, &sid, &path), state::record_value(&cid, rev.0, &bytes)));
+            records += 1;
+        };
+        if policy.publishes_policy() {
+            add(publish::policy_path(), publish::policy_record(policy));
+        }
+        if policy.publishes_members() {
+            if !host.members_complete {
+                return Err(internal("space member list not loaded"));
+            }
+            for (member, access) in &host.members {
+                if let Some(access) = access {
+                    add(publish::member_path(member), publish::member_record(*access));
+                }
+            }
+        }
+    }
+    if records > max_records {
+        return Err(SpaceError::Write(WriteError::Invalid(format!(
+            "Space repo record limit reached: at most {max_records} records"
+        ))));
+    }
+    new_head(st, did, sid, uri, rev, hash, records, 0, muts, clock_id)
 }
 
 /// clearRecords' entry: the head over what's kept at a new rev after

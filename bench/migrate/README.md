@@ -64,6 +64,6 @@ This one checks the Spaces step of `/migrate`: after the account goes live here 
    - the old account is deactivated.
    It also checks that `/oauth/client-metadata.json` lists the scope the UI client asks for.
 
-The reference containers can't reach vlpds here on Linux (only `127.0.0.1`), so the authority's notify after an import isn't part of this run. `bench/spaces` covers notify between hosts.
+The local Docker Desktop run forwards the source vlpds port into the reference container. Both implementations take turns hosting the authority and the remote writer. The driver checks credential reads, writer catch-up and repeated revocation, then restores the migrated account’s Spaces back to the reference PDS and verifies the resulting archives.
 
 Screenshots go to `out/spaces/shots/` and the vlpds logs to `out/spaces/`. `KEEP=1`, `HEADED=1` and `VLPDS_BIN` work as above.

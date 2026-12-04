@@ -313,7 +313,7 @@ async fn import(app: &Arc<App>, creds: &Credentials, headers: &HeaderMap, body: 
 
     // the whole archive is checked before anything of the repo here is
     // touched, so a refused import leaves it as it was
-    let (set, _) = stage(None, &did, &space, &mut star, sp.limits.max_records).await?;
+    let (set, _, ordinary) = stage(None, &did, &space, &mut star, sp.limits.max_records).await?;
     if !commit::matches(&set, &c) {
         return Err(invalid_file("Invalid STAR: the records do not match the commit's data"));
     }
@@ -324,12 +324,12 @@ async fn import(app: &Arc<App>, creds: &Credentials, headers: &HeaderMap, body: 
 
     let nonce = rand::random::<u64>();
     let _claim = Claim { sp, did: &did, sid: space.sid, nonce };
-    submit_space(app, &did, &space, SpaceOp::ImportBegin { nonce, replace: true }).await?;
+    submit_space(app, &did, &space, SpaceOp::ImportBegin { nonce, ordinary: Some(ordinary) }).await?;
     let p = app.partition(&did)?;
     clear_unheaded(&p, &did, &space).await?;
     let staged = stage(Some(&p), &did, &space, &mut star, sp.limits.max_records).await;
-    let (set, records) = match staged.and_then(|(again, n)| match again.digest() == set.digest() {
-        true => Ok((again, n)),
+    let (set, records) = match staged.and_then(|(again, imported, n)| match again == set {
+        true => Ok((imported, n)),
         false => Err(XrpcError::internal("the kept import body changed")),
     }) {
         Ok(v) => v,
@@ -359,8 +359,10 @@ async fn stage(
     space: &Space,
     star: &mut StarBody,
     max_records: u64,
-) -> XResult<(LtHash, u64)> {
+) -> XResult<(LtHash, LtHash, u64)> {
     let mut set = LtHash::default();
+    let mut imported = LtHash::default();
+    let mut imported_count = 0;
     let (mut records, mut bytes) = (0u64, 0usize);
     let mut muts = Vec::new();
     let mut prev: Option<Vec<u8>> = None;
@@ -379,11 +381,18 @@ async fn stage(
         }
         let blobs = record_blobs(path, &value)?;
         let cid = Cid::dag_cbor(&value);
-        set.add(&commit::element(collection, rkey, &cid.to_string()));
+        let element = commit::element(collection, rkey, &cid.to_string());
+        set.add(&element);
+        if crate::space::publish::is_published(collection) {
+            prev = Some(key);
+            continue;
+        }
+        imported_count += 1;
         let Some(p) = p else {
             prev = Some(key);
             continue;
         };
+        imported.add(&element);
         for blob in &blobs {
             muts.push(put(
                 state::space_blob_key(did, &space.sid, blob, path),
@@ -402,7 +411,7 @@ async fn stage(
     if let Some(p) = p.filter(|_| !muts.is_empty()) {
         write_private_local(p, muts).await?;
     }
-    Ok((set, records))
+    Ok((set, imported, imported_count))
 }
 
 fn put(key: Vec<u8>, val: Bytes) -> vlsync_store::segment::Mutation {
@@ -416,7 +425,7 @@ pub(super) async fn sweep_unheaded(app: &App, did: &str, space: &Space) -> XResu
     let sp = spaces(app)?;
     let nonce = rand::random::<u64>();
     let _claim = Claim { sp, did, sid: space.sid, nonce };
-    let op = SpaceOp::ImportBegin { nonce, replace: false };
+    let op = SpaceOp::ImportBegin { nonce, ordinary: None };
     match super::space::submit_space_once(app, did, space, op).await? {
         Ok(_) => clear_unheaded(&*app.partition(did)?, did, space).await,
         Err(SpaceError::Write(WriteError::Invalid(_))) => Ok(()),

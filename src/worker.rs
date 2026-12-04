@@ -2546,13 +2546,21 @@ fn process_space(st: &mut RepoState, r: crate::space::repo::SpaceReq, clock_id: 
             return Ok(());
         }
         // the caller ends the claim if this fails
-        SpaceOp::ImportBegin { nonce, replace } => {
+        SpaceOp::ImportBegin { nonce, ordinary } => {
+            if let Some(count) = ordinary {
+                if let Err(e) =
+                    sr::check_import_size(st.spaces_mut(), &did, sid, &uri, count, spaces.limits.max_records)
+                {
+                    let _ = reply.send(Err(e));
+                    return Ok(());
+                }
+            }
             if !spaces.begin_import(&did, sid, nonce) {
                 let m = "an import of this space repo is in progress";
                 let _ = reply.send(Err(WriteError::Invalid(m.into()).into()));
                 return Ok(());
             }
-            match sr::import_begin(st.spaces_mut(), &did, sid, &uri, replace) {
+            match sr::import_begin(st.spaces_mut(), &did, sid, &uri, ordinary.is_some()) {
                 Err(e) => {
                     spaces.end_import(&did, sid, nonce);
                     let _ = reply.send(Err(e));
@@ -2574,7 +2582,17 @@ fn process_space(st: &mut RepoState, r: crate::space::repo::SpaceReq, clock_id: 
                 let _ = reply.send(Err(SpaceError::Write(WriteError::Internal("space import not claimed".into()))));
                 return Ok(());
             }
-            let b = match sr::import_commit(st.spaces_mut(), &did, sid, &uri, prev, *hash, records, clock_id) {
+            let b = match sr::import_commit(
+                st.spaces_mut(),
+                &did,
+                sid,
+                &uri,
+                prev,
+                *hash,
+                records,
+                spaces.limits.max_records,
+                clock_id,
+            ) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = reply.send(Err(e));
@@ -2643,6 +2661,19 @@ fn process_space(st: &mut RepoState, r: crate::space::repo::SpaceReq, clock_id: 
             if status.is_some() =>
         {
             let _ = reply.send(Err(WriteError::RepoInactive(status.unwrap_or_default()).into()));
+            return Ok(());
+        }
+        SpaceOp::CreateSpace { .. }
+        | SpaceOp::UpdateSpace { .. }
+        | SpaceOp::PutMembers { .. }
+        | SpaceOp::RemoveMembers { .. }
+        | SpaceOp::DeleteSpace { .. }
+            if spaces.import_nonce(&did, sid).is_some() =>
+        {
+            let _ = reply
+                .send(
+                    Err(WriteError::Invalid("the space repo is being replaced; retry once it is done".into()).into()),
+                );
             return Ok(());
         }
         // a change to the config and the published records that mirror it,

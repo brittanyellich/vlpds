@@ -80,9 +80,14 @@ services:
   # "spaces"): the same settings, its own port. The published image is
   # amd64-only; REF_SPACES_IMAGE points at a native build elsewhere (as
   # bench/spaces/refpds.sh makes one).
+  ref-peer-forward:
+    profiles: [spaces]
+    image: alpine/socat:1.8.0.3
+    network_mode: "service:ref-spaces"
+    command: ["TCP4-LISTEN:2788,bind=127.0.0.1,fork,reuseaddr", "TCP:host.docker.internal:2788"]
   ref-spaces:
     profiles: [spaces]
-    image: ${REF_SPACES_IMAGE:-ghcr.io/bluesky-social/atproto:pds-spaces-alpha}
+    image: ${REF_SPACES_IMAGE:-vlpds-spaces-refpds:3fe52b00}
     depends_on:
       plc:
         condition: service_healthy

@@ -177,6 +177,9 @@ async fn import_space_meta(
     if writers.windows(2).any(|w| w[0].space_rev == w[1].space_rev) {
         return Err(invalid_meta("two writers at one spaceRev"));
     }
+    let nonce = rand::random();
+    let _claim = super::space_import::Claim { sp: spaces(&app)?, did: &did, sid: space.sid, nonce };
+    submit_space(&app, &did, &space, SpaceOp::Claim { nonce }).await?;
     super::space_policy::sweep_space_rows(
         &app,
         &space,

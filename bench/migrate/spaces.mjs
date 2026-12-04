@@ -4,7 +4,7 @@
 // the reference library (@atproto/space readRepoStar: the records fold to the
 // commit's data). A space the account runs moves too (its meta first).
 //
-//   alice: reference PDS (Spaces alpha) -> vlpds, simple mode
+//   alice: reference PDS (Spaces public beta) -> vlpds, simple mode
 //   erin:  another vlpds -> vlpds, advanced mode
 //
 // Run by spaces.sh, which starts the stack. Every URL is local.
@@ -13,7 +13,8 @@ import { chromium } from 'playwright'
 import { createHash, randomBytes } from 'node:crypto'
 import { deflateSync } from 'node:zlib'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { readRepoStar } from '@atproto/space'
+import { createSpaceSigHeaders, readRepoStar } from '@atproto/space'
+import { P256Keypair } from '@atproto/crypto'
 import { hostUrl, oauthLogin } from './lib/oauth.mjs'
 
 const REF = process.env.REF_SPACES ?? 'http://localhost:2786'
@@ -38,9 +39,9 @@ function check(ok, what, detail = '') {
   }
 }
 
-async function xrpc(base, nsid, { params, body, auth, bytes, type } = {}) {
+async function xrpc(base, nsid, { params, body, auth, bytes, type, method, headers: extraHeaders } = {}) {
   const q = params ? `?${new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined))}` : ''
-  const headers = {}
+  const headers = { ...extraHeaders }
   if (auth) headers.authorization = auth.startsWith('Basic') ? auth : `Bearer ${auth}`
   let payload
   if (bytes) {
@@ -50,7 +51,7 @@ async function xrpc(base, nsid, { params, body, auth, bytes, type } = {}) {
     payload = JSON.stringify(body)
     headers['content-type'] = 'application/json'
   }
-  const r = await fetch(hostUrl(`${base}/xrpc/${nsid}${q}`), { method: payload !== undefined ? 'POST' : 'GET', headers, body: payload })
+  const r = await fetch(hostUrl(`${base}/xrpc/${nsid}${q}`), { method: method ?? (payload !== undefined ? 'POST' : 'GET'), headers, body: payload })
   const buf = Buffer.from(await r.arrayBuffer())
   if (!r.ok) {
     let j = {}
@@ -133,7 +134,7 @@ const RUN = randomBytes(2).toString('hex')
 const spaceUri = (authority, skey) => `at:space/${authority}/${TYPE}/${skey}`
 const MEMBERS = { $type: 'com.atproto.memberspace.policy' }
 // what the seed's apps ask of a vlpds: spaces of the test type, managed and written, and blobs
-const SEED_SCOPE = `atproto space:${TYPE}?authority=*&collection=*&action=read&action=read_self&action=create&manage=create&manage=update blob:*/*`
+const SEED_SCOPE = `atproto space:${TYPE}?authority=*&collection=*&action=read&action=read_self&action=create&manage=create&manage=update blob:*/* rpc:com.atproto.space.notifyCredentialsRevoked?aud=*`
 
 /** An account and the client its space calls go through: a password session on the reference, OAuth on vlpds. */
 async function account(base, name, domain, { oauth }) {
@@ -180,6 +181,40 @@ async function verifiedRepo(star, space, did) {
   return { rev: v.commit.rev, data: Buffer.from(v.commit.data).toString('hex'), records: records.sort() }
 }
 
+/** A member writes on the other PDS, catches up from the authority, and uses a revocable credential. */
+async function checkPeer(authority, writer) {
+  const space = await createSpace(authority, 'peer')
+  await authority.call('com.atproto.memberspace.putMembers', { body: { space, members: [{ did: writer.did, read: true, write: true }] } })
+  const { token } = await writer.call('com.atproto.space.getDelegationToken', { params: { space } })
+  const keypair = await P256Keypair.create()
+  const { credential } = await xrpc(authority.base, 'com.atproto.space.authorizeSpaceSync', {
+    body: { space, credentialKey: keypair.did(), delegationToken: token },
+  })
+  const signed = async (audience) => (await createSpaceSigHeaders({
+    authorization: `Atproto-Space-Credential ${credential}`, audience, keypair,
+  })).headers
+  const hostHeaders = await signed(authority.did)
+  const list = () => xrpc(authority.base, 'com.atproto.space.listWriters', { params: { space }, headers: hostHeaders })
+  await writeRecords(writer, space, 1, false)
+  let seen = false
+  for (let i = 0; i < 80 && !seen; i++) {
+    seen = (await list()).repos.some((entry) => entry.repo === writer.did)
+    if (!seen) await sleep(250)
+  }
+  check(seen, `${authority.name}: listWriters caught up to the remote member's write`)
+  const readerHeaders = await signed(writer.did)
+  const read = () => xrpc(writer.base, 'com.atproto.space.listRecords', { params: { space, repo: writer.did }, headers: readerHeaders })
+  check((await read()).records.length === 1, `${writer.name}: remote credential reads the member record`)
+  const lxm = 'com.atproto.space.notifyCredentialsRevoked'
+  const { jti } = JSON.parse(Buffer.from(credential.split('.')[1], 'base64url').toString())
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const service = await authority.call('com.atproto.server.getServiceAuth', { params: { aud: writer.did, lxm } })
+    await xrpc(writer.base, lxm, { auth: service.token, body: { space, credentials: [jti] } })
+  }
+  const refusal = await read().then(() => undefined, (e) => e.error)
+  check(refusal === 'CredentialRevoked', `${writer.name}: repo host enforces the authority's revocation`, refusal)
+}
+
 async function seed() {
   log('seed')
   // on the reference PDS: owner governs "club", alice is a member and writes there, and in "notes" of her own
@@ -188,6 +223,8 @@ async function seed() {
   // on the source vlpds: the same shape, through OAuth
   const frank = await account(SRC, 'frank', 'src.test', { oauth: true })
   const erin = await account(SRC, 'erin', 'src.test', { oauth: true })
+  await checkPeer(owner, frank)
+  await checkPeer(frank, owner)
   for (const [gov, member, base] of [
     [owner, alice, REF],
     [frank, erin, SRC],
@@ -240,6 +277,7 @@ async function authorize(page, a, name) {
     if ((await id.count()) && !(await id.inputValue())) await id.fill(a.handle)
     await pw.fill(a.password)
     await page.getByRole('button', { name: /^(Sign in|Next)$/i }).click()
+    await page.getByRole('checkbox', { name: /I understand this app can access all of my private/i }).check()
     await page.getByRole('button', { name: /^(Accept|Authorize|Allow)$/i }).click({ timeout: 30_000 })
   } else {
     if (await page.getByText('Choose an account').count()) await page.click('button:has-text("Use another account")')
@@ -449,6 +487,42 @@ async function verify(a) {
   check(old.activated === false, `${a.name}: deactivated at the old server`)
 }
 
+/** Move the disposable reference account's Spaces back, including its post-migration write. */
+async function restoreToReference(a) {
+  const source = await oauthLogin(VLPDS, {
+    handle: a.newHandle, did: a.did, password: a.newPassword ?? a.password,
+    scope: `atproto space:${TYPE}?authority=*&collection=*`,
+  })
+  const notes = a.spaces[1]
+  const meta = await source.xrpc('com.atproto.space.exportSpaceMeta', { params: { space: notes }, raw: true })
+  const archives = new Map()
+  for (const space of a.spaces) {
+    const params = { space, repo: a.did }
+    archives.set(space, await source.xrpc('com.atproto.space.getRepo', { params, raw: true }))
+  }
+  const session = async (base, password) =>
+    (await xrpc(base, 'com.atproto.server.createSession', { body: { identifier: a.did, password } })).accessJwt
+  const auth = await session(VLPDS, a.newPassword ?? a.password)
+  const target = await session(REF, a.password)
+  const credentials = await xrpc(REF, 'com.atproto.identity.getRecommendedDidCredentials', { auth: target })
+  await xrpc(VLPDS, 'com.atproto.identity.requestPlcOperationSignature', { auth, body: {} })
+  const token = await devMailToken(VLPDS, a.email)
+  const { operation } = await xrpc(VLPDS, 'com.atproto.identity.signPlcOperation', { auth, body: { ...credentials, token } })
+  await xrpc(REF, 'com.atproto.identity.submitPlcOperation', { auth: target, body: { operation } })
+  await xrpc(REF, 'com.atproto.server.activateAccount', { auth: target, method: 'POST' })
+  const active = await session(REF, a.password)
+  const restore = (nsid, bytes) => xrpc(REF, nsid, { auth: active, bytes, type: 'application/vnd.dasl.star' })
+  await restore('com.atproto.space.importSpaceMeta', meta)
+  for (const [space, bytes] of archives) {
+    await restore('com.atproto.space.importRepo', bytes)
+    const result = await xrpc(REF, 'com.atproto.space.getRepo', { auth: active, params: { space, repo: a.did } })
+    const got = await verifiedRepo(result, space, a.did)
+    const want = await verifiedRepo(bytes, space, a.did)
+    check(got.rev > want.rev && got.data === want.data && JSON.stringify(got.records) === JSON.stringify(want.records),
+      `reference restored vlpds's ${space.split('/').pop()} archive at a new revision`)
+  }
+}
+
 // ---------------------------------------------------------------- main
 
 mkdirSync(OUT, { recursive: true })
@@ -481,5 +555,6 @@ try {
 }
 await verify(alice)
 await verify(erin)
+await restoreToReference(alice)
 log(failures ? `${failures} FAILED` : 'all passed')
 process.exit(failures ? 1 : 0)

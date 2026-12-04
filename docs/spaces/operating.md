@@ -27,13 +27,14 @@ facts:
   - { value: "5", unit: alerts, label: four tickets and a page, note: "`VlpdsSpace*` in `ops/alerts.yml`", tone: blue }
 ```
 
-Spaces is an alpha that changes often upstream, so leave it off unless you're testing against
-it. With no space traffic, a node with it on makes one conditional GET of the revocations object every
+The Cloudflare deployment enables Spaces. Other deployments can enable the public beta with `--spaces`. With no space traffic, a node with it on makes one conditional GET of the revocations object every
 5 min and runs an oplog sweep about every 6 h, which skips repos younger than the window.
+
+During a restore, import the authority's Space metadata before its repo. The PDS verifies the entire STAR archive, then reconstructs published policy and member records from that metadata. During account suspension, sync notifications pause. Active subscribers can catch up through `listWriters` after recovery.
 
 ## What you get with `--spaces`
 
-A node with the flag serves every Spaces method a PDS serves at the `1f510f8e` pin, in both roles.
+A node with the flag serves every Spaces method a PDS serves in the public beta lexicons at `3fe52b00`, in both roles.
 As a repo host it holds your accounts' space repos. As a space host it runs the spaces your
 accounts govern, under the baseline policies (`personalspace`, `memberspace`, `managedspace`).
 Nothing is proxied to another host.
@@ -86,7 +87,7 @@ This is the order for turning Spaces on for one production node deployed with th
 cluster is the same, once every node runs a build that knows Spaces (see above).
 
 1. Set `vlpds_spaces: true` in the node's inventory. It maps to `--spaces`. The knobs below keep
-   vlpds' defaults while they're empty, and those defaults are fine for an alpha:
+   vlpds' defaults while they're empty, and those defaults are suitable for initial testing:
 
    | Variable | Flag | Default |
    |---|---|---|

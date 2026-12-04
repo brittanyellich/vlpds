@@ -330,6 +330,14 @@ impl Fanout {
                         }
                     }
                 }
+                match crate::xrpc::internal::account_anywhere(&a, &job.authority).await {
+                    Ok(account) if account.status.is_none() => {}
+                    Ok(_) => continue,
+                    Err(_) => {
+                        crate::metrics::space_notify("fanout", "error");
+                        continue;
+                    }
+                }
                 match crate::xrpc::space::space_sid_takendown(&a, &job.authority, &job.sid).await {
                     Ok(false) => {}
                     Ok(true) => {

@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # The reference implementation, pinned: clones bluesky-social/atproto at the
-# Spaces alpha pin into .scratch/atproto (blobless, so small) and builds the
+# Spaces public beta pin into .scratch/atproto (blobless, so small) and builds the
 # reference PDS image from it natively, with the pin's own root Dockerfile
 # (its `pds` target). Skips what already exists.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-PIN=1f510f8e36a973f6fd055da349b586918805ae66
+PIN=3fe52b004acfee2b1639ffd7c2dcc91a9e7a59b7
 IMAGE="vlpds-spaces-refpds:${PIN:0:8}"
 src="$here/.scratch/atproto"
 mkdir -p "$here/.scratch"
 if [ ! -d "$src/.git" ]; then
   git clone -q --filter=blob:none --no-checkout https://github.com/bluesky-social/atproto.git "$src"
 fi
-if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$PIN" ]; then
+if [ ! -f "$src/Dockerfile" ] || [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$PIN" ]; then
   git -C "$src" fetch -q origin "$PIN"
   git -C "$src" -c advice.detachedHead=false checkout -q "$PIN"
 fi

@@ -864,6 +864,12 @@ All 20 cases snapshot AppView views fetched through the PDS (`app.bsky.*` GETs).
 
 ## Spaces (permissioned data)
 
+### Spaces public beta (reference PDS 0.6.3)
+
+At reference revision `3fe52b00`, all four vendored Spaces Lexicon directories match the reference. On December 4, 2026, `bench/migrate/spaces.sh` passed against this fork and the pinned reference. Each PDS hosted the authority and a remote member in turn. The checks exercised scoped OAuth on vlpds, credential reads, writer catch-up, repeated revocation, and STAR restores in both directions. The browser migration also verified blob content and retry after a lost import response.
+
+The Rust import, metadata migration, and policy suites passed 100 tests, including the new stale-published-record and suspended-authority cases. The separate `bench/spaces/run.sh e2e` matrix still requires the monorepo's sibling Boards package. Its historical results below apply to the alpha pin.
+
 The reference's space suites at `bluesky-social/atproto` 1f510f8e (PR #5187, permissioned-data-alpha, the November 24 alpha), mapped case by case to
 `tests/all/spaces_side/ref_*.rs` and the other Spaces tests. The Nov 24 alpha moved space URIs to `at:space/` (every case here uses that
 form) and added one case, the alpha form refused in params; its new `space/queries.test.ts` and `space/uri-range.test.ts` test the

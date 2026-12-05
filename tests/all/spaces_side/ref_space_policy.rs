@@ -1167,6 +1167,30 @@ async fn a_lapsed_registration_gets_one_expiry_notice() {
     assert_eq!(got[1]["$type"], json!(REPO_WRITE));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspended_authority_preserves_lapsed_registrations_for_recovery() {
+    let net = Net::new(1).await;
+    let (alice, bob) = (net.actor("alice", 0).await, net.actor("bob", 1).await);
+    let space = net.create_space(&alice, SpaceOpts { members: &[&bob], ..Default::default() }).await;
+    let active = MockService::syncer().await;
+    let expired = MockService::syncer().await;
+    for svc in [&active, &expired] {
+        net.credential_notify(&bob, &space, svc.notify_registration("notify-token")).await.ok();
+    }
+    set_repo_takedown(&net.pds[0], &alice.did, true).await;
+    lapse(&net, &space, &expired, "notify-token").await;
+    write(&bob, &space, W::new()).await.ok();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(active.space_updates().is_empty() && expired.space_updates().is_empty());
+    set_repo_takedown(&net.pds[0], &alice.did, false).await;
+    write(&bob, &space, W::new()).await.ok();
+    assert_eq!(updates(&active, 1).await[0]["$type"], REPO_WRITE);
+    assert_eq!(updates(&expired, 1).await[0]["$type"], EXPIRED);
+    let cred = net.credential_for(&bob, &space).await;
+    let listed = cred.get(&net.pds[0].url, "com.atproto.space.listWriters", &[("space", &space)]).await.ok();
+    assert!(listed["repos"].as_array().unwrap().iter().any(|update| update["repo"] == bob.did));
+}
+
 /// notify registration: "unregisters a syncer that rejects its expiry
 /// notice", and registering again is confirmed again
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

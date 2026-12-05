@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Spaces migration e2e (README.md "Spaces"): local PLC, mail catcher and a
-# reference PDS at the Spaces alpha in docker, two local vlpds with --spaces
+# reference PDS at the Spaces public beta in docker, two local vlpds with --spaces
 # (the target, and a source for the vlpds -> vlpds move), then spaces.mjs.
 # Tears everything down afterwards unless KEEP=1.
 #
@@ -18,8 +18,7 @@ export PLC_PORT MAIL_PORT REF_SPACES_PORT COMPOSE_PROFILES=spaces
 export VLPDS="http://127.0.0.1:$VLPDS_PORT" SRC_VLPDS="http://localhost:$SRC_PORT" REF_SPACES="http://localhost:$REF_SPACES_PORT" PLC="http://127.0.0.1:$PLC_PORT" MAILPIT="http://127.0.0.1:$MAIL_PORT"
 project=vlpds-migrate-spaces
 
-# The reference at the pin bench/spaces/refpds.sh builds (the published
-# pds-spaces-alpha tag moves, and is amd64 only), built the first time.
+# Build the pinned reference locally unless an image was supplied.
 if [ -z "${REF_SPACES_IMAGE:-}" ]; then
   "$root/bench/spaces/refpds.sh"
   pin="$(sed -n 's/^PIN=//p' "$root/bench/spaces/refpds.sh")"
@@ -54,7 +53,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker compose -p "$project" up -d --wait plc mail ref-spaces
+docker compose -p "$project" up -d --wait plc mail ref-spaces ref-peer-forward
 
 mkdir -p out/spaces
 # fixed dev rotation keys: each vlpds signs PLC operations with its own (local PLC only)

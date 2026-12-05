@@ -28,7 +28,7 @@ jobs:
           import ssl
           import sys
 
-          IMAGE = re.compile(r"registry\.cloudflare\.com/(?P<account>[a-f0-9]{32})/(?P<repo>vlpds|crate-pds-pds-pds)@sha256:(?P<digest>[a-f0-9]{64})")
+          IMAGE = re.compile(r"registry\.cloudflare\.com/(?P<account>[a-f0-9]{32})/(?P<repo>vlpds|crate-pds-pds-pds|exp713-chat-production-pilot)@sha256:(?P<digest>[a-f0-9]{64})")
 
           def unique_object(pairs):
               value = {}

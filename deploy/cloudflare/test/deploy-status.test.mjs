@@ -71,6 +71,18 @@ test('exact HTTPS GET validates then masks account IDs; current may be null',()=
   assert.ok(!JSON.stringify(r.result).includes(account));
   assert.deepEqual(probe({body:JSON.stringify({...status,current:null,running:false})}).result,{desired:r.result.desired,current:null,running:false});
 });
+test('pilot desired image and running baseline are reported together', () => {
+  const desired = image('exp713-chat-production-pilot');
+  const current = image('vlpds');
+  const response = probe({body: JSON.stringify({desired, current, running: true})});
+  assert.deepEqual(response.result, {
+    desired: desired.replace(account, '<account>'),
+    current: current.replace(account, '<account>'),
+    running: true,
+  });
+  const unrelated = probe({body: JSON.stringify({desired: image('other-pilot'), current, running: true})});
+  assert.equal(unrelated.error, 'ValueError');
+});
 test('redirects/errors/encoded or oversized responses are refused without another request',()=>{
   for(const change of [{status:302},{status:500},{headers:{'Content-Type':'text/html'}},{headers:{'Content-Type':'application/json','Content-Encoding':'gzip'}},
     {headers:{'Content-Type':'application/json','Content-Length':'4097'}},{headers:{'Content-Type':'application/json','Content-Length':'-1'}},{body:'x'.repeat(4097)},{invalidUtf8:true}]) {

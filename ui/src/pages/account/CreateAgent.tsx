@@ -1,6 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { CopyText, Field, Notice, Panel } from '../../components/ui'
-import { useLoad } from '../../lib/hooks'
 import { call, getSession, XrpcError, type CallOpts } from '../../lib/xrpc'
 
 type Operation = { operationId: string; handle: string }
@@ -28,8 +27,6 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
   suggestedHandle?: string
   returnTo?: { port: string; state: string }
 }) {
-  const policy = useLoad<{ inviteCodeRequired?: boolean }>(() => call('com.atproto.server.describeServer'), [])
-  const inviteRequired = policy.data?.inviteCodeRequired
   const key = `vlpds.agent.provision.${owner}`
   const [operation, setOperation] = useState(() => loadOperation(key))
   const [result, setResult] = useState<Provisioning>()
@@ -88,14 +85,17 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
     setError('')
     setBusy(true)
 
-    const inviteCode = String(fields.get('inviteCode') ?? '').trim()
-    const body = { ...saved, email: String(fields.get('email') ?? '').trim(), password: String(fields.get('password') ?? ''), ...(inviteCode && { inviteCode }) }
+    const body = { ...saved, email: String(fields.get('email') ?? '').trim(), password: String(fields.get('password') ?? '') }
     form.reset()
     try {
       setResult(await ownerCall<Provisioning>(owner, 'vlpds.agent.provision', { body }))
     } catch (cause) {
       const current = await check(saved)
       if (current?.status === 'ready') return
+      if (cause instanceof XrpcError && cause.error === 'AgentQuotaExceeded') {
+        setError('You’ve reached the limit of 10 agent provisioning slots for this account.')
+        return
+      }
       setError(cause instanceof XrpcError && cause.status < 500
         ? `Signup was refused (${cause.error}). Check the signup details and operation status.`
         : 'Signup response was interrupted. Check this operation before retrying.')
@@ -119,7 +119,7 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
 
   const canSubmit = !operation || missing || result?.status === 'reserved'
   return (
-    <Panel title="Create agent" desc="Create a separate account for your agent using this server's signup policy.">
+    <Panel title="Create agent" desc="Create a separate account for your agent. The server handles the invite automatically.">
       {error && <Notice kind="err">{error}</Notice>}
       {operation && (
         <p role="status">
@@ -137,6 +137,14 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
           ? <a href={setupUrl} rel="noreferrer">Continue to owner linking</a>
           : 'Sign in as the agent to complete its declaration, and approve the matching owner endorsement.'}</p>
       )}
+      {result?.status === 'ready' && !setupUrl && (
+        <button type="button" className="btn" onClick={() => {
+          sessionStorage.removeItem(key)
+          setOperation(null)
+          setResult(undefined)
+          setError('')
+        }}>Create another agent</button>
+      )}
       {operation && result?.status !== 'ready' && (
         <button type="button" className="btn" disabled={busy} onClick={() => void check(operation)}>Check status</button>
       )}
@@ -150,9 +158,6 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
           </Field>
           <Field label="Agent password">
             <input name="password" type="password" autoComplete="new-password" required />
-          </Field>
-          <Field label={inviteRequired === true ? 'Invite code (required)' : inviteRequired === false ? 'Invite code (optional)' : 'Invite code'}>
-            <input name="inviteCode" required={inviteRequired === true} />
           </Field>
           <button type="submit" className="btn primary" disabled={busy}>{operation ? 'Retry signup' : 'Create agent'}</button>
         </form>

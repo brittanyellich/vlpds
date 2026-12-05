@@ -17,7 +17,7 @@ use std::sync::Arc;
 const ROW: &str = "agent-provisioning/v1";
 const MAX_RESERVATIONS: usize = 64;
 const CAS_ATTEMPTS: usize = 32;
-const OWNER_QUOTA: usize = 1;
+const OWNER_QUOTA: usize = 10;
 pub(super) const ACCOUNT_MARKER: &str = "agentProvisioningProof";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

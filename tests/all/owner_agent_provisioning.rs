@@ -248,7 +248,7 @@ async fn owner_agent_endpoint_recovers_a_lost_signup_response() {
     let alice = owner(&server, "endpointalice").await;
     let bob = owner(&server, "endpointbob").await;
     let alice_did = server.get_session(&alice).await.ok()["did"].as_str().unwrap().to_owned();
-    let mut input = json!({
+    let input = json!({
         "operationId": "setup",
         "handle": "endpointagent.vlpds.test",
         "email": "endpointagent@example.com",
@@ -257,10 +257,19 @@ async fn owner_agent_endpoint_recovers_a_lost_signup_response() {
     let query = [("operationId", "setup")];
     assert_eq!(server.xrpc.post(PROVISION, &input, &Auth::None).await.status, 401);
     assert_eq!(server.xrpc.get(STATUS, &query, &Auth::Admin).await.status, 401);
-    server.xrpc.post(PROVISION, &input, &alice).await.err(400, "InvalidInviteCode");
+    assert_eq!(server.xrpc.post(PROVISION, &input, &Auth::Admin).await.status, 401);
+    let mut public_signup = input.clone();
+    public_signup.as_object_mut().unwrap().remove("operationId");
+    server
+        .xrpc
+        .post("com.atproto.server.createAccount", &public_signup, &Auth::None)
+        .await
+        .err(400, "InvalidInviteCode");
+    let mut bad_invite = input.clone();
+    bad_invite["inviteCode"] = json!("invalid-code");
+    server.xrpc.post(PROVISION, &bad_invite, &alice).await.err(400, "InvalidInviteCode");
     assert_eq!(server.xrpc.get(STATUS, &query, &alice).await.ok()["status"], "reserved");
     server.xrpc.get(STATUS, &query, &bob).await.err(400, "AgentReservationNotFound");
-    input["inviteCode"] = json!(invite(&server).await);
 
     let reached = Arc::new(Notify::new());
     let signal = reached.clone();
@@ -300,9 +309,28 @@ async fn owner_agent_endpoint_recovers_a_lost_signup_response() {
     assert_eq!(recovered["did"], committed_did);
     assert_eq!(server.xrpc.get(STATUS, &query, &alice).await.ok(), recovered);
 
-    let mut different = input.clone();
-    different["operationId"] = json!("other");
-    server.xrpc.post(PROVISION, &different, &alice).await.err(400, "AgentQuotaExceeded");
+    let journal = vlpds::xrpc::agent_provisioning::Journal::new(&server.app, &alice_did);
+    for i in 2..=9 {
+        journal
+            .reserve(&format!("slot{i}"), &format!("slot{i}.{HANDLE_DOMAIN}"), 10)
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+    }
+    let mut tenth = input.clone();
+    tenth["operationId"] = json!("tenth");
+    tenth["handle"] = json!(format!("tenth.{HANDLE_DOMAIN}"));
+    tenth["email"] = json!("tenth@example.com");
+    let mut eleventh = tenth.clone();
+    eleventh["operationId"] = json!("eleventh");
+    eleventh["handle"] = json!(format!("eleventh.{HANDLE_DOMAIN}"));
+    eleventh["email"] = json!("eleventh@example.com");
+    let (first, second) =
+        tokio::join!(server.xrpc.post(PROVISION, &tenth, &alice), server.xrpc.post(PROVISION, &eleventh, &alice));
+    let (accepted, refused) = if first.is_ok() { (first, second) } else { (second, first) };
+    assert_eq!(accepted.ok()["status"], "ready");
+    refused.err(400, "AgentQuotaExceeded");
+    assert_eq!(server.xrpc.post(PROVISION, &input, &alice).await.ok(), recovered);
     server.xrpc.get(STATUS, &query, &bob).await.err(400, "AgentReservationNotFound");
 
     let bob_did = server.get_session(&bob).await.ok()["did"].as_str().unwrap().to_owned();

@@ -1504,8 +1504,8 @@ fn signup_refusal(e: &XrpcError) -> &'static str {
     }
 }
 
-/// Provisioning uses normal signup policy and records its proof in the same
-/// commit as the new account and first repo head.
+/// The claimed provisioning reservation satisfies the invite requirement.
+/// Signup records its proof alongside the new account and first repo head.
 pub(super) async fn create_agent_account(
     app: &App,
     input: CreateAccountIn,
@@ -1538,7 +1538,7 @@ async fn create_account_checked(
         )));
     }
     let invite = inp.invite_code.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-    if app.config.invite_required && invite.is_none() && !operator {
+    if app.config.invite_required && invite.is_none() && !operator && provisioning.is_none() {
         return Err(XrpcError::bad("InvalidInviteCode", "No invite code provided"));
     }
     // the request's spelling, echoed in "Email already taken" as the reference does

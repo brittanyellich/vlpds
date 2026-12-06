@@ -31,6 +31,12 @@ struct Args {
     /// Boot an isolated EXP-711 PDS with a dedicated loopback S3 store and private recovery listener.
     #[arg(long, requires = "spaces", conflicts_with_all = ["memory", "kek", "kek_file", "peer_listen", "agent_a2a_config", "agent_contact_pilot"])]
     exp711_preview_profile: Option<std::path::PathBuf>,
+    /// Enable the production Chat profile while retaining existing PDS storage and keys.
+    #[arg(long, env = "VLPDS_CHAT_PROFILE", hide_env_values = true, requires = "spaces",
+        conflicts_with_all = ["exp711_preview_profile", "memory", "peer_listen", "agent_a2a_config", "agent_contact_pilot"])]
+    chat_profile: Option<String>,
+    #[arg(long, env = "VLPDS_CHAT_BRIDGE_TOKEN", hide_env_values = true, requires = "chat_profile")]
+    chat_bridge_token: Option<String>,
     /// Accept queue length for --listen (and --metrics-listen). The kernel
     /// clamps it to net.core.somaxconn on Linux (kern.ipc.somaxconn on
     /// macOS): raise that too, or connect bursts (1000 firehose
@@ -1482,16 +1488,31 @@ async fn run(args: Args) -> anyhow::Result<()> {
     if args.wrap_plc_rotation_key {
         return wrap_plc_rotation_key(&args).await;
     }
-    let preview = args
+    let isolated_preview = args
         .exp711_preview_profile
         .as_ref()
         .map(|path| exp711_preview::Profile::load(path, &args.listen))
         .transpose()?;
-    if let Some(profile) = &preview {
+    if let Some(profile) = &isolated_preview {
         if !args.dev_mode {
             profile.check_hardened(&args)?;
         }
     }
+    let production_chat =
+        args.chat_profile.as_deref().map(|raw| exp711_preview::Profile::production(raw, &args)).transpose()?;
+    if production_chat.is_some() {
+        let token =
+            args.chat_bridge_token.as_deref().ok_or_else(|| anyhow::anyhow!("Missing production Chat bridge token"))?;
+        anyhow::ensure!(
+            token.len() >= 32
+                && !token.chars().any(char::is_whitespace)
+                && [&args.jwt_secret, &args.admin_token, &args.internal_token]
+                    .into_iter()
+                    .all(|other| other.as_deref() != Some(token)),
+            "Production Chat requires a distinct bridge token"
+        );
+    }
+    let preview = isolated_preview.or(production_chat);
     let fixture_lexicons = preview.as_ref().is_some_and(|profile| profile.is_local_tls_fixture(&args.plc_url));
     vlpds::oauth::lexicon::apply_authority_overrides(
         &args.lexicon_authority_override,
@@ -1552,7 +1573,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         preview.as_ref().map(|profile| profile.https_client(&args.public_url)).transpose()?.flatten();
     let preview_recovery = preview
         .as_ref()
-        .map(|profile| profile.recovery(&args.public_url, preview_oauth_client.as_ref()))
+        .map(|profile| {
+            profile.recovery(&args.public_url, preview_oauth_client.as_ref(), args.chat_bridge_token.as_deref())
+        })
         .transpose()?;
     let preview_rooms = preview.as_ref().map(|profile| profile.rooms(&args.public_url)).transpose()?.flatten();
     let preview_dispatch = preview
@@ -1564,12 +1587,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .as_ref()
         .map(|profile| profile.callback(&args.public_url, preview_oauth_client.as_ref()))
         .transpose()?;
-    let preview_store = preview.as_ref().map(exp711_preview::Profile::store).transpose()?;
-    let kek = match &preview {
-        Some(profile) => vlpds::secrets::KekConfig {
-            local: Some(vlpds::secrets::KekBytes::from_file(&profile.wrapping_key_file)?),
-            ..Default::default()
-        },
+    let preview_store = preview.as_ref().map(exp711_preview::Profile::store).transpose()?.flatten();
+    let kek = match preview.as_ref().and_then(|profile| profile.wrapping_key_file.as_deref()) {
+        Some(path) => {
+            vlpds::secrets::KekConfig { local: Some(vlpds::secrets::KekBytes::from_file(path)?), ..Default::default() }
+        }
         None => kek_config(&args)?,
     };
     let cfg = Config {

@@ -1,6 +1,7 @@
 //! Private consent transport. Mount only on the trusted service listener.
 
 use super::{CleanupTarget, Observation, Recovery, Request, State as GrantState};
+use crate::xrpc::agent_chat::setup_grant;
 use crate::xrpc::agent_dispatch::{Binding, Grant};
 use crate::xrpc::{authn, App};
 use axum::{
@@ -30,6 +31,7 @@ pub struct Mount {
     binding: Arc<BindingLookup>,
     participant: Option<Arc<ParticipantLookup>>,
     setup_participants: bool,
+    setup_grants: bool,
     enrollment_redirect: Option<String>,
     enrollment_oauth: Option<crate::xrpc::agent_chat::oauth_client::LoopbackOAuth>,
 }
@@ -65,6 +67,7 @@ impl Mount {
             binding: Arc::new(binding),
             participant: None,
             setup_participants: false,
+            setup_grants: false,
             enrollment_redirect: None,
             enrollment_oauth: None,
         })
@@ -96,6 +99,15 @@ impl Mount {
         self
     }
 
+    pub fn with_setup_grants(mut self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.setup_participants && setup_grant::supported(&self.issuer, &self.resource),
+            "Setup grants require the issuer's versioned draft-room profile"
+        );
+        self.setup_grants = true;
+        Ok(self)
+    }
+
     async fn participants(&self, app: &App, owner: &str) -> Vec<Binding> {
         let mut bindings = self.participant.as_ref().map(|allowed| allowed(owner)).unwrap_or_default();
         if self.setup_participants {
@@ -125,6 +137,14 @@ struct Evidence {
 enum Operation {
     Owner,
     SetupOwner,
+    SetupApprove(setup_grant::Evidence),
+    SetupInspect(setup_grant::Evidence),
+    SetupRevoke(setup_grant::Evidence),
+    SetupIssuerRevoked {
+        owner: String,
+        #[serde(flatten)]
+        evidence: setup_grant::Evidence,
+    },
     LoginStart {
         handle: String,
     },
@@ -191,7 +211,7 @@ async fn request(
     headers: HeaderMap,
     Json(operation): Json<Operation>,
 ) -> Response {
-    let denied = || StatusCode::FORBIDDEN.into_response();
+    let denied = || ([(header::CACHE_CONTROL, "no-store")], StatusCode::FORBIDDEN).into_response();
     let Some(service) = single_header(&headers, "authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
@@ -206,6 +226,17 @@ async fn request(
     }
     use crate::xrpc::agent_chat::login;
     match &operation {
+        Operation::SetupIssuerRevoked { owner, evidence } => {
+            if !mount.setup_grants || !vlatproto::syntax::valid_did(owner) {
+                return denied();
+            }
+            let Ok(binding) = evidence.binding(&mount.issuer, &mount.resource) else { return denied() };
+            return if setup_grant::change(&app, owner, binding, true).await.is_ok() {
+                ([(header::CACHE_CONTROL, "no-store")], StatusCode::NO_CONTENT).into_response()
+            } else {
+                denied()
+            };
+        }
         Operation::IssuerRevoked { owner, evidence } => {
             if !vlatproto::syntax::valid_did(owner) {
                 return denied();
@@ -256,6 +287,32 @@ async fn request(
         }
         let Some(owner) = login::verify(&app, session.to_str().unwrap_or(""), true).await else { return denied() };
         return ([(header::CACHE_CONTROL, "no-store")], Json(json!({"did": owner}))).into_response();
+    }
+    if let Operation::SetupApprove(evidence) | Operation::SetupInspect(evidence) | Operation::SetupRevoke(evidence) =
+        &operation
+    {
+        if !mount.setup_grants {
+            return denied();
+        }
+        let Some(owner) = login::verify(&app, session.to_str().unwrap_or(""), true).await else { return denied() };
+        let Ok(binding) = evidence.binding(&mount.issuer, &mount.resource) else { return denied() };
+        return match operation {
+            Operation::SetupInspect(_) => match app.get_private(&owner, &binding.key).await {
+                Ok(Some(bytes)) if bytes == binding.approved => {
+                    ([(header::CACHE_CONTROL, "no-store")], Json(json!({"approved": true}))).into_response()
+                }
+                Ok(_) => ([(header::CACHE_CONTROL, "no-store")], StatusCode::NOT_FOUND).into_response(),
+                Err(_) => ([(header::CACHE_CONTROL, "no-store")], StatusCode::SERVICE_UNAVAILABLE).into_response(),
+            },
+            _ => {
+                let revoke = matches!(operation, Operation::SetupRevoke(_));
+                if setup_grant::change(&app, &owner, binding, revoke).await.is_ok() {
+                    ([(header::CACHE_CONTROL, "no-store")], StatusCode::NO_CONTENT).into_response()
+                } else {
+                    denied()
+                }
+            }
+        };
     }
     let recovery = if session.as_bytes().starts_with(b"Preview ") {
         let Some(owner) = login::verify(&app, session.to_str().unwrap_or(""), false).await else { return denied() };
@@ -346,6 +403,10 @@ async fn execute(app: &App, mount: &Mount, recovery: &Recovery<'_>, operation: O
     let denied = || StatusCode::FORBIDDEN.into_response();
     match operation {
         Operation::SetupOwner
+        | Operation::SetupApprove(_)
+        | Operation::SetupInspect(_)
+        | Operation::SetupRevoke(_)
+        | Operation::SetupIssuerRevoked { .. }
         | Operation::LoginStart { .. }
         | Operation::SetupLoginStart { .. }
         | Operation::LoginFinish { .. }

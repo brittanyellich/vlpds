@@ -342,6 +342,12 @@ pub fn space_did_prefix(fam: &[u8], did: &str) -> Vec<u8> {
     keyed(did, fam, &[did.as_bytes(), b"\0"])
 }
 
+/// Author ticket receipts are outside generic private writes and Space
+/// retention families. Terminal fences must survive repository maintenance.
+pub(crate) fn chat_ticket_key(author: &str, ticket: &str) -> Vec<u8> {
+    keyed(author, b"sT/", &[author.as_bytes(), b"\0", ticket.as_bytes()])
+}
+
 /// `fam ‖ did ‖ \0 ‖ sid`: one (account, space)'s rows of a family.
 pub fn space_prefix(fam: &[u8], did: &str, sid: &SpaceId) -> Vec<u8> {
     keyed(did, fam, &[did.as_bytes(), b"\0", sid])

@@ -179,7 +179,8 @@ pub async fn refresh(
     scope: &SessionScope,
     client: &super::oauth_client::LoopbackOAuth,
 ) -> XResult<(Zeroizing<[u8; 32]>, super::oauth_client::Tokens)> {
-    refresh_subject(app, scope, client, scope.owner()).await
+    let (key, tokens, _) = refresh_subject(app, scope, client, scope.owner()).await?;
+    Ok((key, tokens))
 }
 
 pub(super) async fn refresh_subject(
@@ -187,7 +188,7 @@ pub(super) async fn refresh_subject(
     scope: &SessionScope,
     client: &super::oauth_client::LoopbackOAuth,
     author: &str,
-) -> XResult<(Zeroizing<[u8; 32]>, super::oauth_client::Tokens)> {
+) -> XResult<(Zeroizing<[u8; 32]>, super::oauth_client::Tokens, Grant)> {
     let binding = scope.binding();
     if client.origin() != app.public_url {
         return Err(denied());
@@ -215,10 +216,11 @@ pub(super) async fn refresh_subject(
         return Err(denied());
     }
     let sealed = seal(app, author, binding, key.as_slice(), &tokens.refresh).await?;
+    let grant = claim.grant().clone();
     if !rotation.complete(claim, sealed).await? {
         return Err(denied());
     }
-    Ok((key, tokens))
+    Ok((key, tokens, grant))
 }
 
 fn scope_matches(actual: &str, expected: &str) -> bool {

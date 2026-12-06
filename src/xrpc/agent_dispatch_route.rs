@@ -25,6 +25,7 @@ pub struct Mount {
     resource: String,
     dispatch: Arc<Handler>,
     shared: bool,
+    setup: bool,
 }
 
 impl Mount {
@@ -63,6 +64,7 @@ impl Mount {
             resource: resource.into(),
             dispatch: Arc::new(move |app, admission, body| Box::pin(dispatch(app, admission, body))),
             shared: false,
+            setup: false,
         })
     }
 
@@ -205,7 +207,14 @@ impl Mount {
                     }
                 }
                 if let Some(rooms) = &rooms {
-                    repos.extend(rooms.current_humans(&app, &admission.binding.space, grant, &repos).await);
+                    repos.extend(rooms.room_history_repositories(&app, &admission.binding.space, grant, &repos).await);
+                } else if participant_grants.is_none() {
+                    let Ok(prior) =
+                        super::agent_grant_recovery::prior_participants(&app, grant, &admission.binding).await
+                    else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    repos.extend(prior);
                 }
                 repos.sort_unstable();
                 repos.dedup();
@@ -218,11 +227,22 @@ impl Mount {
         Ok(mount)
     }
 
+    pub fn with_setup_dispatch(mut self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            super::agent_chat::setup_grant::supported(&self.issuer, &self.resource),
+            "Setup dispatch requires the issuer's /mcp/v1 resource"
+        );
+        self.setup = true;
+        Ok(self)
+    }
+
     pub fn routes(&self, app: Arc<App>) -> Router {
-        Router::new()
-            .route(&format!("/xrpc/{METHOD}"), post(request))
-            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-            .with_state((app, self.clone()))
+        let mut router = Router::new().route(&format!("/xrpc/{METHOD}"), post(request));
+        if self.setup {
+            router = router.route("/xrpc/vlpds.agent.setupDispatch", post(setup_request));
+        }
+        let router = router.layer(DefaultBodyLimit::max(MAX_BODY_BYTES)).with_state((app.clone(), self.clone()));
+        super::with_http_layers(router, &app)
     }
 }
 
@@ -242,4 +262,125 @@ async fn request(State((app, mount)): State<(Arc<App>, Mount)>, uri: Uri, header
     let mut response = (mount.dispatch)(app, admission, body).await;
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+const SETUP_METHOD: &str = "vlpds.agent.setupDispatch";
+
+#[derive(serde::Deserialize)]
+struct SetupAssertion {
+    iat: u64,
+    exp: u64,
+    nbf: Option<u64>,
+    jti: String,
+    issuer: String,
+    resource: String,
+    owner: String,
+    grant: String,
+    client: String,
+    correlation: String,
+    purpose: String,
+    body_sha256: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupCall {
+    jsonrpc: String,
+    id: serde_json::Value,
+    method: String,
+    params: SetupParams,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupParams {
+    name: String,
+    arguments: super::agent_chat::browser_rooms::SetupInput,
+}
+
+async fn setup_request(
+    State((app, mount)): State<(Arc<App>, Mount)>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = setup_call(&app, &mount, &uri, &headers, &body).await;
+    let mut response = match result {
+        Ok(value) => axum::Json(value).into_response(),
+        Err(error) => error.into_response(),
+    };
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn setup_call(
+    app: &App,
+    mount: &Mount,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> super::XResult<serde_json::Value> {
+    use super::agent_chat::{browser_rooms, setup_grant};
+    use sha2::{Digest, Sha256};
+
+    if uri.query().is_some() || headers.contains_key(header::ORIGIN) {
+        return Err(setup_grant::refused());
+    }
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let token = auth.next().and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "));
+    let Some(token) = token.filter(|_| auth.next().is_none()) else {
+        return Err(setup_grant::refused());
+    };
+    let claims = super::authn::verify_dispatch_jwt(app, token, &mount.signer, SETUP_METHOD).await?;
+    let claims: SetupAssertion = serde_json::from_value(claims).map_err(|_| setup_grant::refused())?;
+    let now = vlatproto::tid::now_micros() / 1_000_000;
+    if claims.iat > now.saturating_add(5)
+        || claims.exp <= now
+        || claims.exp <= claims.iat
+        || claims.exp > claims.iat.saturating_add(30)
+        || claims.nbf.is_some_and(|nbf| nbf > now)
+        || claims.jti.len() != 32
+        || !claims.jti.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || claims.issuer != mount.issuer
+        || claims.resource != mount.resource
+        || claims.purpose != "setup"
+        || !vlatproto::syntax::valid_did(&claims.owner)
+        || claims.body_sha256 != hex::encode(Sha256::digest(body))
+    {
+        return Err(setup_grant::refused());
+    }
+    let binding =
+        setup_grant::Evidence { client_id: claims.client, grant_id: claims.grant, correlation: claims.correlation }
+            .binding(&mount.issuer, &mount.resource)?;
+    let replay_key = format!("agent-setup-dispatch-assertion:{}:{}", mount.signer, claims.jti);
+    if !super::internal::claim_replay_anywhere(app, &claims.owner, &replay_key, claims.exp as i64).await?
+        || !super::internal::account_anywhere(app, &claims.owner).await.is_ok_and(|account| account.status.is_none())
+        || app.get_private(&claims.owner, &binding.key).await?.as_ref() != Some(&binding.approved)
+        || claims.exp <= vlatproto::tid::now_micros() / 1_000_000
+    {
+        return Err(setup_grant::refused());
+    }
+    let call: SetupCall = serde_json::from_slice(body).map_err(|_| setup_grant::refused())?;
+    if call.jsonrpc != "2.0"
+        || !(call.id.is_string() || call.id.is_i64() || call.id.is_u64())
+        || call.method != "tools/call"
+        || call.params.name != "spaces_chat_propose_room"
+    {
+        return Err(setup_grant::refused());
+    }
+    let result = browser_rooms::save_room_draft_checked(
+        app,
+        &claims.owner,
+        call.params.arguments,
+        Some((&binding.key, &binding.approved)),
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": call.id,
+        "result": {
+            "content": [{"type": "text", "text": result.to_string()}],
+            "structuredContent": result
+        }
+    }))
 }

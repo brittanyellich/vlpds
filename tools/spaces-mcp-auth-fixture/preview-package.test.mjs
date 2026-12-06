@@ -30,7 +30,7 @@ test("stages only the expected modules and a private, non-overwriting configurat
     const provider = join(directory, "source.mjs");
     await writeFile(provider, "export const fixture = true;\n");
     const path = await packagePreview({ directory, provider, ...inputs });
-    assert.deepEqual((await readdir(directory)).sort(), ["fixture.capnp", "issuer-state", "provider.mjs", "source.mjs", "worker.mjs"]);
+    assert.deepEqual((await readdir(directory)).sort(), ["fixture.capnp", "issuer-state", "provider.mjs", "setup-policy.mjs", "source.mjs", "worker.mjs"]);
     assert.equal((await stat(path)).mode & 0o777, 0o600);
     assert.equal(await readFile(path, "utf8"), previewConfig({ ...inputs, storage: join(directory, "issuer-state") }));
     assert.equal((await stat(join(directory, "issuer-state"))).mode & 0o777, 0o700);

@@ -437,12 +437,37 @@ impl Bridge {
             let page = Self::chat_result(self.chat_call(owner, id, HISTORY, history.clone()).await).await;
             let messages = page["messages"].as_array().unwrap();
             assert_eq!(messages.len(), 2);
-            assert!(receipts.iter().all(|sent| messages
-                .iter()
-                .any(|record| { record["authorDid"] == sent["authorDid"] && record["cid"] == sent["cid"] })));
+            assert!(receipts.iter().all(|sent| {
+                messages.iter().any(|record| record["authorDid"] == sent["authorDid"] && record["cid"] == sent["cid"])
+            }));
         }
         if let Some(fixture) = &browser {
+            let chronological = json!({"conversationId": "sharedagents", "cursor": ""});
+            let baseline = Self::chat_result(self.chat_call(owner, "muse", HISTORY, chronological.clone()).await).await;
+            let legacy_messages = baseline["messages"].as_array().unwrap();
+            assert_eq!(legacy_messages.len(), 2, "{baseline}");
+            for (message, author) in legacy_messages.iter().zip([muse, duet]) {
+                assert_eq!(message["authorDid"], author.did, "{baseline}");
+                assert_eq!(message["authorHandle"], author.handle, "{baseline}");
+                assert_eq!(message["messageId"], "first", "{baseline}");
+                assert!(chrono::DateTime::parse_from_rfc3339(message["committedAt"].as_str().unwrap()).is_ok());
+            }
             check_browser_rooms(s, srv, fixture, self, owner, [muse, duet]).await;
+            let after = json!({"conversationId": "sharedagents", "cursor": baseline["nextCursor"]});
+            let delta = Self::chat_result(self.chat_call(owner, "muse", HISTORY, after).await).await;
+            let messages = delta["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1, "{delta}");
+            assert_eq!(messages[0]["authorDid"], fixture.human.did, "{delta}");
+            assert_eq!(messages[0]["authorHandle"], fixture.human.handle, "{delta}");
+            let human_time =
+                chrono::DateTime::parse_from_rfc3339(messages[0]["committedAt"].as_str().unwrap()).unwrap();
+            let last_agent_time =
+                chrono::DateTime::parse_from_rfc3339(legacy_messages[1]["committedAt"].as_str().unwrap()).unwrap();
+            assert!(last_agent_time <= human_time);
+            let complete = Self::chat_result(self.chat_call(owner, "duet", HISTORY, chronological).await).await;
+            let authors: Vec<_> =
+                complete["messages"].as_array().unwrap().iter().map(|message| &message["authorDid"]).collect();
+            assert_eq!(authors, [&json!(muse.did), &json!(duet.did), &json!(fixture.human.did)]);
             for id in ["muse", "duet"] {
                 let page = Self::chat_result(self.chat_call(owner, id, HISTORY, history.clone()).await).await;
                 let rows = page["messages"].as_array().unwrap();
@@ -458,7 +483,17 @@ impl Bridge {
         if let Some(fixture) = &browser {
             check_browser_history_revocation(s, fixture, owner, &owner_auth, muse).await;
         } else {
-            revoke(&s.app, &owner_auth, grant(owner, "muse")).await.unwrap_or_else(|e| panic!("{}", e.message));
+            let (reached, proceed) = pause_admitted_send(&owner.did);
+            let message = json!({
+                "conversationId": "sharedagents", "messageId": "fenced", "text": "Pending before closure",
+            });
+            let (response, ()) = tokio::join!(self.chat_call(owner, "muse", SEND, message), async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified()).await.unwrap();
+                revoke(&s.app, &owner_auth, grant(owner, "muse")).await.unwrap_or_else(|e| panic!("{}", e.message));
+                proceed.notify_one();
+            });
+            set_pause_hook(&owner.did, None);
+            assert_eq!(Self::chat_result(response).await["code"], "conversation_unavailable");
         }
         assert_ne!(muse.did, duet.did);
         assert_eq!(self.chat_call(owner, "muse", HISTORY, history.clone()).await.status(), 401);
@@ -470,8 +505,11 @@ impl Bridge {
         let page = Self::chat_result(self.chat_call(owner, "duet", HISTORY, history).await).await;
         let messages = page["messages"].as_array().unwrap();
         assert_eq!(messages.iter().filter(|record| record["authorDid"] == duet.did).count(), 2);
-        assert!(messages.iter().all(|record| record["authorDid"] != muse.did));
-        assert_eq!(messages.len(), if with_browser { 3 } else { 2 });
+        assert_eq!(messages.iter().any(|record| record["authorDid"] == muse.did), with_browser);
+        assert_eq!(messages.len(), if with_browser { 4 } else { 2 });
+        if let Some(fixture) = &browser {
+            check_browser_send_revocation(s, srv, fixture).await;
+        }
         server.abort();
     }
 
@@ -497,7 +535,7 @@ impl Bridge {
         json!({
             "iss": self.signer, "aud": self.audience, "lxm": METHOD,
             "iat": now, "exp": now + 25, "jti": vlpds::space::token::new_jti(),
-            "issuer": ISSUER, "resource": RESOURCE, "owner": owner.did, "grant": id,
+            "issuer": ISSUER, "resource": RESOURCE, "owner": owner.did, "grant": id, "client": "https://client.example/chat",
             "body_sha256": hex::encode(Sha256::digest(BODY)),
         })
     }
@@ -664,10 +702,109 @@ async fn signed_dispatch_authentication_is_behind_global_ip_limit() {
     }
 }
 
+fn pause_admitted_send(principal: &str) -> (Arc<Notify>, Arc<Notify>) {
+    let reached = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    let (signal, resume) = (reached.clone(), proceed.clone());
+    set_pause_hook(
+        principal,
+        Some(Arc::new(move |point| {
+            let hold = point == "chat_write_after_admission";
+            let (signal, resume) = (signal.clone(), resume.clone());
+            Box::pin(async move {
+                if hold {
+                    signal.notify_one();
+                    resume.notified().await;
+                }
+            })
+        })),
+    );
+    (reached, proceed)
+}
+
+async fn check_browser_send_revocation(s: &TestServer, srv: &Srv, fixture: &BrowserRoomFixture) {
+    use tower::ServiceExt;
+    use vlpds::oauth::store;
+    let human = &fixture.human;
+    let before = store::get_session(&s.app, &human.did, &fixture.session_id).await.unwrap().unwrap();
+    let request = |message_id, text: &str| {
+        axum::extract::Request::builder()
+            .uri("/xrpc/vlpds.groupChat.send")
+            .method("POST")
+            .header("authorization", format!("Bearer {}", human.jwt))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"room": "privateroom", "messageId": message_id, "text": text}).to_string(),
+            ))
+            .unwrap()
+    };
+    let routes = fixture.mount.routes(s.app.clone());
+    let committed = routes.clone().oneshot(request("acrossconsent", "Original")).await.unwrap();
+    assert_eq!(committed.status(), 200);
+    let committed = axum::body::to_bytes(committed.into_body(), 4096).await.unwrap();
+    for index in 0..33 {
+        let conflict = routes.clone().oneshot(request("acrossconsent", &format!("Conflict {index}"))).await.unwrap();
+        assert_eq!(conflict.status(), 400);
+    }
+    let (reached, proceed) = pause_admitted_send(&human.did);
+
+    let (response, ()) =
+        tokio::join!(routes.clone().oneshot(request("fencedbrowser", "Pending before closure")), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified()).await.unwrap();
+            let refreshed = store::get_session(&s.app, &human.did, &fixture.session_id).await.unwrap().unwrap();
+            assert!(refreshed.refresh_gen > before.refresh_gen);
+            srv.http
+                .post(format!("{}/xrpc/vlpds.oauth.revokeSession", s.url))
+                .bearer_auth(&human.jwt)
+                .json(&json!({"id": fixture.session_id}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            proceed.notify_one();
+        });
+    set_pause_hook(&human.did, None);
+    assert_eq!(response.unwrap().status(), 404);
+    assert_eq!(routes.clone().oneshot(request("fencedbrowser", "Pending before closure")).await.unwrap().status(), 404);
+
+    let dpop = DpopKey::new();
+    let flow = Flow::loopback(&fixture.scope, &dpop);
+    let tokens = oauth::grant(srv, &mut Browser::default(), &flow, human).await;
+    let refresh = tokens.refresh.as_deref().unwrap();
+    let fresh_id = store::parse_refresh_token(refresh).unwrap().session_id;
+    assert_ne!(fresh_id, fixture.session_id);
+    let browser = owner_credentials(s, human).await;
+    assert!(fixture
+        .mount
+        .enroll(&s.app, &browser, "privateroom", &flow.client_id, &dpop.private_bytes(), refresh)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message)));
+    assert!(store::get_session(&s.app, &human.did, &fixture.session_id).await.unwrap().is_none());
+
+    let replay = routes.clone().oneshot(request("acrossconsent", "Original")).await.unwrap();
+    assert_eq!(replay.status(), 200);
+    assert_eq!(axum::body::to_bytes(replay.into_body(), 4096).await.unwrap(), committed);
+    let sent = routes.clone().oneshot(request("freshconsent", "Fresh grant")).await.unwrap();
+    assert_eq!(sent.status(), 200);
+    let (reached, proceed) = pause_admitted_send(&human.did);
+    let (response, ()) = tokio::join!(routes.clone().oneshot(request("bulkfenced", "Pending before bulk")), async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified()).await.unwrap();
+        assert!(store::revoke_all_sessions(&s.app, &human.did).await.unwrap() > 0);
+        proceed.notify_one();
+    });
+    set_pause_hook(&human.did, None);
+    assert_eq!(response.unwrap().status(), 404);
+    assert!(store::get_session(&s.app, &human.did, &fresh_id).await.unwrap().is_none());
+    assert_eq!(routes.oneshot(request("afterbulk", "Denied after bulk")).await.unwrap().status(), 404);
+}
+
 struct BrowserRoomFixture {
     mount: vlpds::xrpc::agent_chat::browser_rooms::Mount,
     human: Account,
     outsider: Account,
+    session_id: String,
+    scope: String,
 }
 
 async fn browser_room_fixture(
@@ -733,7 +870,8 @@ async fn browser_room_fixture(
         .await
         .is_err());
 
-    BrowserRoomFixture { mount, human, outsider }
+    let session_id = vlpds::oauth::store::parse_refresh_token(tokens.refresh.as_deref().unwrap()).unwrap().session_id;
+    BrowserRoomFixture { mount, human, outsider, session_id, scope }
 }
 
 async fn check_browser_rooms(
@@ -1049,6 +1187,110 @@ async fn check_browser_rooms(
     assert_eq!(activate().send().await.unwrap().status(), 200);
     let listed: J = list_rooms().send().await.unwrap().json().await.unwrap();
     assert_eq!(listed["rooms"], json!([{"id": operation, "title": "Scoped Space creation"}]));
+    let list_scope = format!("atproto rpc:vlpds.groupChat.listRooms?aud={}%23group_chat", s.app.config.service_did);
+    let list_key = DpopKey::new();
+    let list_client = Flow::loopback(&list_scope, &list_key);
+    let list_token = oauth::grant(srv, &mut Browser::default(), &list_client, owner).await;
+    let path = "/xrpc/vlpds.groupChat.listRooms";
+    let app_origin = "https://chat.example.com";
+    let preflight = srv
+        .http
+        .request(reqwest::Method::OPTIONS, format!("{origin}{path}"))
+        .header("Origin", app_origin)
+        .header("Access-Control-Request-Method", "GET")
+        .header("Access-Control-Request-Headers", "authorization,dpop")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+    let allowed = preflight.headers()["access-control-allow-headers"].to_str().unwrap().to_ascii_lowercase();
+    for header in ["authorization", "dpop"] {
+        assert!(allowed.split(',').any(|value| value.trim() == header));
+    }
+    let scoped = srv
+        .http
+        .get(format!("{origin}{path}"))
+        .header("Origin", app_origin)
+        .header("Authorization", format!("DPoP {}", list_token.access))
+        .header("DPoP", list_key.proof("GET", &format!("{}{path}", s.app.public_url), Some(&list_token.access)))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(scoped.headers()["access-control-allow-origin"], "*");
+    assert!(scoped.headers().contains_key("dpop-nonce"));
+    assert!(scoped.headers().get_all("access-control-expose-headers").iter().any(|headers| {
+        headers.to_str().unwrap().split(',').any(|value| value.trim().eq_ignore_ascii_case("dpop-nonce"))
+    }));
+    assert_eq!(scoped.json::<J>().await.unwrap(), json!({"rooms": listed["rooms"]}));
+    let outsider_key = DpopKey::new();
+    let outsider_client = Flow::loopback(&list_scope, &outsider_key);
+    let outsider_token = oauth::grant(srv, &mut Browser::default(), &outsider_client, &fixture.outsider).await;
+    let outsider_rooms: J = srv
+        .http
+        .get(format!("{origin}{path}"))
+        .header("Origin", app_origin)
+        .header("Authorization", format!("DPoP {}", outsider_token.access))
+        .header("DPoP", outsider_key.proof("GET", &format!("{}{path}", s.app.public_url), Some(&outsider_token.access)))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(outsider_rooms, json!({"rooms": []}));
+    let wrong_key = DpopKey::new();
+    let wrong_scope = "atproto rpc:vlpds.groupChat.listRooms?aud=did:web:other.example.com%23group_chat";
+    let wrong_client = Flow::loopback(wrong_scope, &wrong_key);
+    let wrong_token = oauth::grant(srv, &mut Browser::default(), &wrong_client, owner).await;
+    let wrong_audience = srv
+        .http
+        .get(format!("{origin}{path}"))
+        .header("Origin", app_origin)
+        .header("Authorization", format!("DPoP {}", wrong_token.access))
+        .header("DPoP", wrong_key.proof("GET", &format!("{}{path}", s.app.public_url), Some(&wrong_token.access)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_audience.status(), 401);
+    let history_path = "/xrpc/vlpds.groupChat.getHistory";
+    let denied_history = srv
+        .http
+        .get(format!("{origin}{history_path}?room={operation}"))
+        .header("Authorization", format!("DPoP {}", list_token.access))
+        .header("DPoP", list_key.proof("GET", &format!("{}{history_path}", s.app.public_url), Some(&list_token.access)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_history.status(), 401);
+    let send_path = "/xrpc/vlpds.groupChat.send";
+    let denied_send = srv
+        .http
+        .post(format!("{origin}{send_path}"))
+        .header("Origin", app_origin)
+        .header("Authorization", format!("DPoP {}", list_token.access))
+        .header("DPoP", list_key.proof("POST", &format!("{}{send_path}", s.app.public_url), Some(&list_token.access)))
+        .json(&json!({"room": operation, "messageId": "readonly", "text": "Read-only grant must not send"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_send.status(), 401);
+    let denied_draft = srv
+        .http
+        .post(format!("{origin}{draft_path}"))
+        .header("Origin", app_origin)
+        .header("Authorization", format!("DPoP {}", list_token.access))
+        .header("DPoP", list_key.proof("POST", &format!("{}{draft_path}", s.app.public_url), Some(&list_token.access)))
+        .json(&json!({"operationId": "readonlydraft", "title": "Unexpected draft", "agents": [agents[0].did]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_draft.status(), 401);
 
     let sent = srv
         .http
@@ -1111,6 +1353,20 @@ async fn check_browser_rooms(
         .await
         .unwrap();
     assert_eq!(browser_messages["messages"].as_array().unwrap().len(), 3, "{browser_messages}");
+    let expected = std::collections::BTreeSet::from([
+        (owner.did.as_str(), "Owner in new room"),
+        (agents[0].did.as_str(), "Agent in new room"),
+        (agents[1].did.as_str(), "Agent in new room"),
+    ]);
+    for view in [&history, &browser_messages] {
+        let authored: std::collections::BTreeSet<_> = view["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| (message["authorDid"].as_str().unwrap(), message["text"].as_str().unwrap()))
+            .collect();
+        assert_eq!(authored, expected);
+    }
     assert_eq!(browser_history().bearer_auth(&fixture.outsider.jwt).send().await.unwrap().status(), 404);
     let removal = manager
         .post(
@@ -1141,7 +1397,13 @@ async fn check_browser_rooms(
         chat_rpc("setupagent1", "spaces_chat_history", json!({"conversationId": room_key})).await.unwrap(),
     )
     .await;
-    assert_eq!(surviving["messages"].as_array().unwrap().len(), 2, "{surviving}");
+    let authors: std::collections::BTreeSet<_> = surviving["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["authorDid"].as_str().unwrap())
+        .collect();
+    assert_eq!(authors, std::collections::BTreeSet::from([owner.did.as_str(), agents[1].did.as_str()]));
     let browser_after = browser_history()
         .bearer_auth(&owner.jwt)
         .send()
@@ -1152,7 +1414,20 @@ async fn check_browser_rooms(
         .json::<J>()
         .await
         .unwrap();
-    assert_eq!(browser_after["messages"].as_array().unwrap().len(), 2, "{browser_after}");
+    let authors: std::collections::BTreeSet<_> = browser_after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["authorDid"].as_str().unwrap())
+        .collect();
+    assert_eq!(authors, std::collections::BTreeSet::from([owner.did.as_str(), agents[1].did.as_str()]));
+    let reply = json!({
+        "conversationId": room_key, "messageId": "afterremoval", "text": "Reply after membership removal"
+    });
+    let removed_write = chat_rpc("setupagent0", "spaces_chat_send", reply.clone()).await.unwrap();
+    assert_eq!(removed_write.status(), 401);
+    let surviving_write = Bridge::chat_result(chat_rpc("setupagent1", "spaces_chat_send", reply).await.unwrap()).await;
+    assert_eq!(surviving_write["authorDid"], agents[1].did);
     let renewed = srv
         .http
         .post(format!("{origin}/xrpc/vlpds.groupChat.beginOwnerChat"))
@@ -1243,6 +1518,59 @@ async fn check_browser_rooms(
         .await
         .unwrap();
     assert_eq!(history["messages"].as_array().unwrap().len(), 1);
+    for index in 0..16 {
+        let send = chat_rpc(
+            "singleroomgrant",
+            "spaces_chat_send",
+            json!({"conversationId": single_key, "messageId": format!("page{index}"), "text": "Pagination fixture"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Bridge::chat_result(send).await["authorDid"], agent.did);
+    }
+    let mut cursor = String::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for expected in [16, 1] {
+        let page = Bridge::chat_result(
+            chat_rpc(
+                "singleroomgrant",
+                "spaces_chat_history",
+                json!({"conversationId": single_key, "pageCursor": cursor}),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), expected, "{page}");
+        for message in messages {
+            assert!(ids.insert(message["messageId"].as_str().unwrap().to_owned()));
+        }
+        cursor = page["nextCursor"].as_str().unwrap_or_default().to_owned();
+    }
+    assert!(cursor.is_empty());
+    assert_eq!(ids.len(), 17);
+    let mut browser_cursor = None::<String>;
+    let mut browser_ids = std::collections::BTreeSet::new();
+    for expected in [16, 1] {
+        let mut request = srv
+            .http
+            .get(format!("{origin}/xrpc/vlpds.groupChat.getHistory"))
+            .query(&[("room", single_operation)])
+            .bearer_auth(&owner.jwt);
+        if let Some(cursor) = &browser_cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        let page: J = request.send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), expected, "{page}");
+        for message in messages {
+            assert!(browser_ids.insert(message["messageId"].as_str().unwrap().to_owned()));
+        }
+        browser_cursor = page["nextCursor"].as_str().map(str::to_owned);
+    }
+    assert!(browser_cursor.is_none());
+    assert_eq!(browser_ids, ids);
     server.abort();
 }
 
@@ -1286,6 +1614,165 @@ async fn check_browser_history_revocation(
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let page: J = serde_json::from_slice(&bytes).unwrap();
     let messages = page["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2, "{page}");
-    assert!(messages.iter().all(|message| message["authorDid"] != revoked.did), "{page}");
+    assert_eq!(messages.len(), 3, "{page}");
+    assert!(messages.iter().any(|message| message["authorDid"] == revoked.did), "{page}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_setup_dispatch_requires_current_exact_owner_grant() {
+    const SETUP_RESOURCE: &str = "https://issuer.example.invalid/mcp/v1";
+    const SETUP_METHOD: &str = "vlpds.agent.setupDispatch";
+    let plc = MockPlc::start().await;
+    let mut bridge = Bridge::prepare(&plc).await;
+    let mount = Mount::new(&bridge.signer, ISSUER, SETUP_RESOURCE, |_, _| async {
+        axum::http::StatusCode::FORBIDDEN.into_response()
+    })
+    .unwrap()
+    .with_setup_dispatch()
+    .unwrap();
+    let s = node(&plc, Arc::new(Keypair::generate()), Arc::default(), "signed-setup", Some(mount)).await;
+    bridge.connect(&s).await;
+    let srv = Srv {
+        app: s.app.clone(),
+        base: s.url.clone(),
+        http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap(),
+    };
+    let owner = oauth::create_account(&srv, "setupowner").await;
+    let other = oauth::create_account(&srv, "setupother").await;
+    let agent = oauth::create_account(&srv, "setupagent").await;
+    let owner_key = DpopKey::new();
+    let owner_flow = Flow::loopback(OWNER_SCOPE, &owner_key);
+    let owner_grant = oauth::grant(&srv, &mut Browser::default(), &owner_flow, &owner).await;
+    let agent_key = DpopKey::new();
+    let agent_flow = Flow::loopback(AGENT_OPERATOR_SCOPE, &agent_key);
+    let agent_grant = oauth::grant(&srv, &mut Browser::default(), &agent_flow, &agent).await;
+    let aliases = declared_aliases(&plc.data(&agent.did).unwrap()["alsoKnownAs"], &owner);
+    change_aliases(&s, &srv, &plc, &agent, &agent_flow, &agent_grant, aliases).await;
+    assert_eq!(endorsement(&srv, &owner_flow, &owner_grant, &owner.did, &agent.did).await.status, 200);
+
+    // Seed the exact private grant to isolate signed dispatch from the
+    // separate browser/issuer consent exchange.
+    let grant_id = "fixture-setup-grant";
+    let client = "https://mcp-client.example.invalid";
+    let correlation = "c0ffee00-1111-4222-8333-444444444444";
+    let identity = serde_json::to_vec(&(ISSUER, SETUP_RESOURCE, grant_id)).unwrap();
+    let grant_key = format!("group-chat:setup-grant:v1:{}", hex::encode(Sha256::digest(identity)));
+    let state = |revoked| bytes::Bytes::from(serde_json::to_vec(&(revoked, client, correlation)).unwrap());
+    let call = async |who: &Account, operation: &str| {
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "spaces_chat_propose_room", "arguments": {
+                "operationId": operation, "title": "Disposable setup", "agents": [agent.did]
+            }}
+        }))
+        .unwrap();
+        let mut claims = bridge.claims(who, grant_id);
+        claims["lxm"] = json!(SETUP_METHOD);
+        claims["resource"] = json!(SETUP_RESOURCE);
+        claims["client"] = json!(client);
+        claims["correlation"] = json!(correlation);
+        claims["purpose"] = json!("setup");
+        claims["body_sha256"] = json!(hex::encode(Sha256::digest(&body)));
+        bridge
+            .client
+            .post(format!("{}/xrpc/{SETUP_METHOD}", s.url))
+            .bearer_auth(Bridge::sign(&bridge.key, &claims))
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    };
+    assert_eq!(call(&owner, "workspace").await.status(), 401);
+    use vlpds::xrpc::cas::{Cond, Op};
+    let update = async |prior, revoked| {
+        assert!(
+            s.app
+                .private_cas(
+                    &owner.did,
+                    vec![Cond::eq(&grant_key, prior)],
+                    vec![Op::put(&grant_key, Some(state(revoked)))]
+                )
+                .await
+                .map_err(|error| error.error)
+                .unwrap()
+                .applied
+        );
+    };
+    update(None, false).await;
+    assert_eq!(call(&other, "workspace").await.status(), 401);
+    let accepted = call(&owner, "workspace").await;
+    assert_eq!(accepted.status(), 200);
+    let accepted: J = accepted.json().await.unwrap();
+    assert_eq!(accepted["result"]["structuredContent"]["status"], "awaitingSpaceConsent");
+    let before =
+        s.app.get_private(&owner.did, "group-chat:setup-drafts:v1").await.map_err(|error| error.error).unwrap();
+    assert!(before.is_some());
+    assert_eq!(call(&owner, "workspace").await.json::<J>().await.unwrap(), accepted);
+    let service_token = "a-disposable-bridge-secret-for-setup-only";
+    let recovery = vlpds::xrpc::agent_grant_recovery::http::Mount::new_with_resource(
+        ISSUER,
+        SETUP_RESOURCE,
+        service_token,
+        |_| None,
+    )
+    .unwrap()
+    .with_setup_participants()
+    .with_setup_grants()
+    .unwrap()
+    .private_router(s.app.clone());
+    let revoke = async || {
+        use tower::ServiceExt;
+        let request = axum::http::Request::post("/internal/agent-grant-recovery")
+            .header("authorization", format!("Bearer {service_token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({
+                    "operation": "setup-issuer-revoked", "owner": owner.did,
+                    "clientId": client, "grantId": grant_id, "correlation": correlation
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert_eq!(recovery.clone().oneshot(request).await.unwrap().status(), 204);
+    };
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let hook_entered = entered.clone();
+    let hook_release = release.clone();
+    set_pause_hook(
+        &owner.did,
+        Some(Arc::new(move |point| {
+            let entered = hook_entered.clone();
+            let release = hook_release.clone();
+            let matches = point == "setup_draft_before_cas";
+            Box::pin(async move {
+                if matches {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            })
+        })),
+    );
+    let race = async {
+        entered.notified().await;
+        set_pause_hook(&owner.did, None);
+        revoke().await;
+        release.notify_one();
+    };
+    let (denied, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(call(&owner, "afterrevoke"), race)
+    })
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), 401);
+    revoke().await;
+    assert_eq!(
+        s.app.get_private(&owner.did, &grant_key).await.map_err(|error| error.error).unwrap(),
+        Some(state(true))
+    );
+    assert_eq!(call(&owner, "workspace").await.status(), 401);
+    assert_eq!(
+        s.app.get_private(&owner.did, "group-chat:setup-drafts:v1").await.map_err(|error| error.error).unwrap(),
+        before
+    );
 }

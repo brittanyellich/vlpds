@@ -1,6 +1,6 @@
 //! Worker-to-PDS dispatch admission. Mounting a transport is a caller decision.
 
-use super::agent_dispatch::{resolve_mode, Binding, Grant};
+use super::agent_dispatch::{resolve_snapshot, Binding, Grant};
 use super::{App, XResult, XrpcError};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -25,13 +25,15 @@ struct Assertion {
     resource: String,
     owner: String,
     grant: String,
+    client: Option<String>,
     body_sha256: String,
 }
 
-pub(super) struct Admission {
+pub struct Admission {
     pub binding: Binding,
     claims: Assertion,
     shared: bool,
+    pub(super) generation: bytes::Bytes,
 }
 
 impl Assertion {
@@ -49,9 +51,15 @@ impl Admission {
         self.claims.grant()
     }
 
+    pub(super) fn client(&self) -> Option<&str> {
+        self.claims.client.as_deref()
+    }
+
     pub async fn is_current(&self, app: &App) -> bool {
         self.claims.unexpired()
-            && resolve_mode(app, self.grant(), self.shared).await.as_ref() == Some(&self.binding)
+            && resolve_snapshot(app, self.grant(), self.shared)
+                .await
+                .is_some_and(|(binding, generation)| binding == self.binding && generation == self.generation)
             && self.claims.unexpired()
     }
 }
@@ -97,9 +105,9 @@ pub(super) async fn admit_request(
     if !super::internal::claim_replay_anywhere(app, &claims.owner, &replay_key, claims.exp as i64).await? {
         return Err(refused());
     }
-    let binding = resolve_mode(app, claims.grant(), shared).await.ok_or_else(refused)?;
+    let (binding, generation) = resolve_snapshot(app, claims.grant(), shared).await.ok_or_else(refused)?;
     if !claims.unexpired() {
         return Err(refused());
     }
-    Ok(Admission { binding, claims, shared })
+    Ok(Admission { binding, claims, shared, generation })
 }

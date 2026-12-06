@@ -39,6 +39,8 @@ pub struct Intent {
     pub state: State,
     #[serde(default)]
     shared_participant: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    was_bound: bool,
 }
 
 /// The caller obtains this only from the trusted issuer's completion or
@@ -98,6 +100,28 @@ pub(super) async fn participant_grants(app: &App, grant: Grant<'_>, binding: &Bi
         .collect())
 }
 
+/// Earlier connector grants establish history eligibility only after the
+/// actual participant approval was bound. Current Space membership remains
+/// authoritative even when the independent connector grant is gone.
+pub(super) async fn prior_participants(app: &App, grant: Grant<'_>, binding: &Binding) -> XResult<Vec<String>> {
+    let intents = super::internal::scan_private_anywhere(app, grant.owner, "agent-grant-recovery/v1/").await?;
+    let mut authors = std::collections::BTreeSet::new();
+    for (_, raw) in intents {
+        let Ok(intent) = serde_json::from_slice::<Intent>(&raw) else { continue };
+        if intent.shared_participant
+            && intent.was_bound
+            && matches!(intent.state, State::Cleanup { .. } | State::Closed { grant: Some(_) })
+            && intent.request.issuer == grant.issuer
+            && intent.request.resource == grant.resource
+            && intent.request.binding.space == binding.space
+            && agent_dispatch::verify_participant(app, grant.owner, &intent.request.binding).await.is_ok()
+        {
+            authors.insert(intent.request.binding.agent);
+        }
+    }
+    Ok(authors.into_iter().collect())
+}
+
 fn cleanup(grant: &str) -> State {
     State::Cleanup { grant: grant.into(), issuer_done: false, upstream_done: false }
 }
@@ -148,8 +172,13 @@ impl<'a> Recovery<'a> {
             };
         }
         self.verify_binding(&request.binding, shared_participant).await?;
-        let intent =
-            Intent { request, correlation: crate::space::token::new_jti(), state: State::Reserved, shared_participant };
+        let intent = Intent {
+            request,
+            correlation: crate::space::token::new_jti(),
+            state: State::Reserved,
+            shared_participant,
+            was_bound: false,
+        };
         let written = self
             .app
             .private_cas(&self.owner, vec![Cond::eq(&row, None)], vec![Op::put(&row, Some(encode(&intent)?))])
@@ -339,8 +368,10 @@ impl<'a> Recovery<'a> {
         let row = operation_row(operation)?;
         for _ in 0..8 {
             let old = self.app.get_private(&self.owner, &row).await?.ok_or_else(refused)?;
-            let mut intent = serde_json::from_slice(&old).map_err(XrpcError::from_err)?;
+            let mut intent: Intent = serde_json::from_slice(&old).map_err(XrpcError::from_err)?;
+            let was_bound = matches!(intent.state, State::Bound { .. });
             let (result, grant) = update(&mut intent)?;
+            intent.was_bound |= was_bound || matches!(intent.state, State::Bound { .. });
             let next = encode(&intent)?;
             if next == old && grant.is_none() {
                 return Ok(result);
@@ -366,6 +397,13 @@ impl<'a> Recovery<'a> {
                     let row: Row = serde_json::from_slice(bytes).map_err(XrpcError::from_err)?;
                     if !revoke || (row != approved && row != Row::Revoked) {
                         return Err(refused());
+                    }
+                    // Keep the journal closed while the intent and exact grant
+                    // tombstone are committed together below.
+                    if row != Row::Revoked {
+                        super::agent_chat::write_ordering::OwnerJournal::new(self.app, &self.owner, &key, bytes)
+                            .drain_chat()
+                            .await?;
                     }
                 }
                 if !revoke {

@@ -302,6 +302,27 @@ function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; rel
 function Thread({ room }: { room: Room }) {
   const [revision, setRevision] = useState(0)
   const history = useLoad<History>(() => acall('vlpds.groupChat.getHistory', { params: { room: room.id } }), [room.id, revision])
+  const [older, setOlder] = useState<{ revision: number; page: History }>()
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const [olderError, setOlderError] = useState<unknown>()
+  const olderPage = older?.revision === revision ? older.page : undefined
+  const nextCursor = olderPage ? olderPage.nextCursor : history.data?.nextCursor
+  const messages = [...(history.data?.messages ?? []), ...(olderPage?.messages ?? [])]
+
+  async function loadOlder() {
+    if (!nextCursor || loadingOlder) return
+    setLoadingOlder(true)
+    setOlderError(undefined)
+    try {
+      const page = await acall<History>('vlpds.groupChat.getHistory', { params: { room: room.id, cursor: nextCursor } })
+      setOlder({ revision, page: { ...page, messages: [...(olderPage?.messages ?? []), ...page.messages] } })
+    } catch (cause) {
+      setOlderError(cause)
+    } finally {
+      setLoadingOlder(false)
+    }
+  }
+
   const [text, setText] = useState('')
   const [retry, setRetry] = useState<{ messageId: string; text: string }>()
   const [sending, setSending] = useState(false)
@@ -340,11 +361,11 @@ function Thread({ room }: { room: Room }) {
       <ErrorNotice error={history.error} />
       <ErrorNotice error={error} />
       {!history.data && !history.error && <Loading />}
-      {!history.error && history.data?.messages.length === 0 && <p>No messages yet.</p>}
+      {!history.error && history.data && messages.length === 0 && <p>No messages yet.</p>}
       {history.data && !history.error && (
         <>
           <ul className="group-chat-messages" aria-label="Messages">
-            {history.data.messages.map((message) => (
+            {messages.map((message) => (
               <li key={`${message.authorDid}/${message.messageId}`}>
                 {message.authorHandle ? (
                   <details className="group-chat-author">
@@ -356,6 +377,10 @@ function Thread({ room }: { room: Room }) {
               </li>
             ))}
           </ul>
+          <ErrorNotice error={olderError} />
+          {nextCursor && <button type="button" className="btn" disabled={loadingOlder} onClick={loadOlder}>
+            {loadingOlder ? 'Loading older messages…' : 'Load older messages'}
+          </button>}
           <form className="group-chat-compose" onSubmit={send}>
             <label htmlFor="group-message">Message</label>
             <textarea id="group-message" value={text} onChange={(event) => setText(event.target.value)} maxLength={4096} disabled={sending} required />

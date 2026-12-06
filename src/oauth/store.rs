@@ -261,7 +261,8 @@ pub async fn put_session_if(app: &App, s: &Session, guard: SessionGuard) -> Resu
 }
 
 pub async fn delete_session(app: &App, did: &str, id: &str) -> Result<(), OAuthError> {
-    put::<Session>(app, did, &session_key(id), None).await
+    crate::xrpc::agent_chat::write_ordering::OwnerJournal::delete_browser_session(app, did, &session_key(id)).await?;
+    Ok(())
 }
 
 pub async fn list_sessions(app: &App, did: &str) -> Result<Vec<Session>, OAuthError> {
@@ -279,8 +280,7 @@ pub async fn revoke_all_sessions(app: &App, did: &str) -> Result<usize, OAuthErr
         Op::DeletePrefix { prefix: "oauth/ses/".into() },
         Op::DeletePrefix { prefix: crate::xrpc::TRUST_PREFIX.into() },
     ];
-    let out = app.private_cas(did, Vec::new(), ops).await?;
-    Ok(out.deleted.len())
+    Ok(crate::xrpc::agent_chat::write_ordering::OwnerJournal::revoke_all_browser_sessions(app, did, ops).await?)
 }
 
 /// `ref-{b64u(did)}.{session id}.{generation}.{mac}`: the routing info

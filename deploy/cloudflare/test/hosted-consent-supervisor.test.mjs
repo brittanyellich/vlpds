@@ -67,8 +67,8 @@ test('invalid direct supervisor consent fails before any child or private config
 
 test('actual Worker startup binds environment and entrypoint to one lease snapshot',async()=>{
  let source=readFileSync(new URL('../src/index.ts',import.meta.url),'utf8');
- source=source.replace('import { DurableObject } from "cloudflare:workers";',
-  'class DurableObject { constructor(ctx,env){this.ctx=ctx;this.env=env;} }')
+ source=source.replace('import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";',
+  'class DurableObject { constructor(ctx,env){this.ctx=ctx;this.env=env;} } class WorkerEntrypoint extends DurableObject {}')
   .replaceAll(/from "\.\/(.*?)"/g,(_,path)=>`from "${new URL('../src/'+path,import.meta.url).href}"`);
  const {Pds}=await import('data:text/javascript;base64,'+Buffer.from(stripTypeScriptTypes(source,{mode:'strip'})).toString('base64'));
  const now=1800000000,original=Date.now;

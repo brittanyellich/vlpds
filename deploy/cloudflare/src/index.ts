@@ -1,10 +1,13 @@
-import { DurableObject } from "cloudflare:workers";
-import { permitted, forwarded, containerRequest } from "./routing.ts";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { permitted, forwarded, containerRequest, chatPrivateRequest } from "./routing.ts";
 import { OperatorGateway, operatorPath, secure } from "./operator.ts";
 import { agentEnabled, agentEnvironment, runtimeEntrypoint } from "./runtime.ts";
 
 interface Env {
   PDS: DurableObjectNamespace<Pds>;
+  CHAT_PRIVATE_ENABLED?: string;
+  CHAT_PROFILE?: string;
+  CHAT_BRIDGE_TOKEN?: string;
   PUBLIC_HOST: string;
   AGENT_A2A_ENABLED?: string;
   AGENT_A2A_REQUIRE_OWNER_CONSENT?: string;
@@ -96,6 +99,10 @@ export class Pds extends DurableObject<Env> {
       VLPDS_CACHE_DIR: "/var/lib/vlpds/cache", VLPDS_DISK_CACHE_MB: "1024",
       VLPDS_METRICS_LISTEN: "0.0.0.0:9583", VLPDS_LOG_FORMAT: "json",
       ...agentEnvironment(e, now),
+      ...(e.CHAT_PRIVATE_ENABLED === "true" ? {
+        VLPDS_CHAT_PROFILE: e.CHAT_PROFILE ?? "",
+        VLPDS_CHAT_BRIDGE_TOKEN: e.CHAT_BRIDGE_TOKEN ?? "",
+      } : {}),
     };
     for (const [key, value] of Object.entries(values)) {
       if (!value) throw new Error(`Missing required configuration: ${key}`);
@@ -176,19 +183,45 @@ export class Pds extends DurableObject<Env> {
     return this.proxy(request);
   }
 
+  async chatDispatch(request: Request): Promise<Response> {
+    const accepted = chatPrivateRequest(request);
+    if (this.env.CHAT_PRIVATE_ENABLED !== "true" || this.env.ENABLED !== "true" || !accepted) {
+      return new Response(null, { status: 404 });
+    }
+    await this.ensureRunning();
+    if (!(await this.isReady())) return this.startingResponse();
+    return this.ctx.container!.getTcpPort(2584).fetch(accepted);
+  }
+
   private async proxy(request: Request): Promise<Response> {
     await this.ensureRunning();
-    const port = this.ctx.container!.getTcpPort(2583);
+    if (!(await this.isReady())) return this.startingResponse();
+    // Preserve streams and WebSocket upgrades; never buffer archives or blobs in the Worker.
+    return this.ctx.container!.getTcpPort(2583).fetch(containerRequest(request));
+  }
+
+  private async isReady(): Promise<boolean> {
     // Probe separately: retrying a user's POST after a connection failure could duplicate a write.
     try {
-      const health = await port.fetch("http://container/xrpc/_health", { signal: AbortSignal.timeout(5000) });
+      const health = await this.ctx.container!.getTcpPort(2583)
+        .fetch("http://container/xrpc/_health", { signal: AbortSignal.timeout(5000) });
       await health.body?.cancel();
-      if (!health.ok) return new Response("PDS starting", { status: 503, headers: { "Retry-After": "5" } });
+      return health.ok;
     } catch {
-      return new Response("PDS starting", { status: 503, headers: { "Retry-After": "5" } });
+      return false;
     }
-    // Preserve streams and WebSocket upgrades; never buffer archives or blobs in the Worker.
-    return port.fetch(containerRequest(request));
+  }
+
+  private startingResponse(): Response {
+    return new Response("PDS starting", { status: 503, headers: { "Retry-After": "5" } });
+  }
+}
+
+/** Bound only to the Chat MCP Worker. Public routing never calls this method. */
+export class ChatDispatch extends WorkerEntrypoint<Env> {
+  async fetch(request: Request): Promise<Response> {
+    if (this.env.CHAT_PRIVATE_ENABLED !== "true") return new Response(null, { status: 404 });
+    return this.env.PDS.getByName(INSTANCE).chatDispatch(request);
   }
 }
 

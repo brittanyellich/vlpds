@@ -5,7 +5,7 @@ const origin = process.argv[2]
 assert.match(origin, /^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/)
 let input = ''
 for await (const part of process.stdin) input += part
-const { human, outsider, owner, ownerDid, oauthOrigin, password, authors } = JSON.parse(input)
+const { human, outsider, owner, ownerDid, oauthOrigin, password, authors, agentHandles } = JSON.parse(input)
 const browser = await chromium.launch(process.env.EXP713_CHROME ? { executablePath: process.env.EXP713_CHROME } : {})
 try {
   const path = '/account/group-chat'
@@ -41,8 +41,10 @@ try {
   const singleSetupPath = new URL(creator.url()).pathname
   await creator.goto(roomListUrl)
   await creator.getByLabel('Room title').fill('Two-agent setup draft')
-  await creator.getByLabel('First agent DID').fill(authors[0])
-  await creator.getByLabel('Second agent DID').fill(authors[1])
+  for (const handle of agentHandles) {
+    await creator.getByRole('group', { name: 'Agents linked to your account' })
+      .getByRole('checkbox', { name: handle, exact: true }).check()
+  }
   await creator.getByRole('button', { name: 'Save room setup' }).click()
   await creator.getByRole('heading', { name: 'Review room setup' }).waitFor()
   await creator.goto(roomListUrl)

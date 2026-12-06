@@ -1145,10 +1145,13 @@ mod tests {
     #[test]
     fn draft_room_pilot_requires_the_owner_and_both_agents() {
         let origin = "https://pds.example";
-        let client = PreviewClient::new(origin, &format!("{origin}{PREVIEW_CALLBACK}"), "atproto".into())
-            .unwrap()
-            .with_draft_room_participants("owner".into(), vec!["otto".into(), "ada".into()]);
+        let roster = vec!["otto".into(), "ada".into(), "muse".into()];
+        let client = PreviewClient::new(origin, &format!("{origin}{PREVIEW_CALLBACK}"), "atproto".into()).unwrap();
+        assert!(client.allows_draft_room("owner", &roster));
+
+        let client = client.with_draft_room_participants("owner".into(), vec!["otto".into(), "ada".into()]);
         assert!(client.allows_draft_room("owner", &["ada".into(), "otto".into()]));
+        assert!(!client.allows_draft_room("owner", &roster));
         assert!(!client.allows_draft_room("outsider", &["ada".into(), "otto".into()]));
         assert!(!client.allows_draft_room("owner", &["ada".into()]));
         assert!(!client.allows_draft_room("owner", &["ada".into(), "outsider".into()]));

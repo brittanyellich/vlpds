@@ -161,7 +161,10 @@ pub enum SpaceOp {
     /// its head taken away, so what's staged is never served until the
     /// commit; without, only a repo with no head is claimed: to clear rows
     /// left under it.
-    ImportBegin { nonce: u64, ordinary: Option<u64> },
+    ImportBegin {
+        nonce: u64,
+        ordinary: Option<u64>,
+    },
     /// The imported records are durable in `sR`: the head goes in at a new
     /// rev after `prev` (the archive's and the replaced repo's), with an
     /// empty oplog.

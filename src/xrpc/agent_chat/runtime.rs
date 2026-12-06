@@ -663,6 +663,17 @@ impl ChatSession for Session {
             checkpoint.observed_at = now;
         }
         let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&checkpoint).map_err(|_| "storage_error")?);
-        Ok(json!({"conversationId": self.conversation(), "messages": messages, "nextCursor": encoded}))
+        let history_status = match (cursor.is_empty(), messages.is_empty()) {
+            (true, true) => "empty_room",
+            (false, true) => "caught_up",
+            (_, false) => "messages",
+        };
+        Ok(json!({
+            "conversationId": self.conversation(),
+            "messages": messages,
+            "historyStatus": history_status,
+            "resumeCursor": encoded,
+            "nextCursor": encoded,
+        }))
     }
 }

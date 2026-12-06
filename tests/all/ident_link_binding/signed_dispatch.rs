@@ -441,9 +441,25 @@ impl Bridge {
                 messages.iter().any(|record| record["authorDid"] == sent["authorDid"] && record["cid"] == sent["cid"])
             }));
         }
+        let chronological = json!({"conversationId": "sharedagents", "cursor": ""});
+        let baseline = Self::chat_result(self.chat_call(owner, "muse", HISTORY, chronological.clone()).await).await;
+        assert_eq!(baseline["historyStatus"], "messages");
+        assert!(baseline["resumeCursor"].as_str().is_some_and(|cursor| !cursor.is_empty()));
+        assert_eq!(baseline["resumeCursor"], baseline["nextCursor"]);
+        let caught_up = Self::chat_result(
+            self.chat_call(
+                owner,
+                "muse",
+                HISTORY,
+                json!({"conversationId": "sharedagents", "cursor": baseline["resumeCursor"]}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(caught_up["historyStatus"], "caught_up");
+        assert_eq!(caught_up["messages"], json!([]));
+        assert_eq!(caught_up["resumeCursor"], baseline["resumeCursor"]);
         if let Some(fixture) = &browser {
-            let chronological = json!({"conversationId": "sharedagents", "cursor": ""});
-            let baseline = Self::chat_result(self.chat_call(owner, "muse", HISTORY, chronological.clone()).await).await;
             let legacy_messages = baseline["messages"].as_array().unwrap();
             assert_eq!(legacy_messages.len(), 2, "{baseline}");
             for (message, author) in legacy_messages.iter().zip([muse, duet]) {

@@ -11,6 +11,7 @@ type Room = { id: string; title: string }
 type SetupDraft = { title: string; agents: string[]; spaceKey: string; space?: string; spaceCreated: boolean; membershipSubmitted: boolean; membersAdded: boolean; ownerChatReady: boolean; canAuthorizeOwnerChat?: boolean; approvedAgents?: string[] }
 type Message = { authorDid: string; authorHandle?: string; messageId: string; cid: string; text: string }
 type History = { messages: Message[]; nextCursor?: string }
+const HISTORY_REFRESH_MS = 5000
 
 export function GroupChat({ room, setup }: { room?: string; setup?: string }) {
   const catalog = useLoad<{ rooms: Room[]; setupDrafts?: Record<string, SetupDraft>; mcpResource?: string }>(() => acall('vlpds.groupChat.listRooms'), [room])
@@ -307,7 +308,24 @@ function Thread({ room }: { room: Room }) {
   const [olderError, setOlderError] = useState<unknown>()
   const olderPage = older?.revision === revision ? older.page : undefined
   const nextCursor = olderPage ? olderPage.nextCursor : history.data?.nextCursor
-  const messages = [...(history.data?.messages ?? []), ...(olderPage?.messages ?? [])]
+  const latest = history.data?.messages ?? []
+  const latestKeys = new Set(latest.map(({ authorDid, messageId }) => `${authorDid}/${messageId}`))
+  const messages = [...latest, ...(olderPage?.messages ?? []).filter(({ authorDid, messageId }) =>
+    !latestKeys.has(`${authorDid}/${messageId}`))]
+  const { loading: historyLoading, reload: reloadHistory } = history
+
+  useEffect(() => {
+    if (historyLoading) return
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) reloadHistory()
+    }
+    const timer = window.setInterval(refresh, HISTORY_REFRESH_MS)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [historyLoading, reloadHistory])
 
   async function loadOlder() {
     if (!nextCursor || loadingOlder) return

@@ -126,17 +126,11 @@ impl Mount {
         let room = if let Some(room) = self.rooms.iter().find(|room| room.space == space) {
             room.clone()
         } else if self.room_setup {
-            let Ok((_, drafts)) = setup_drafts(app, grant.owner).await else { return None };
-            let Some((id, draft)) = drafts
+            let (_, drafts) = setup_drafts(app, grant.owner).await.ok()?;
+            let (id, draft) = drafts
                 .iter()
-                .find(|(id, _)| setup_space(grant.owner, id).is_ok_and(|candidate| candidate.uri == space))
-            else {
-                return None;
-            };
-            let Ok(Some(room)) = self.active_setup_room(app, grant.owner, id, draft).await else {
-                return None;
-            };
-            room
+                .find(|(id, _)| setup_space(grant.owner, id).is_ok_and(|candidate| candidate.uri == space))?;
+            self.active_setup_room(app, grant.owner, id, draft).await.ok()??
         } else {
             return None;
         };

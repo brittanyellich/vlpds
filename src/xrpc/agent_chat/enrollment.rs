@@ -94,12 +94,15 @@ pub(crate) async fn start(
 pub(super) async fn start_browser(
     app: &App,
     oauth: &LoopbackOAuth,
-    owner: &str,
+    subject: &str,
     binding: &Binding,
     redirect: &str,
     operation: &str,
 ) -> XResult<Authorization> {
-    start_bound(app, oauth, owner, binding, redirect, false, Some(operation)).await
+    if binding.agent != subject {
+        return Err(denied());
+    }
+    start_bound(app, oauth, subject, binding, redirect, false, Some(operation)).await
 }
 
 async fn start_bound(
@@ -209,11 +212,14 @@ pub(crate) async fn finish(
 pub(super) async fn finish_browser(
     app: &App,
     oauth: &LoopbackOAuth,
-    owner: &str,
+    subject: &str,
     binding: &Binding,
     callback: Callback<'_>,
 ) -> XResult<bool> {
-    finish_bound(app, oauth, owner, binding, callback, false, true).await
+    if binding.agent != subject {
+        return Err(denied());
+    }
+    finish_bound(app, oauth, subject, binding, callback, false, true).await
 }
 
 fn consent_row(binding: &Binding, agent: bool, browser: bool) -> XResult<String> {

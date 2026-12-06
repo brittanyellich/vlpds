@@ -20,6 +20,7 @@ use super::publish;
 use super::rows::{HeadRow, MemberRow, OpAction, OpRow, OutboxRow, Policy, RegRow, SeqRow, SpaceRow, WriterRow};
 use crate::state::{self, SpaceId, SpaceListed};
 use crate::worker::WriteError;
+use crate::xrpc::agent_chat::author_ticket::{ChatTicketObservation, Work};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,36 +83,66 @@ impl SpaceWrite {
 
 pub enum SpaceOp {
     /// A write to the worker's account's repo in the space.
-    Write { writes: Vec<SpaceWrite> },
+    Write {
+        writes: Vec<SpaceWrite>,
+    },
+    ChatTicket {
+        work: Box<Work>,
+    },
     /// The space host records a writer's newer state (notifyRepoUpdate),
     /// the worker's account being the authority. `managing_app`: the
     /// managing app's write verdict, asked by the caller when the policy
     /// names one.
-    RecordWriter { writer: String, repo_rev: Tid, hash: [u8; 32], managing_app: Option<bool>, same_rev: SameRev },
+    RecordWriter {
+        writer: String,
+        repo_rev: Tid,
+        hash: [u8; 32],
+        managing_app: Option<bool>,
+        same_rev: SameRev,
+    },
     /// space.createSpace by the worker's account.
-    CreateSpace { row: SpaceRow },
+    CreateSpace {
+        row: SpaceRow,
+    },
     /// space.importSpaceMeta: the space's row put in over whatever is held,
     /// once its member list, writer states and sequence are in `sM`, `sW`
     /// and `sQ`; the host state cached here is read again from them.
-    ImportSpaceMeta { row: SpaceRow, max_space_rev: Option<Tid> },
+    ImportSpaceMeta {
+        row: SpaceRow,
+        max_space_rev: Option<Tid>,
+    },
     /// space.updateSpace: the policy replaced wholesale.
-    UpdateSpace { policy: Policy },
+    UpdateSpace {
+        policy: Policy,
+    },
     /// memberspace.putMembers: each member's flags replaced, in one
     /// entry. One without write also leaves the writer set.
-    PutMembers { members: Vec<(String, MemberRow)> },
+    PutMembers {
+        members: Vec<(String, MemberRow)>,
+    },
     /// memberspace.removeMembers, which also take them out of the writer
     /// set; a DID that isn't a member is left alone.
-    RemoveMembers { members: Vec<String> },
+    RemoveMembers {
+        members: Vec<String>,
+    },
     /// space.removeWriter: removed from the writer set, sequenced, until it
     /// writes again.
-    RemoveWriter { writer: String },
+    RemoveWriter {
+        writer: String,
+    },
     /// space.deleteSpace: the space becomes a tombstone and the
     /// authority's own repo in it goes from reads at once. Its other rows
     /// are swept by the caller after the ack (`delete_space_rows`).
-    DeleteSpace { deleted_at: String },
+    DeleteSpace {
+        deleted_at: String,
+    },
     /// authorizeSpaceSync's registration, made or renewed; `evict` makes
     /// room by dropping a lapsed one.
-    Register { id: [u8; 32], row: RegRow, evict: Option<[u8; 32]> },
+    Register {
+        id: [u8; 32],
+        row: RegRow,
+        evict: Option<[u8; 32]>,
+    },
     Unregister {
         id: [u8; 32],
         /// Only if it lapsed by then, so a renewal that landed meanwhile is
@@ -121,7 +152,10 @@ pub enum SpaceOp {
     /// Marks the lapsed registrations among `ids` that haven't been sent
     /// their expiry notice, answering with them: each lapse is claimed
     /// once.
-    ClaimLapsed { ids: Vec<[u8; 32]>, now: u64 },
+    ClaimLapsed {
+        ids: Vec<[u8; 32]>,
+        now: u64,
+    },
     /// space.importRepo: claims the space for an import (`nonce`); the
     /// account's writes there wait it out. With an ordinary record count, a repo there has
     /// its head taken away, so what's staged is never served until the
@@ -131,15 +165,28 @@ pub enum SpaceOp {
     /// The imported records are durable in `sR`: the head goes in at a new
     /// rev after `prev` (the archive's and the replaced repo's), with an
     /// empty oplog.
-    ImportCommit { nonce: u64, prev: Option<Tid>, hash: Box<LtHash>, records: u64 },
+    ImportCommit {
+        nonce: u64,
+        prev: Option<Tid>,
+        hash: Box<LtHash>,
+        records: u64,
+    },
     /// clearRecords' claim (as an import's): the account's writes there wait
     /// it out, and its ack follows every earlier entry, so what is stored
     /// then is the whole repo.
-    Claim { nonce: u64 },
+    Claim {
+        nonce: u64,
+    },
     /// clearRecords under its claim: `deletes` (every record outside the
     /// kept collections, their blob refs, the whole oplog) and the head at
     /// a new rev after `prev`, over what's kept, in one entry.
-    Clear { nonce: u64, prev: Tid, deletes: Vec<Mutation>, hash: Box<LtHash>, records: u64 },
+    Clear {
+        nonce: u64,
+        prev: Tid,
+        deletes: Vec<Mutation>,
+        hash: Box<LtHash>,
+        records: u64,
+    },
 }
 
 impl SpaceOp {
@@ -190,6 +237,7 @@ pub struct Sequenced {
 
 #[derive(Debug, Clone)]
 pub enum SpaceAck {
+    ChatTicket(ChatTicketObservation),
     /// `rev`: None if nothing was written.
     Write {
         rev: Option<Tid>,
@@ -301,6 +349,13 @@ impl SpaceHead {
         self.overlay.get(path).map(|(c, _)| c).or_else(|| self.fetched.get(path))
     }
 
+    pub(crate) fn applied_record_cid(&self, path: &str) -> Option<Cid> {
+        match self.overlay.get(path) {
+            Some((record, applied)) => applied.load(Ordering::Acquire).then_some(record.as_ref()?.cid),
+            None => self.fetched.get(path)?.as_ref().map(|record| record.cid),
+        }
+    }
+
     fn heap_bytes(&self) -> usize {
         let blobs = |r: &Option<PathRec>| r.as_ref().map_or(0, PathRec::heap_bytes);
         std::mem::size_of::<Self>()
@@ -343,17 +398,23 @@ impl HostHead {
 pub struct SpaceStates {
     pub repos: HashMap<SpaceId, SpaceHead>,
     pub hosts: HashMap<SpaceId, HostHead>,
+    ticket_overlay: HashMap<Vec<u8>, (Bytes, Arc<AtomicBool>)>,
+    ticket_fetched: HashMap<Vec<u8>, Option<Bytes>>,
 }
 
 impl SpaceStates {
     pub fn heap_bytes(&self) -> usize {
         self.repos.values().map(SpaceHead::heap_bytes).sum::<usize>()
             + self.hosts.values().map(HostHead::heap_bytes).sum::<usize>()
+            + (self.ticket_overlay.len() + self.ticket_fetched.len()) * 512
     }
 
     /// Drops overlay entries whose entries have applied, unless values read
     /// for the next requests are pending use.
     pub fn prune(&mut self) {
+        if self.ticket_fetched.is_empty() {
+            self.ticket_overlay.retain(|_, (_, applied)| !applied.load(Ordering::Acquire));
+        }
         for h in self.repos.values_mut() {
             if h.fetched.is_empty() {
                 h.overlay.retain(|_, (_, applied)| !applied.load(Ordering::Acquire));
@@ -363,9 +424,33 @@ impl SpaceStates {
 
     /// After the requests that needed them ran.
     pub fn clear_fetched(&mut self) {
+        self.ticket_fetched.clear();
         for h in self.repos.values_mut() {
             h.fetched.clear();
         }
+    }
+}
+
+pub(crate) enum TicketRow<'a> {
+    Pending,
+    Known(Option<&'a Bytes>),
+}
+
+impl SpaceStates {
+    pub(crate) fn ticket_row(&self, key: &[u8]) -> Option<TicketRow<'_>> {
+        if let Some((value, applied)) = self.ticket_overlay.get(key) {
+            return Some(if applied.load(Ordering::Acquire) {
+                TicketRow::Known(Some(value))
+            } else {
+                TicketRow::Pending
+            });
+        }
+        self.ticket_fetched.get(key).map(|row| TicketRow::Known(row.as_ref()))
+    }
+
+    pub(crate) fn stage_ticket(&mut self, mutation: &Mutation, applied: Arc<AtomicBool>) {
+        let value = mutation.val.clone().expect("terminal ticket writes always store a value");
+        self.ticket_overlay.insert(mutation.key.to_vec(), (value, applied));
     }
 }
 
@@ -380,6 +465,7 @@ pub struct SpaceNeed {
     /// The whole member list and the published member records.
     member_lists: Vec<SpaceId>,
     registrations: Vec<(SpaceId, [u8; 32])>,
+    tickets: Vec<Vec<u8>>,
 }
 
 impl SpaceNeed {
@@ -391,6 +477,7 @@ impl SpaceNeed {
             && self.members.is_empty()
             && self.member_lists.is_empty()
             && self.registrations.is_empty()
+            && self.tickets.is_empty()
     }
 
     fn head(&mut self, st: &SpaceStates, sid: SpaceId, uri: &Arc<str>) {
@@ -450,6 +537,20 @@ impl SpaceNeed {
                 if authority(uri) == Some(did) {
                     self.host(st, sid, uri);
                     self.writer(st, sid, did);
+                }
+            }
+            SpaceOp::ChatTicket { work } => {
+                let key = work.key();
+                if st.ticket_row(&key).is_none() && !self.tickets.contains(&key) {
+                    self.tickets.push(key);
+                }
+                if let Some(path) = work.path() {
+                    self.head(st, sid, uri);
+                    self.path(st, sid, path);
+                    if authority(uri) == Some(did) {
+                        self.host(st, sid, uri);
+                        self.writer(st, sid, did);
+                    }
                 }
             }
             SpaceOp::RecordWriter { writer, .. } => {
@@ -553,6 +654,7 @@ pub struct Fetched {
     /// A space's whole `sM` list and the published member records.
     member_lists: Vec<(SpaceId, Vec<(String, MemberRow)>, Vec<(String, PathRec)>)>,
     registrations: Vec<(SpaceId, [u8; 32], Option<RegRow>)>,
+    tickets: HashMap<Vec<u8>, Option<Bytes>>,
 }
 
 /// Reads what `need` names. A head or space row naming another URI than
@@ -629,11 +731,16 @@ pub async fn fetch(db: &slatedb::Db, did: &str, need: SpaceNeed) -> anyhow::Resu
         let row = get(state::space_registration_key(did, &sid, &id)).await?.map(|v| RegRow::decode(&v)).transpose()?;
         f.registrations.push((sid, id, row));
     }
+    for key in need.tickets {
+        let row = get(key.clone()).await?;
+        f.tickets.insert(key, row);
+    }
     Ok(f)
 }
 
 /// Installs fetched state; what is already held is newer and kept.
 pub fn install(st: &mut SpaceStates, f: Fetched) {
+    st.ticket_fetched.extend(f.tickets);
     for (sid, uri, row) in f.heads {
         st.repos.entry(sid).or_insert_with(|| SpaceHead::new(uri, row));
     }

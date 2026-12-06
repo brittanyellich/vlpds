@@ -1,5 +1,8 @@
 //! Stateless MCP tool handler for a preauthorized, scoped Spaces session.
 
+// The owner admission integration is developed separately.
+#[allow(dead_code)]
+pub(crate) mod author_ticket;
 pub mod browser_rooms;
 pub mod credentials;
 pub mod enrollment;
@@ -9,6 +12,10 @@ pub mod oauth_client;
 
 pub mod rotation;
 pub mod runtime;
+pub(crate) mod setup_grant;
+// Staged until the native writer-ticket API is integrated.
+#[allow(dead_code)]
+pub(crate) mod write_ordering;
 
 use super::{agent_dispatch::Binding, agent_dispatch_auth::Admission, App};
 use crate::oauth::scopes::{SpaceAccess, SpacePermission, SpaceTarget};
@@ -32,6 +39,12 @@ pub trait ChatSession: Sync {
     fn start(&self) -> impl Future<Output = ToolResult> + Send;
     fn send(&self, message_id: &str, text: &str) -> impl Future<Output = ToolResult> + Send;
     fn history(&self) -> impl Future<Output = ToolResult> + Send;
+    fn history_since(&self, _cursor: &str) -> impl Future<Output = ToolResult> + Send {
+        async { Err("history_cursor_unavailable") }
+    }
+    fn history_page(&self, _cursor: &str) -> impl Future<Output = ToolResult> + Send {
+        async { Err("history_cursor_unavailable") }
+    }
 }
 
 /// The exact account and Space a server-owned session provider may open.
@@ -79,6 +92,42 @@ impl SessionScope {
 /// Server-owned backend obtained for a single approved binding.
 pub trait ScopedSession: ChatSession {
     fn binding(&self) -> &Binding;
+    fn send_admitted(
+        &self,
+        _app: &App,
+        _admission: &Admission,
+        message_id: &str,
+        text: &str,
+    ) -> impl Future<Output = ToolResult> + Send {
+        self.send(message_id, text)
+    }
+}
+
+struct AdmittedSession<'a, S> {
+    app: &'a App,
+    admission: &'a Admission,
+    session: &'a S,
+}
+
+impl<S: ScopedSession> ChatSession for AdmittedSession<'_, S> {
+    fn conversation(&self) -> &str {
+        self.session.conversation()
+    }
+    async fn start(&self) -> ToolResult {
+        self.session.start().await
+    }
+    async fn send(&self, message_id: &str, text: &str) -> ToolResult {
+        self.session.send_admitted(self.app, self.admission, message_id, text).await
+    }
+    async fn history(&self) -> ToolResult {
+        self.session.history().await
+    }
+    async fn history_since(&self, cursor: &str) -> ToolResult {
+        self.session.history_since(cursor).await
+    }
+    async fn history_page(&self, cursor: &str) -> ToolResult {
+        self.session.history_page(cursor).await
+    }
 }
 
 pub(super) async fn dispatch_scoped<S, F, Fut>(app: &App, open: &F, admission: Admission, body: &[u8]) -> Response
@@ -100,7 +149,7 @@ where
     if !admission.is_current(app).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    handle(&session, body).await
+    handle(&AdmittedSession { app, admission: &admission, session: &session }, body).await
 }
 
 pub const START: &str = "spaces_chat_start";
@@ -121,7 +170,10 @@ fn tools() -> J {
             json!({"conversationId": id, "messageId": id, "text": text}),
             json!(["conversationId", "messageId", "text"])),
         tool(HISTORY, "Resume a conversation and read its messages",
-            json!({"conversationId": id}), json!(["conversationId"])),
+            json!({"conversationId": id,
+                "cursor": {"type": "string", "maxLength": 16384, "description": "Incremental history checkpoint"},
+                "pageCursor": {"type": "string", "maxLength": 32768, "description": "Empty for the first bounded page, or use nextCursor"}
+            }), json!(["conversationId"])),
     ]})
 }
 
@@ -154,7 +206,9 @@ async fn dispatch(session: &impl ChatSession, name: &str, input: J) -> ToolResul
     }
     let conversation = id(&input, "conversationId").ok_or("invalid_arguments")?;
     let tool = match name {
-        HISTORY if count == 1 => None,
+        HISTORY if count == 1 || (count == 2 && (input["cursor"].is_string() || input["pageCursor"].is_string())) => {
+            None
+        }
         SEND if count == 3 => Some((
             id(&input, "messageId").ok_or("invalid_arguments")?,
             input["text"].as_str().filter(|s| !s.is_empty() && s.chars().count() <= 4096).ok_or("invalid_arguments")?,
@@ -166,6 +220,17 @@ async fn dispatch(session: &impl ChatSession, name: &str, input: J) -> ToolResul
     }
     match tool {
         Some((id, text)) => session.send(id, text).await,
+        None if count == 2 => {
+            if input["cursor"].is_string() {
+                let cursor =
+                    input["cursor"].as_str().filter(|value| value.len() <= 16384).ok_or("invalid_arguments")?;
+                session.history_since(cursor).await
+            } else {
+                let cursor =
+                    input["pageCursor"].as_str().filter(|value| value.len() <= 32768).ok_or("invalid_arguments")?;
+                session.history_page(cursor).await
+            }
+        }
         None => session.history().await,
     }
 }

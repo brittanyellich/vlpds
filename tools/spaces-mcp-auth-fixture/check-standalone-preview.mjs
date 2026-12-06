@@ -103,7 +103,7 @@ try {
       "/exp711/sign-in-client.json", "/exp711/spaces-callback",
       "/xrpc/com.atproto.repo.describeRepo", "/xrpc/com.atproto.space.getDelegationToken",
       "/xrpc/com.atproto.space.authorizeSpaceSync", "/xrpc/com.atproto.space.getRecord",
-      "/xrpc/com.atproto.space.listRecords", "/xrpc/com.atproto.space.createRecord",
+      "/xrpc/com.atproto.space.listRecords", "/xrpc/com.atproto.space.listRepoOps", "/xrpc/com.atproto.space.createRecord",
     ]);
     pdsProxy = createHttpsServer({ cert: pem, key }, (request, response) => {
       const { pathname } = new URL(request.url, pdsOrigin);
@@ -208,6 +208,7 @@ try {
   const agents = [];
   let draftOperation = "httpsdraft";
   let browser;
+  let removeHistoricalMember;
   let binding = { agent: "did:web:preview-agent.invalid", space: `at:space/${did}/com.example.mcpchat/preview` };
   if (local) {
     browser = await startBrowser({ chrome, directory, pem, env, processes });
@@ -394,7 +395,12 @@ try {
       });
       assert.equal(member.status, 200, await member.clone().text());
       binding = { agent: agents[0].did, space };
-      if (shared) profileConfig.sharedParticipants = { [did]: agents.map((agent) => ({ agent: agent.did, space })) };
+      if (shared) {
+        profileConfig.sharedParticipants = { [did]: agents.map((agent) => ({ agent: agent.did, space })) };
+        removeHistoricalMember = () => setup("com.atproto.memberspace.removeMembers", {
+          space, dids: [agents[0].did],
+        });
+      }
     }
   }
   const config = await packagePreview({
@@ -760,6 +766,25 @@ try {
       token = secondToken;
       console.log("Passed draft-backed HTTPS Worker consent, room activation and owner history for two agents");
     }
+    if (shared) {
+      const baseline = await call("spaces_chat_history", { conversationId, cursor: "" });
+      const authors = agents.map(({ did }) => did);
+      if (draftSmoke) authors.push(did);
+      assert.deepEqual(baseline.messages.map(({ authorDid }) => authorDid), authors);
+      assert.ok(baseline.messages.every(({ committedAt }) => Number.isFinite(Date.parse(committedAt))));
+      const times = baseline.messages.map(({ committedAt }) => Date.parse(committedAt));
+      assert.ok(times.slice(1).every((time, index) => times[index] <= time));
+      const empty = await call("spaces_chat_history", { conversationId, cursor: baseline.nextCursor });
+      assert.deepEqual(empty.messages, []);
+      assert.equal(empty.nextCursor, baseline.nextCursor);
+      await call("spaces_chat_send", { ...args, messageId: "incremental", text: "New message" });
+      const secondToken = token;
+      token = firstToken;
+      const delta = await call("spaces_chat_history", { conversationId, cursor: baseline.nextCursor });
+      token = secondToken;
+      assert.deepEqual(delta.messages.map(({ messageId, authorDid }) => [messageId, authorDid]),
+        [["incremental", agents[1].did]]);
+    }
     assert.notEqual(token.client_id, firstToken.client_id);
     if (shared) {
       const survivingToken = token;
@@ -823,6 +848,9 @@ try {
       }) });
       assert.equal(revoke.status, 200);
     }
+    const beforeWorkerRestart = shared
+      ? await call("spaces_chat_history", { conversationId, cursor: "" })
+      : null;
     browser.close();
     await stop(workerProcess);
     workerProcess = startWorker();
@@ -856,6 +884,14 @@ try {
         token = { ...await refreshed.json(), client_id };
         assert.equal(token.resource, resource);
       }
+      const checkpoint = beforeWorkerRestart.nextCursor;
+      const unchanged = await call("spaces_chat_history", { conversationId, cursor: checkpoint });
+      assert.deepEqual(unchanged.messages, []);
+      assert.equal(unchanged.nextCursor, checkpoint);
+      await call("spaces_chat_send", { ...args, messageId: "afterworkerrestart" });
+      const resumed = await call("spaces_chat_history", { conversationId, cursor: checkpoint });
+      assert.deepEqual(resumed.messages.map(({ messageId, authorDid }) => [messageId, authorDid]),
+        [["afterworkerrestart", agents[1].did]]);
       const history = await call("spaces_chat_history", { conversationId });
       assert.ok(history.messages.some(({ authorDid }) => authorDid === agents[0].did));
       assert.ok(history.messages.some(({ authorDid }) => authorDid === agents[1].did));
@@ -876,6 +912,14 @@ try {
     if (shared) {
       const surviving = await call("spaces_chat_send", { ...args, messageId: "afterrevoke", text: "Still authorized" });
       assert.equal(surviving.authorDid, agents[1].did);
+      if (removeHistoricalMember) {
+        const removed = await removeHistoricalMember();
+        assert.equal(removed.status, 200, await removed.clone().text());
+        const history = await call("spaces_chat_history", { conversationId });
+        assert.ok(!history.messages.some(({ authorDid }) => authorDid === agents[0].did));
+        assert.ok(history.messages.some(({ authorDid }) => authorDid === agents[1].did));
+        console.log("Passed historical author exclusion after current Space membership removal");
+      }
       console.log("Passed two HTTPS agent authors, shared history and independent grant revocation");
     } else {
       assert.deepEqual(await call("spaces_chat_history", { conversationId }), {

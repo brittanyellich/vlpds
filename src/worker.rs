@@ -371,6 +371,7 @@ pub enum WorkerMsg {
     /// Result of `Worker::start_space_fetch`.
     SpaceFetched {
         did: Arc<str>,
+        token: Arc<()>,
         res: Box<anyhow::Result<crate::space::repo::Fetched>>,
     },
 }
@@ -444,6 +445,7 @@ pub struct RepoState {
     /// Paths are being loaded off the worker thread; requests wait in
     /// `Worker::loading`.
     pub fetching: bool,
+    space_fetch_token: Option<Arc<()>>,
     /// Rebuilt from its records on open: its interior nodes are written to
     /// `M/` once it is cached.
     pub backfill: bool,
@@ -819,7 +821,7 @@ impl Worker {
             WorkerMsg::Write(_) | WorkerMsg::Account(_) | WorkerMsg::Snapshot(_) | WorkerMsg::Space(_) => {
                 unreachable!()
             }
-            WorkerMsg::SpaceFetched { did, res } => self.space_fetched(did, *res, order, groups),
+            WorkerMsg::SpaceFetched { did, token, res } => self.space_fetched(did, token, *res, order, groups),
             WorkerMsg::Loaded { did, res } => self.loaded(did, *res, order, groups),
             WorkerMsg::Fetched { did, res } => self.fetched(did, res, order, groups),
             WorkerMsg::CreateRepo(req) => self.create_repo(req),
@@ -849,7 +851,9 @@ impl Worker {
                 let drop: Vec<Arc<str>> =
                     self.cache.iter().filter(|(_, st)| st.partition.id == p).map(|(d, _)| d.clone()).collect();
                 for d in drop {
-                    self.cache_pop(&d);
+                    if self.cache_pop(&d).is_some_and(|state| state.space_fetch_token.is_some()) {
+                        self.reload_buffered(&d);
+                    }
                 }
                 // the shard is unrouted (and its close barrier settles the
                 // in-flight commits): buffered requests go through a load,
@@ -1169,28 +1173,34 @@ impl Worker {
             return;
         };
         st.fetching = true;
+        let token = Arc::new(());
+        st.space_fetch_token = Some(token.clone());
         let db = st.partition.db.clone();
         let (me, d) = (self.me.clone(), did.clone());
         self.loading.insert(did, reqs);
         self.rt.spawn(async move {
             let res = crate::space::repo::fetch(&db, &d, need).await;
-            let _ = me.send(WorkerMsg::SpaceFetched { did: d, res: Box::new(res) });
+            let _ = me.send(WorkerMsg::SpaceFetched { did: d, token, res: Box::new(res) });
         });
     }
 
     fn space_fetched(
         &mut self,
         did: Arc<str>,
+        token: Arc<()>,
         res: anyhow::Result<crate::space::repo::Fetched>,
         order: &mut Vec<Arc<str>>,
         groups: &mut HashMap<Arc<str>, Vec<Queued>>,
     ) {
-        let buffered = self.loading.remove(&did).unwrap_or_default();
-        let Some(st) = self.cache.peek_mut(&did).filter(|st| st.fetching) else {
-            self.reload(did, buffered);
+        let Some(st) = self.cache.peek_mut(&did).filter(|st| {
+            st.fetching && st.space_fetch_token.as_ref().is_some_and(|expected| Arc::ptr_eq(expected, &token))
+        }) else {
+            // A dropped/reloaded repo may already own a different fetch.
             return;
         };
+        let buffered = self.loading.remove(&did).unwrap_or_default();
         st.fetching = false;
+        st.space_fetch_token = None;
         let buffered = match res {
             Ok(f) => {
                 crate::space::repo::install(st.spaces_mut(), f);
@@ -1374,6 +1384,7 @@ impl Worker {
             heap: Default::default(),
             backlinks,
             fetching: false,
+            space_fetch_token: None,
             backfill: false,
             backfill_stats: false,
             inflight: [(applied, None)].into(),
@@ -2051,6 +2062,7 @@ fn finish_load(
         heap: Default::default(),
         backlinks: Default::default(),
         fetching: false,
+        space_fetch_token: None,
         backfill: false,
         backfill_stats: false,
         inflight: Default::default(),
@@ -2464,12 +2476,19 @@ fn process_space(st: &mut RepoState, r: crate::space::repo::SpaceReq, clock_id: 
     use crate::space::repo::{self as sr, SpaceAck, SpaceError, SpaceOp};
     let sr::SpaceReq { did, uri, sid, op, spaces, reply, permit } = r;
     drop(permit);
+    let op = match op {
+        SpaceOp::ChatTicket { work } => {
+            return process_chat_ticket(st, &spaces, &did, &uri, sid, *work, reply, clock_id);
+        }
+        op => op,
+    };
     let status = st.account.status.clone();
     if status.as_deref() == Some("deleted") {
         let _ = reply.send(Err(WriteError::RepoNotFound.into()));
         return Ok(());
     }
     let (muts, on_ack): (Vec<Mutation>, Box<dyn FnOnce() -> SpaceAck + Send>) = match op {
+        SpaceOp::ChatTicket { .. } => unreachable!("handled before ordinary Space operations"),
         SpaceOp::Write { writes } => {
             if let Some(s) = status {
                 let _ = reply.send(Err(WriteError::RepoInactive(s).into()));
@@ -2813,6 +2832,134 @@ fn process_space(st: &mut RepoState, r: crate::space::repo::SpaceReq, clock_id: 
                 }
                 Err(e) => Err(SpaceError::Write(WriteError::Internal(e.to_string()))),
             });
+        })),
+        pending: Some(st.pending.clone()),
+        enqueued: Instant::now(),
+        totals: None,
+    };
+    send_entry(st, entry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_chat_ticket(
+    st: &mut RepoState,
+    spaces: &Arc<crate::space::Spaces>,
+    did: &Arc<str>,
+    uri: &Arc<str>,
+    sid: crate::state::SpaceId,
+    work: crate::xrpc::agent_chat::author_ticket::Work,
+    reply: oneshot::Sender<Result<crate::space::repo::SpaceAck, crate::space::repo::SpaceError>>,
+    clock_id: u64,
+) -> anyhow::Result<()> {
+    use crate::space::repo::{self as sr, SpaceAck, TicketRow};
+    use crate::xrpc::agent_chat::author_ticket::{Action, ChatTicketObservation as Observation, ChatTicketOutcome};
+    use std::sync::atomic::AtomicBool;
+
+    let (identity, action, partition) = work.into_parts();
+    let unresolved = || WriteError::Internal("Chat ticket outcome is unresolved".into()).into();
+    if identity.author != **did || identity.space != **uri || !Arc::ptr_eq(&partition, &st.partition) {
+        let _ = reply.send(Err(unresolved()));
+        return Ok(());
+    }
+    match st.spaces_mut().ticket_row(&identity.key()) {
+        Some(TicketRow::Pending) => {
+            let _ = reply.send(Ok(SpaceAck::ChatTicket(Observation::Pending)));
+            return Ok(());
+        }
+        Some(TicketRow::Known(Some(row))) => {
+            let result = ChatTicketOutcome::decode(row, &identity)
+                .map(|outcome| SpaceAck::ChatTicket(Observation::Terminal(outcome)))
+                .ok_or_else(unresolved);
+            let _ = reply.send(result);
+            return Ok(());
+        }
+        Some(TicketRow::Known(None)) => {}
+        None => {
+            let _ = reply.send(Err(unresolved()));
+            return Ok(());
+        }
+    }
+
+    let applied = Arc::new(AtomicBool::new(false));
+    let (mut muts, on_ack, outcome) = match action {
+        Action::Read => {
+            let _ = reply.send(Ok(SpaceAck::ChatTicket(Observation::Absent)));
+            return Ok(());
+        }
+        Action::Fence => (Vec::new(), None, ChatTicketOutcome::Fenced),
+        Action::Append(write) => {
+            if st.account.status.is_some() || spaces.import_nonce(did, sid).is_some() {
+                let _ = reply.send(Err(unresolved()));
+                return Ok(());
+            }
+            let sr::SpaceWrite::Create { collection, rkey, cid, bytes, blobs } = &write else {
+                let _ = reply.send(Err(unresolved()));
+                return Ok(());
+            };
+            let cid = *cid;
+            if collection != crate::xrpc::agent_chat::credentials::MESSAGE
+                || rkey != &identity.message_id
+                || !blobs.is_empty()
+                || cid.digest != identity.record_digest
+                || cid != Cid::dag_cbor(bytes)
+            {
+                let _ = reply.send(Err(unresolved()));
+                return Ok(());
+            }
+            let path = format!("{collection}/{rkey}");
+            let delivered = spaces.outbox.take_delivered(did);
+            let built = sr::write(
+                st.spaces_mut(),
+                did,
+                sid,
+                uri,
+                vec![write],
+                clock_id,
+                &applied,
+                delivered,
+                spaces.limits.max_records,
+            );
+            match built {
+                Ok(Ok(built)) => {
+                    let outcome = ChatTicketOutcome::Appended { cid, rev: built.rev };
+                    let (muts, on_ack) = built_write_ack(st, spaces, did, uri, sid, built, applied.clone());
+                    (muts, Some(on_ack), outcome)
+                }
+                Err(sr::SpaceError::RecordAlreadyExists(_)) => {
+                    let Some(existing) =
+                        st.spaces_mut().repos.get(&sid).and_then(|head| head.applied_record_cid(&path))
+                    else {
+                        let _ = reply.send(Err(unresolved()));
+                        return Ok(());
+                    };
+                    let outcome =
+                        if cid == existing { ChatTicketOutcome::Existing { cid } } else { ChatTicketOutcome::Conflict };
+                    (Vec::new(), None, outcome)
+                }
+                _ => {
+                    let _ = reply.send(Err(unresolved()));
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let mutation = outcome.mutation(&identity);
+    st.spaces_mut().stage_ticket(&mutation, applied.clone());
+    muts.push(mutation);
+    let entry = LogEntry {
+        shard: st.partition.id,
+        frames: Vec::new(),
+        muts,
+        ack: Some(Box::new(move |result| {
+            let result = result.map_err(|_| unresolved()).map(|()| {
+                if let Some(on_ack) = on_ack {
+                    on_ack();
+                } else {
+                    applied.store(true, Ordering::Release);
+                }
+                SpaceAck::ChatTicket(Observation::Terminal(outcome))
+            });
+            let _ = reply.send(result);
         })),
         pending: Some(st.pending.clone()),
         enqueued: Instant::now(),
@@ -4272,6 +4419,141 @@ mod tests {
             reply,
         };
         (WorkerMsg::CreateRepo(req), rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_ticket_append_and_fence_share_author_worker_order() {
+        use crate::space::repo::{SpaceAck, SpaceError, SpaceOp, SpaceReq};
+        use crate::xrpc::agent_chat::author_ticket::{
+            canonical_record_digest, AuthorizationSource, ChatTicketIdentity, ChatTicketObservation as Observation,
+            ChatTicketOutcome as Outcome, Work,
+        };
+
+        let (part, mut intake) = test_partition().await;
+        let author: Arc<str> = "did:plc:ticketauthor".into();
+        let route = part.clone();
+        let workers = spawn(1, 100, Arc::new(move |_| Some(route.clone())), tokio::runtime::Handle::current());
+        let worker = &workers.senders[0];
+        let (create, created) = create_req(&author).await;
+        worker.send(create).unwrap();
+        apply(&part.db, intake.recv().await.unwrap()).await;
+        created.await.unwrap().unwrap();
+
+        let spaces = Arc::new(crate::space::Spaces::new(Default::default()));
+        let text = "a disposable message";
+        let identity = |id: &str, message_id: &str| ChatTicketIdentity {
+            id: id.repeat(32),
+            owner: "did:plc:ticketowner".into(),
+            grant_owner: author.to_string(),
+            source: AuthorizationSource::BrowserOwner,
+            issuer: "https://chat.example.invalid".into(),
+            resource: "https://chat.example.invalid/mcp/v1".into(),
+            client: "test-client".into(),
+            grant: "test-grant".into(),
+            generation: [1; 32],
+            author: author.to_string(),
+            space: "at:space/did:plc:ticketowner/com.example.mcpchat/room".into(),
+            room_id: "fixtureconfiguredroom".into(),
+            message_id: message_id.into(),
+            record_digest: canonical_record_digest(message_id, text).map_err(|error| error.error).unwrap(),
+        };
+        let first = identity("a", "first");
+        let second = identity("b", "second");
+        let sid = state::space_id(&first.space);
+        let submit = |worker: &Sender<WorkerMsg>, identity: &ChatTicketIdentity, message, fence| {
+            let (reply, rx) = oneshot::channel();
+            worker
+                .send(WorkerMsg::Space(SpaceReq {
+                    did: author.clone(),
+                    uri: identity.space.as_str().into(),
+                    sid,
+                    op: SpaceOp::ChatTicket {
+                        work: Box::new(Work::fixture(identity.clone(), part.clone(), message, fence)),
+                    },
+                    spaces: spaces.clone(),
+                    reply,
+                    permit: None,
+                }))
+                .unwrap();
+            rx
+        };
+        let observation = async |rx: oneshot::Receiver<Result<SpaceAck, SpaceError>>| match rx.await.unwrap().unwrap() {
+            SpaceAck::ChatTicket(value) => value,
+            _ => panic!("expected ticket observation"),
+        };
+
+        assert_eq!(observation(submit(worker, &first, None, false)).await, Observation::Absent);
+        let append = submit(worker, &first, Some(text), false);
+        let entry = intake.recv().await.unwrap();
+        let first_record = state::space_record_key(&author, &sid, "com.example.mcpchat.message/first");
+        assert_eq!(entry.muts.iter().filter(|mutation| mutation.key.as_ref() == first.key()).count(), 1);
+        assert_eq!(entry.muts.iter().filter(|mutation| mutation.key.as_ref() == first_record).count(), 1);
+        assert!(part.db.get(first.key()).await.unwrap().is_none());
+        assert!(part.db.get(&first_record).await.unwrap().is_none());
+        assert_eq!(observation(submit(worker, &first, None, true)).await, Observation::Pending);
+        assert!(intake.try_recv().is_err());
+        // Losing the response does not release the author-worker ordering.
+        drop(append);
+        let append_mutations = entry.muts.clone();
+        apply(&part.db, entry).await;
+        let first_result = observation(submit(worker, &first, None, true)).await;
+        assert!(
+            matches!(first_result, Observation::Terminal(Outcome::Appended { cid, .. }) if cid.digest == first.record_digest)
+        );
+        assert!(part.db.get(&first_record).await.unwrap().is_some());
+
+        let fence = submit(worker, &second, None, true);
+        let entry = intake.recv().await.unwrap();
+        assert_eq!(entry.muts.len(), 1);
+        assert_eq!(entry.muts[0].key.as_ref(), second.key());
+        assert_eq!(observation(submit(worker, &second, Some(text), false)).await, Observation::Pending);
+        let fence_mutations = entry.muts.clone();
+        apply(&part.db, entry).await;
+        assert_eq!(observation(fence).await, Observation::Terminal(Outcome::Fenced));
+        assert_eq!(
+            observation(submit(worker, &second, Some(text), false)).await,
+            Observation::Terminal(Outcome::Fenced)
+        );
+        assert!(part
+            .db
+            .get(state::space_record_key(&author, &sid, "com.example.mcpchat.message/second"))
+            .await
+            .unwrap()
+            .is_none());
+
+        // A cold worker has no overlay. The exact terminal row gives the
+        // same result; a different identity cannot reuse the ticket.
+        let route = part.clone();
+        let cold = spawn(1, 100, Arc::new(move |_| Some(route.clone())), tokio::runtime::Handle::current());
+        let worker = &cold.senders[0];
+        assert_eq!(observation(submit(worker, &first, Some(text), false)).await, first_result);
+        assert_eq!(observation(submit(worker, &second, None, false)).await, Observation::Terminal(Outcome::Fenced));
+        let mut mismatch = first.clone();
+        mismatch.generation[0] ^= 1;
+        assert!(submit(worker, &mismatch, None, true).await.unwrap().is_err());
+        assert!(intake.try_recv().is_err());
+
+        // Replay the exact emitted mutation vectors from a retained
+        // segment, without the original worker callbacks or overlays.
+        use object_store::ObjectStoreExt;
+        use vlsync_firehose::log::segment_path;
+        use vlsync_store::{segment::SegmentBuilder, store::Store};
+        let store = Store::memory(None);
+        let mut builder = SegmentBuilder::new();
+        builder.push(1, part.id, part.epoch, |_| {}, &append_mutations);
+        builder.push(2, part.id, part.epoch, |_| {}, &fence_mutations);
+        let log_id = "chat-ticket-replay";
+        let mut segment = builder.header(log_id, 0);
+        segment.extend_from_slice(&builder.body);
+        store.raw.put(&segment_path(&store, log_id, 0), segment.into()).await.unwrap();
+        let recovered = crate::partition::open_db(&store, part.id, None).await.unwrap();
+        let history = [crate::nodelog::Span { log_id: log_id.into(), epoch: part.epoch, start: 0, end: Some(1) }];
+        assert_eq!(crate::nodelog::replay_shard(&store, part.id, &recovered, &history).await.unwrap(), 1);
+        for ticket in [&first, &second] {
+            assert_eq!(recovered.get(ticket.key()).await.unwrap(), part.db.get(ticket.key()).await.unwrap());
+        }
+        assert_eq!(recovered.get(&first_record).await.unwrap(), part.db.get(&first_record).await.unwrap());
+        recovered.close().await.unwrap();
     }
 
     /// A repo that is only in durable state (created, then evicted: here a

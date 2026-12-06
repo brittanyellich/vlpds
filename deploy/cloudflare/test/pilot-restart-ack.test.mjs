@@ -9,8 +9,8 @@ const json=(value,status=200)=>new Response(JSON.stringify(value),{status,header
 // Execute the actual handler; only the platform base, container and storage are
 // synthetic. This proves the ACK contract, not Cloudflare reset scheduling.
 let source=await readFile(new URL('../src/index.ts',import.meta.url),'utf8');
-source=source.replace('import { DurableObject } from "cloudflare:workers";',
- 'class DurableObject { constructor(ctx,env){this.ctx=ctx;this.env=env;} }')
+source=source.replace('import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";',
+ 'class DurableObject { constructor(ctx,env){this.ctx=ctx;this.env=env;} } class WorkerEntrypoint extends DurableObject {}')
  .replaceAll(/from "\.\/(.*?)"/g,(_,path)=>`from "${new URL('../src/'+path,import.meta.url).href}"`);
 const {Pds}=await import('data:text/javascript;base64,'+Buffer.from(stripTypeScriptTypes(source,{mode:'strip'})).toString('base64'));
 

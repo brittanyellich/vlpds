@@ -30,7 +30,8 @@ const config :Workerd.Config = (
     compatibilityDate = "2026-11-17",
     compatibilityFlags = ["global_fetch_strictly_public"],
     modules = [(name = "worker.mjs", esModule = embed "worker.mjs"),
-               (name = "provider.mjs", esModule = embed "provider.mjs")],
+               (name = "provider.mjs", esModule = embed "provider.mjs"),
+               (name = "setup-policy.mjs", esModule = embed "setup-policy.mjs")],
     durableObjectNamespaces = [(className = "PreviewIssuerStorage", uniqueKey = "exp711-preview-issuer")],
     durableObjectStorage = (localDisk = "issuer-disk"),
     bindings = [(name = "PREVIEW_MODE", text = ${literal(signer ? "isolated" : "fixture")}),
@@ -63,6 +64,7 @@ export async function packagePreview({ directory, provider, ...inputs }) {
   await writeFile(path, config, { mode: 0o600, flag: "wx" });
   await mkdir(storage, { mode: 0o700 });
   await copyFile(new URL("./worker.mjs", import.meta.url), join(directory, "worker.mjs"), constants.COPYFILE_EXCL);
+  await copyFile(new URL("./setup-policy.mjs", import.meta.url), join(directory, "setup-policy.mjs"), constants.COPYFILE_EXCL);
   await copyFile(provider, join(directory, "provider.mjs"), constants.COPYFILE_EXCL);
   return path;
 }

@@ -144,6 +144,12 @@ impl<'a> Rotation<'a> {
         if grant.issuer != blocked.grant.issuer || grant.id == blocked.grant.id {
             return Ok(None);
         }
+        super::write_ordering::OwnerJournal::close_browser_enrollment(
+            self.app,
+            self.owner,
+            &crate::oauth::store::session_key(&blocked.grant.id),
+        )
+        .await?;
         let cleanup = self.retirement_row(&blocked.claim);
         let retirement = Retirement { owner: self.owner.into(), grant: blocked.grant };
         let retired = Bytes::from(serde_json::to_vec(&retirement).map_err(XrpcError::from_err)?);

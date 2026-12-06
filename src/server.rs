@@ -772,7 +772,7 @@ const PEER_ONLY_HEADERS: [&str; 5] = [
 pub fn public_router(app: &Arc<xrpc::App>) -> axum::Router {
     let router = router(app);
     let router = match &app.config.agent_dispatch {
-        Some(mount) => router.merge(xrpc::with_http_layers(mount.routes(app.clone()), app)),
+        Some(mount) => router.merge(mount.routes(app.clone())),
         None => router,
     };
     let router = match &app.config.agent_discovery {

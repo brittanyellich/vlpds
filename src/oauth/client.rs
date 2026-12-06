@@ -582,6 +582,7 @@ pub struct PreviewClient {
     scopes: String,
     origin: String,
     draft_rooms: bool,
+    draft_room_participants: Option<(String, Vec<String>)>,
 }
 
 impl PreviewClient {
@@ -601,6 +602,7 @@ impl PreviewClient {
             scopes,
             origin: origin.into(),
             draft_rooms: false,
+            draft_room_participants: None,
         };
         parse_client_id(&client.id, true).map_err(|_| anyhow::anyhow!("Invalid preview OAuth client ID"))?;
         validate_metadata(&client.id, client.registration(), false, true)
@@ -611,6 +613,23 @@ impl PreviewClient {
     pub fn with_draft_rooms(mut self) -> Self {
         self.draft_rooms = true;
         self
+    }
+
+    pub fn with_draft_room_participants(mut self, owner: String, agents: Vec<String>) -> Self {
+        self.draft_room_participants = Some((owner, agents));
+        self
+    }
+
+    pub(crate) fn allows_draft_room(&self, owner: &str, agents: &[String]) -> bool {
+        self.draft_room_participants.as_ref().is_none_or(|(allowed_owner, allowed_agents)| {
+            owner == allowed_owner
+                && agents.len() == allowed_agents.len()
+                && allowed_agents.iter().all(|agent| agents.contains(agent))
+        })
+    }
+
+    pub(crate) fn allows_draft_room_owner(&self, owner: &str) -> bool {
+        self.draft_room_participants.as_ref().is_none_or(|(allowed_owner, _)| owner == allowed_owner)
     }
 
     pub(crate) fn draft_rooms_enabled(&self) -> bool {
@@ -1115,6 +1134,19 @@ mod tests {
             assert_eq!(client.default_redirect_uri(), Some(format!("{origin}{FIRST_PARTY_ACCOUNT_CALLBACK}").as_str()),);
             assert!(!client.allows_redirect_uri(&redirect));
         }
+    }
+
+    #[test]
+    fn draft_room_pilot_requires_the_owner_and_both_agents() {
+        let origin = "https://pds.example";
+        let client = PreviewClient::new(origin, &format!("{origin}{PREVIEW_CALLBACK}"), "atproto".into())
+            .unwrap()
+            .with_draft_room_participants("owner".into(), vec!["otto".into(), "ada".into()]);
+        assert!(client.allows_draft_room("owner", &["ada".into(), "otto".into()]));
+        assert!(!client.allows_draft_room("outsider", &["ada".into(), "otto".into()]));
+        assert!(!client.allows_draft_room("owner", &["ada".into()]));
+        assert!(!client.allows_draft_room("owner", &["ada".into(), "outsider".into()]));
+        assert!(!client.allows_draft_room_owner("otto"));
     }
 
     #[test]

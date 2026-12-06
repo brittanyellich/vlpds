@@ -1,5 +1,7 @@
 import { AuthorizationError, OAuthAuthorizationServer, OAuthResourceServer } from "./provider.mjs";
 
+import { hasSetupScope, isSetupCall, setupHandshake, setupScope } from "./setup-policy.mjs";
+
 import { DurableObject } from "cloudflare:workers";
 
 // The loopback package gives each preview its own disposable issuer database.
@@ -71,9 +73,21 @@ export class PreviewIssuerStorage extends DurableObject {
         return;
       }
       await this.schedule(Date.now() + 1000);
+      const pending = revocationPrefix + key;
+      if (facts.purpose === "setup") {
+        await storage.transaction(async (tx) => {
+          await tx.put(pending, facts);
+          await tx.delete(key);
+        });
+        return;
+      }
+      // A successful issuer response must follow durable Chat closure.
+      // Keep an exact retry record if the private hop is unavailable.
+      await storage.put(pending, { ...facts, deleteAfterClosure: true });
+      if (!await this.deliverRevocation(facts)) throw new Error("Chat grant revocation is pending");
       await storage.transaction(async (tx) => {
-        await tx.put(revocationPrefix + key, facts);
         await tx.delete(key);
+        await tx.delete(pending);
       });
     });
   }
@@ -83,17 +97,29 @@ export class PreviewIssuerStorage extends DurableObject {
     if (alarm === null || alarm > when) await this.ctx.storage.setAlarm(when);
   }
 
+  async deliverRevocation(evidence) {
+    const { deleteAfterClosure: _, ...facts } = evidence;
+    const result = await this.env.SPACES.fetch(new URL("/internal/agent-grant-recovery", this.env.SPACES_URL), {
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(3000),
+      headers: { Authorization: `Bearer ${this.env.BRIDGE_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify(facts.purpose === "setup"
+        ? { operation: "setup-issuer-revoked", owner: facts.owner, clientId: facts.clientId,
+            correlation: facts.correlation, grantId: facts.grantId }
+        : { operation: "issuer-revoked", ...facts }),
+    });
+    return result.status === 204;
+  }
+
   async flushRevocations() {
     const storage = this.ctx.storage;
     const rows = await storage.list({ prefix: revocationPrefix, limit: 16 });
     for (const [key, evidence] of rows) {
       try {
-        const result = await this.env.SPACES.fetch(new URL("/internal/agent-grant-recovery", this.env.SPACES_URL), {
-          method: "POST", redirect: "manual", signal: AbortSignal.timeout(3000),
-          headers: { Authorization: `Bearer ${this.env.BRIDGE_TOKEN}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ operation: "issuer-revoked", ...evidence }),
+        if (!await this.deliverRevocation(evidence)) continue;
+        await storage.transaction(async (tx) => {
+          if (evidence.deleteAfterClosure) await tx.delete(key.slice(revocationPrefix.length));
+          await tx.delete(key);
         });
-        if (result.status === 204) await storage.delete(key);
       } catch {
         // Keep authoritative issuer evidence for the next attempt.
       }
@@ -208,6 +234,12 @@ const revocationPrefix = "exp711:revocation:";
 function revocationEvidence(key, grant, expectedResource, bindings) {
   const { id, userId, clientId, metadata, resource } = grant;
   if (resource !== expectedResource || key !== `grant:${userId}:${id}` || !metadata) return null;
+  if (metadata.purpose === "setup") {
+    if (!hasSetupScope(grant.scope ?? []) || typeof metadata.ownerDid !== "string" ||
+        base64url(encoder.encode(metadata.ownerDid)) !== userId ||
+        metadata.clientId !== clientId || !metadata.correlation) return null;
+    return { purpose: "setup", owner: metadata.ownerDid, clientId, correlation: metadata.correlation, grantId: id };
+  }
   const owner = metadata.ownerDid ?? JSON.parse(bindings)[userId]?.ownerDid;
   if (typeof owner !== "string" || base64url(encoder.encode(owner)) !== userId ||
       metadata.clientId !== clientId || !metadata.approval || !metadata.correlation) return null;
@@ -218,13 +250,14 @@ const encoder = new TextEncoder();
 const base64url = (bytes) => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
-async function signDispatch(signer, issuer, resource, owner, grant, body) {
+async function signDispatch(signer, issuer, resource, owner, grant, body, setup, clientId) {
   const key = await crypto.subtle.importKey("jwk", signer.jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
   const now = Math.floor(Date.now() / 1000);
   const claims = {
     iss: signer.iss, aud: signer.aud, lxm: signer.method,
     iat: now, exp: now + 25, jti: hex(crypto.getRandomValues(new Uint8Array(16))),
-    issuer, resource, owner, grant,
+    issuer, resource, owner, grant, client: clientId,
+    ...(setup && { correlation: setup.correlation, purpose: "setup" }),
     body_sha256: hex(new Uint8Array(await crypto.subtle.digest("SHA-256", body))),
   };
   const header = base64url(encoder.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
@@ -244,18 +277,18 @@ function isHttpsOrigin(value) {
 }
 
 export default {
-  async fetch(request, { ORIGIN: origin, SPACES, SPACES_URL, BINDINGS, BRIDGE_TOKEN, SIGNER, ISSUER_STORAGE, OWNER_PDS, OWNER_PDS_ORIGIN, PREVIEW_MODE, FIXTURE_TESTS, ENROLLMENT_RELAY, ATPROTO_SIGN_IN, MCP_RESOURCE_PATH }, ctx) {
+  async fetch(request, { ORIGIN: origin, SPACES, SPACES_URL, BINDINGS, BRIDGE_TOKEN, SIGNER, ISSUER_STORAGE, OWNER_PDS, OWNER_PDS_ORIGIN, PREVIEW_MODE, FIXTURE_TESTS, ENROLLMENT_RELAY, ATPROTO_SIGN_IN, MCP_RESOURCE_PATH, MCP_SETUP }, ctx) {
     const url = new URL(request.url);
     const isolated = PREVIEW_MODE === "isolated";
     const fixture = FIXTURE_TESTS === "true" && url.hostname === "127.0.0.1";
+    const enrollmentRelay = isolated && ENROLLMENT_RELAY === "true";
+    const nativeSignIn = enrollmentRelay && ATPROTO_SIGN_IN === "true";
     if ((!isolated && !fixture) || (isolated && (
-      !BRIDGE_TOKEN || !SIGNER || !OWNER_PDS || !OWNER_PDS_ORIGIN || !SPACES || !SPACES_URL || !BINDINGS
+      !BRIDGE_TOKEN || !SIGNER || (!nativeSignIn && !OWNER_PDS) || !OWNER_PDS_ORIGIN || !SPACES || !SPACES_URL || !BINDINGS
       || !isHttpsOrigin(origin)
     ))) return new Response(null, { status: 503 });
     const management = url.pathname === "/grants";
     const browserApproval = BRIDGE_TOKEN && url.pathname === "/authorize" && request.method === "POST";
-    const enrollmentRelay = isolated && ENROLLMENT_RELAY === "true";
-    const nativeSignIn = enrollmentRelay && ATPROTO_SIGN_IN === "true";
     const callback = enrollmentRelay && url.pathname === "/spaces-callback";
     const ownerForm = browserApproval || (management && request.method === "POST");
     const expectedOrigin = callback ? OWNER_PDS_ORIGIN : ownerForm ? origin : null;
@@ -266,19 +299,22 @@ export default {
     const resourcePath = MCP_RESOURCE_PATH ?? "/mcp";
     const versioned = resourcePath === "/mcp/v1";
     const productionIssuer = origin === "https://chat.crate.social";
+    const hostedPreviewIssuer = isolated && !fixture && origin === "https://mcp-preview.crate.social"
+      && OWNER_PDS_ORIGIN === "https://pds-mcp-preview.crate.social";
     const loopbackIssuer = isolated && url.hostname === "127.0.0.1" && url.port !== "";
     if ((resourcePath !== "/mcp" && !versioned) ||
-        (versioned && !productionIssuer && !loopbackIssuer) ||
-        (productionIssuer && (!versioned || !isolated || fixture))) {
+        (versioned && !productionIssuer && !loopbackIssuer && !hostedPreviewIssuer) ||
+        (productionIssuer && (!versioned || !nativeSignIn || fixture || OWNER_PDS_ORIGIN !== "https://pds.crate.social"))) {
       return new Response(null, { status: 503 });
     }
+    const setupEnabled = MCP_SETUP === "true" && versioned && nativeSignIn && (hostedPreviewIssuer || loopbackIssuer);
     const mcp = origin + resourcePath;
     const other = origin + "/other";
     const issuer = new OAuthAuthorizationServer({
       issuer: origin,
       resources: fixture ? [mcp, other] : [mcp],
       clientRegistrationEndpoint: "/register",
-      scopesSupported: [scope, "offline_access"],
+      scopesSupported: [scope, ...(setupEnabled ? [setupScope] : []), "offline_access"],
     });
     const suffix = versioned ? "-v1" : "";
     const store = browserState(ISSUER_STORAGE.getByName("preview-browser" + suffix), BRIDGE_TOKEN, origin);
@@ -301,25 +337,30 @@ export default {
     const authorizeRedirect = (target) => new Response(null, { status: 303, headers: {
       Location: target, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
     } });
-    function grantPage(content, allowIssuer = false) {
+    function grantPage(content, allowIssuer = false, status = 200, callbackOrigin) {
+      const formDestinations = [allowIssuer ? OWNER_PDS_ORIGIN : null, callbackOrigin].filter(Boolean).join(" ");
       return new Response(`<!doctype html><meta charset="utf-8"><title>Manage preview grants</title>
-        <h1>Manage preview grants</h1>${content}`, { headers: {
+        <h1>Manage preview grants</h1>${content}`, { status, headers: {
         "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
-        "Content-Security-Policy": `default-src 'none'; form-action 'self'${allowIssuer ? " " + OWNER_PDS_ORIGIN : ""}; frame-ancestors 'none'; base-uri 'none'`,
+        "Content-Security-Policy": `default-src 'none'; form-action 'self'${formDestinations ? " " + formDestinations : ""}; frame-ancestors 'none'; base-uri 'none'`,
         "Referrer-Policy": "origin",
       } });
     }
-    async function ownedGrant(ownerSession, userId, grant) {
+    async function ownedGrant(ownerSession, userId, grant, setup) {
       if (grant.userId !== userId) return null;
       const evidence = revocationEvidence(`grant:${userId}:${grant.id}`, grant, mcp, BINDINGS);
-      if (!evidence) return null;
-      const result = await recordGrant("inspect-grant", ownerSession, evidence);
-      if (result.status === 404) return null;
+      if (!evidence || (evidence.purpose === "setup") !== setup) return null;
+      const facts = setup ? { clientId: evidence.clientId, grantId: evidence.grantId, correlation: evidence.correlation } : evidence;
+      const result = await recordGrant(setup ? "setup-inspect" : "inspect-grant", ownerSession, facts);
+      if (result.status === 404) return setup ? { evidence: facts, binding: { cleanupPending: true } } : null;
       if (!result.ok) throw new Error("Preview grant lookup unavailable");
-      return { evidence, binding: await result.json() };
+      const binding = await result.json();
+      if (setup && binding.approved !== true) return null;
+      return { evidence: facts, binding };
     }
-    async function manageGrants(ownerSession, selected) {
-      const identity = await recordGrant("owner", ownerSession);
+    async function manageGrants(ownerSession, selected, setup = false) {
+      if (setup && !setupEnabled) return new Response(null, { status: 404 });
+      const identity = await recordGrant(setup ? "setup-owner" : "owner", ownerSession);
       if (!identity.ok) return new Response(null, { status: 401 });
       const { did } = await identity.json();
       const userId = base64url(encoder.encode(did));
@@ -336,27 +377,36 @@ export default {
         const grant = items.find(({ id }) => id === selected.grantId);
         if (!grant || grant.clientId !== selected.clientId || grant.resource !== mcp ||
             grant.metadata?.correlation !== selected.correlation) return new Response(null, { status: 409 });
-        const current = await ownedGrant(ownerSession, userId, grant);
-        if (!current || current.binding.agent !== selected.agent || current.binding.space !== selected.space) {
+        const current = await ownedGrant(ownerSession, userId, grant, setup);
+        if (!current || (!setup && (current.binding.agent !== selected.agent || current.binding.space !== selected.space))) {
           return new Response(null, { status: 409 });
         }
-        await api.revokeGrant(selected.grantId, userId);
+        if (setup) {
+          const revoked = await recordGrant("setup-revoke", ownerSession, current.evidence);
+          if (revoked.status !== 204) return new Response(null, { status: 409 });
+        }
+        try {
+          await api.revokeGrant(selected.grantId, userId);
+        } catch (error) {
+          if (!setup) throw error;
+          return grantPage('<p>Room proposal access is blocked. Issuer cleanup is pending.</p><a href="/grants">Retry cleanup</a>', false, 503);
+        }
         return grantPage('<p>Grant revoked.</p><a href="/grants">Manage preview grants</a>');
       }
       const rows = (await Promise.all(items.map(async (grant) => {
-        const owned = await ownedGrant(ownerSession, userId, grant);
+        const owned = await ownedGrant(ownerSession, userId, grant, setup);
         if (!owned) return null;
         const client = await api.lookupClient(grant.clientId);
         return { ...owned.evidence, ...owned.binding, name: client?.clientName, createdAt: grant.createdAt };
       }))).filter(Boolean);
       if (!rows.length) return grantPage("<p>No active preview grants.</p>");
       const id = crypto.randomUUID();
-      if (!await store.put("manage", id, { ownerSession, rows })) return new Response(null, { status: 503 });
+      if (!await store.put("manage", id, { ownerSession, rows, setup })) return new Response(null, { status: 503 });
       return grantPage(`<form method="post" action="/grants"><input type="hidden" name="manage" value="${id}">
         <fieldset><legend>Select the exact grant to revoke</legend>${rows.map((row, index) => `<p><label>
         <input type="radio" name="grant" value="${index}" required>
         ${escapeHtml(row.name ?? "OAuth client")} · Client ID <code>${escapeHtml(row.clientId)}</code>
-        · Agent <code>${escapeHtml(row.agent)}</code> · Space <code>${escapeHtml(row.space)}</code>
+        ${setup ? (row.cleanupPending ? "· Room proposal · cleanup pending" : "· Room proposal only") : `· Agent <code>${escapeHtml(row.agent)}</code> · Space <code>${escapeHtml(row.space)}</code>`}
         · Grant ID <code>${escapeHtml(row.grantId)}</code> · ${escapeHtml(new Date(row.createdAt * 1000).toISOString())}
         </label></p>`).join("")}</fieldset><button>Revoke selected grant</button></form>`);
     }
@@ -364,7 +414,7 @@ export default {
       if (!nativeSignIn) return new Response(null, { status: 404 });
       if (request.method === "GET") return grantPage(`<form method="post" action="/grants">
         <label>Owner handle <input name="handle" autocomplete="username" required></label>
-        <button>Sign in</button></form>`, true);
+        <button>Sign in</button>${setupEnabled ? '<button name="setup" value="1">Manage room proposal grants</button>' : ""}</form>`, true);
       if (request.method !== "POST") return new Response(null, { status: 405 });
       if (!request.headers.get("Content-Type")?.startsWith("application/x-www-form-urlencoded")) {
         return new Response(null, { status: 415 });
@@ -374,13 +424,13 @@ export default {
         const pending = await store.take("manage", form.get("manage"));
         const choice = form.get("grant");
         const row = typeof choice === "string" && /^(0|[1-9][0-9]*)$/.test(choice) && pending?.rows[Number(choice)];
-        return row ? manageGrants(pending.ownerSession, row) : new Response(null, { status: 400 });
+        return row ? manageGrants(pending.ownerSession, row, pending.setup) : new Response(null, { status: 400 });
       }
-      return startOwnerLogin(form.get("handle"), { management: true });
+      return startOwnerLogin(form.get("handle"), { management: true, setup: setupEnabled && form.get("setup") === "1" });
     }
     async function startOwnerLogin(handle, next) {
       if (typeof handle !== "string" || !handle || handle.length > 253) return new Response(null, { status: 400 });
-      const started = await recordGrant("login-start", null, { handle });
+      const started = await recordGrant(next.setup ? "setup-login-start" : "login-start", null, { handle });
       if (!started.ok) return new Response(null, { status: 403 });
       const { state, context, authorizationUrl } = await started.json();
       const target = authorizationTarget(authorizationUrl);
@@ -389,6 +439,58 @@ export default {
       }
       if (!await store.put("login", state, { ...next, context })) return new Response(null, { status: 503 });
       return authorizeRedirect(target);
+    }
+    async function setupReview(authorizationUrl, ownerSession) {
+      const auth = await api.parseAuthRequest(new Request(authorizationUrl));
+      if (!setupEnabled || !targetsMcp(auth) || !hasSetupScope(auth.scope)) return new Response(null, { status: 400 });
+      const identity = await recordGrant("setup-owner", ownerSession);
+      if (!identity.ok) return new Response(null, { status: 401 });
+      const { did } = await identity.json();
+      if (typeof did !== "string" || !did.startsWith("did:")) return new Response(null, { status: 403 });
+      const id = crypto.randomUUID();
+      if (!await store.put("consent", id, { authorizationUrl, setup: true, verified: { did, ownerSession } })) {
+        return new Response(null, { status: 503 });
+      }
+      const client = await api.lookupClient(auth.clientId);
+      if (!client) return new Response(null, { status: 400 });
+      const redirect = new URL(auth.redirectUri);
+      const callbackOrigin = ["http:", "https:"].includes(redirect.protocol) ? redirect.origin : undefined;
+      return grantPage(`<p>Allow ${escapeHtml(client.clientName ?? "OAuth client")}
+        (<code>${escapeHtml(auth.clientId)}</code>) to propose a private room for
+        <code>${escapeHtml(did)}</code> at <code>${escapeHtml(mcp)}</code>.
+        You must approve the room separately.</p>
+        <form method="post" action="/authorize"><input type="hidden" name="consent" value="${id}">
+        <button>Approve room proposals</button></form>`, false, 200, callbackOrigin);
+    }
+    async function approveSetup(pending) {
+      const { authorizationUrl, verified: { did, ownerSession } } = pending;
+      const auth = await api.parseAuthRequest(new Request(authorizationUrl));
+      if (!setupEnabled || !targetsMcp(auth) || !hasSetupScope(auth.scope)) return new Response(null, { status: 400 });
+      const identity = await recordGrant("setup-owner", ownerSession);
+      if (!identity.ok || (await identity.json()).did !== did) return new Response(null, { status: 401 });
+      const userId = base64url(encoder.encode(did));
+      const correlation = crypto.randomUUID();
+      const metadata = { purpose: "setup", ownerDid: did, clientId: auth.clientId, correlation };
+      const { redirectTo } = await api.completeAuthorization({
+        request: auth, userId, metadata, props: metadata, scope: auth.scope, revokeExistingGrants: false,
+      });
+      const { items } = await api.listUserGrants(userId);
+      const grant = items.find(item => item.resource === mcp && item.userId === userId &&
+        item.clientId === auth.clientId && hasSetupScope(item.scope ?? []) &&
+        item.metadata?.purpose === "setup" && item.metadata?.correlation === correlation);
+      if (!grant) return new Response(null, { status: 503 });
+      const evidence = { clientId: auth.clientId, grantId: grant.id, correlation };
+      try {
+        const approved = await recordGrant("setup-approve", ownerSession, evidence);
+        if (approved.status !== 204) throw new Error("Setup approval refused");
+      } catch {
+        // Never release the code after an unconfirmed write. Attempt both
+        // cleanups even if either endpoint is unavailable.
+        await recordGrant("setup-revoke", ownerSession, evidence).catch(() => {});
+        await api.revokeGrant(grant.id, userId).catch(() => {});
+        return new Response(null, { status: 503 });
+      }
+      return Response.redirect(redirectTo, 303);
     }
     async function ownerReview(authorizationUrl, ownerSession) {
       const identity = await recordGrant("owner", ownerSession);
@@ -425,7 +527,9 @@ export default {
         const { session } = await finished.json();
         if (typeof session !== "string" || !session) return new Response(null, { status: 403 });
         const ownerSession = `Preview ${session}`;
-        return pending.management ? manageGrants(ownerSession) : ownerReview(pending.authorizationUrl, ownerSession);
+        if (pending.management) return manageGrants(ownerSession, undefined, pending.setup);
+        if (pending.setup) return setupReview(pending.authorizationUrl, ownerSession);
+        return ownerReview(pending.authorizationUrl, ownerSession);
       }
       const pending = await store.take("enrollment", state);
       if (!pending) return new Response(null, { status: 400 });
@@ -450,6 +554,9 @@ export default {
             throw error;
           }
           if (!fixture && !targetsMcp(auth)) return new Response(null, { status: 400 });
+          if (auth.scope.includes(setupScope) && (!setupEnabled || !hasSetupScope(auth.scope))) {
+            return new Response(null, { status: 400 });
+          }
           return consentPage(store, request.url, auth, undefined, nativeSignIn ? new URL(OWNER_PDS_ORIGIN).origin : undefined, nativeSignIn);
         }
         if (!browserApproval) return new Response(null, { status: 405 });
@@ -461,6 +568,12 @@ export default {
         const pending = await store.take("consent", id);
         if (!pending) return new Response(null, { status: 400 });
         authorizationRequest = new Request(pending.authorizationUrl);
+        const auth = await api.parseAuthRequest(authorizationRequest);
+        if (pending.setup) return approveSetup(pending);
+        if (auth.scope.includes(setupScope)) {
+          if (!setupEnabled || !targetsMcp(auth) || !hasSetupScope(auth.scope)) return new Response(null, { status: 400 });
+          return startOwnerLogin(form.get("handle"), { setup: true, authorizationUrl: pending.authorizationUrl });
+        }
         if (pending.verified) {
           ownerSession = pending.verified.ownerSession;
           approvedBinding = pending.verified;
@@ -590,11 +703,13 @@ export default {
     if (url.pathname === resourcePath || url.pathname === "/.well-known/oauth-protected-resource" + resourcePath) {
       const endpoint = new OAuthResourceServer({
         resourceMetadata: { resource: mcp, authorization_servers: [origin] },
-        requiredScopes: [scope],
+        requiredScopes: setupEnabled ? [] : [scope],
         validateToken: () => (audience, token) => issuer.validateToken(audience, token, env),
         handler: {
           async fetch(request, _env, authenticated) {
-            if (!authenticated.auth.scope.includes(scope)) return new Response(null, { status: 403 });
+            const setup = setupEnabled && hasSetupScope(authenticated.auth.scope);
+            const chat = authenticated.auth.scope.includes(scope) && !authenticated.auth.scope.includes(setupScope);
+            if (!setup && !chat) return new Response(null, { status: 403 });
             const headers = new Headers();
             let body = request.body;
             let target = SPACES_URL;
@@ -612,7 +727,19 @@ export default {
               }
               body = await request.arrayBuffer();
               if (body.byteLength > 64 * 1024) return new Response(null, { status: 413 });
-              const assertion = await signDispatch(signer, origin, mcp, ownerDid, verified.grantId, body);
+              let purpose;
+              if (setup) {
+                const props = verified.grant.props;
+                if (!hasSetupScope(verified.grant.scope) || props?.purpose !== "setup" ||
+                    props.ownerDid !== ownerDid || props.clientId !== verified.grant.clientId ||
+                    typeof props.correlation !== "string") return new Response(null, { status: 403 });
+                const handshake = setupHandshake(body);
+                if (handshake) return handshake;
+                if (!isSetupCall(body)) return new Response(null, { status: 403 });
+                signer.method = "vlpds.agent.setupDispatch";
+                purpose = { clientId: verified.grant.clientId, correlation: props.correlation };
+              }
+              const assertion = await signDispatch(signer, origin, mcp, ownerDid, verified.grantId, body, purpose, verified.grant.clientId);
               headers.set("Authorization", `Bearer ${assertion}`);
               target = new URL("/xrpc/" + signer.method, SPACES_URL);
             } else {

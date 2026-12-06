@@ -32,6 +32,7 @@ pub struct Room {
     owner: String,
     humans: Vec<String>,
     agents: Vec<(String, String)>,
+    history_agents: Vec<String>,
 }
 
 impl Room {
@@ -52,7 +53,16 @@ impl Room {
                 && agents.iter().all(|(did, _)| vlatproto::syntax::valid_did(did) && !humans.contains(did)),
             "Expected separate browser and MCP agent author DIDs"
         );
-        Ok(Self { id: id.into(), title: title.into(), space: space.uri, owner: space.authority, humans, agents })
+        let history_agents = agents.iter().map(|(agent, _)| agent.clone()).collect();
+        Ok(Self {
+            id: id.into(),
+            title: title.into(),
+            space: space.uri,
+            owner: space.authority,
+            humans,
+            agents,
+            history_agents,
+        })
     }
 
     fn binding(&self, did: &str) -> Binding {
@@ -103,7 +113,7 @@ impl Mount {
         self
     }
 
-    pub(in crate::xrpc) async fn current_humans(
+    pub(in crate::xrpc) async fn room_history_repositories(
         &self,
         app: &App,
         space: &str,
@@ -136,13 +146,7 @@ impl Mount {
         {
             return Vec::new();
         }
-        let mut humans = Vec::new();
-        for human in &room.humans {
-            if room.allows(app, human).await {
-                humans.push(human.clone());
-            }
-        }
-        humans
+        self.repositories(app, &room).await
     }
 
     async fn setup_room(&self, app: &App, owner: &str, id: &str, draft: &SetupDraft) -> XResult<Room> {
@@ -155,6 +159,7 @@ impl Mount {
             owner: owner.into(),
             humans: vec![owner.into()],
             agents: Vec::new(),
+            history_agents: draft.agents.clone(),
         };
         let template = Grant { issuer: &self.issuer, resource: &self.resource, owner, id: "" };
         for id in crate::xrpc::agent_grant_recovery::participant_grants(app, template, &binding).await? {
@@ -225,12 +230,8 @@ impl Mount {
                 repos.push(human.clone());
             }
         }
-        for (agent, id) in &room.agents {
-            let grant = Grant { issuer: &self.issuer, resource: &self.resource, owner: &room.owner, id };
-            if resolve_mode(app, grant, true)
-                .await
-                .is_some_and(|binding| binding.space == room.space && binding.agent == *agent)
-            {
+        for agent in &room.history_agents {
+            if verify_participant(app, &room.owner, &room.binding(agent)).await.is_ok() {
                 repos.push(agent.clone());
             }
         }
@@ -275,7 +276,16 @@ async fn list_rooms(
     Extension(mount): Extension<Mount>,
     Auth(creds): Auth,
 ) -> XResult<Json<Value>> {
-    let did = active_owner(&app, &creds).await?;
+    let room_list_scope = format!("rpc:vlpds.groupChat.listRooms?aud={}%23group_chat", app.config.service_did);
+    let (did, read_only) = match &creds {
+        Credentials::OAuth { did, scopes, .. } if scopes.has(&room_list_scope) => {
+            if internal::account_anywhere(&app, did).await?.status.is_some() {
+                return Err(unavailable());
+            }
+            (did.clone(), true)
+        }
+        _ => (active_owner(&app, &creds).await?, false),
+    };
     let mut rooms = Vec::new();
     for room in mount.rooms.iter() {
         if room.allows(&app, &did).await {
@@ -295,6 +305,9 @@ async fn list_rooms(
                         .push(json!({"id": room.id, "title": room.title}));
                     continue;
                 }
+            }
+            if read_only {
+                continue;
             }
             let space = setup_space(&did, &operation)?;
             let ready = space_policy::live_space(&app, &space).await.ok().filter(|row| is_setup_policy(&row.policy));
@@ -327,8 +340,10 @@ async fn list_rooms(
                 }),
             );
         }
-        result["setupDrafts"] = json!(summaries);
-        result["mcpResource"] = json!(mount.resource);
+        if !read_only {
+            result["setupDrafts"] = json!(summaries);
+            result["mcpResource"] = json!(mount.resource);
+        }
     }
     Ok(Json(result))
 }
@@ -344,6 +359,9 @@ fn setup_space(owner: &str, operation: &str) -> XResult<Space> {
 }
 
 async fn verify_setup_agents(app: &App, owner: &str, draft: &SetupDraft) -> XResult<()> {
+    if app.config.preview_oauth_client.as_ref().is_some_and(|client| !client.allows_draft_room(owner, &draft.agents)) {
+        return Err(unavailable());
+    }
     use crate::xrpc::agent_binding;
     for agent in &draft.agents {
         if !internal::account_anywhere(app, agent).await.is_ok_and(|account| account.status.is_none())
@@ -369,7 +387,7 @@ struct SetupDraft {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SetupInput {
+pub(crate) struct SetupInput {
     operation_id: String,
     title: String,
     agents: Vec<String>,
@@ -377,10 +395,21 @@ struct SetupInput {
 
 type SetupDrafts = BTreeMap<String, SetupDraft>;
 
-async fn setup_drafts(app: &App, did: &str) -> XResult<(Option<bytes::Bytes>, SetupDrafts)> {
+async fn load_setup_drafts(app: &App, did: &str) -> XResult<(Option<bytes::Bytes>, SetupDrafts)> {
+    if app.config.preview_oauth_client.as_ref().is_some_and(|client| !client.allows_draft_room_owner(did)) {
+        return Err(unavailable());
+    }
     let raw = app.get_private(did, SETUP_ROW).await?;
     let drafts = raw.as_deref().map(serde_json::from_slice).transpose().map_err(XrpcError::from_err)?;
     Ok((raw, drafts.unwrap_or_default()))
+}
+
+async fn setup_drafts(app: &App, did: &str) -> XResult<(Option<bytes::Bytes>, SetupDrafts)> {
+    let (raw, mut drafts) = load_setup_drafts(app, did).await?;
+    if let Some(client) = &app.config.preview_oauth_client {
+        drafts.retain(|_, draft| client.allows_draft_room(did, &draft.agents));
+    }
+    Ok((raw, drafts))
 }
 
 async fn prepare_room(
@@ -404,6 +433,17 @@ async fn prepare_room(
 }
 
 async fn save_room_draft(app: &App, owner: &str, input: SetupInput) -> XResult<Value> {
+    save_room_draft_checked(app, owner, input, None).await
+}
+
+/// Compare a previously authorized setup grant in the same CAS as the draft.
+/// A replay also compares both rows under the CAS lock before returning.
+pub(crate) async fn save_room_draft_checked(
+    app: &App,
+    owner: &str,
+    input: SetupInput,
+    grant: Option<(&str, &bytes::Bytes)>,
+) -> XResult<Value> {
     use crate::xrpc::cas::{Cond, Op};
 
     let title = input.title.trim();
@@ -430,8 +470,21 @@ async fn save_room_draft(app: &App, owner: &str, input: SetupInput) -> XResult<V
     };
     verify_setup_agents(app, owner, &draft).await?;
     for _ in 0..8 {
-        let (prior, mut drafts) = setup_drafts(app, owner).await?;
+        if let Some((key, expected)) = grant {
+            if app.get_private(owner, key).await?.as_ref() != Some(expected) {
+                return Err(super::setup_grant::refused());
+            }
+        }
+        let (prior, mut drafts) = load_setup_drafts(app, owner).await?;
         if let Some(existing) = drafts.get(&input.operation_id) {
+            if let Some((key, expected)) = grant {
+                let unchanged = app
+                    .private_cas(owner, vec![Cond::eq(key, Some(expected.clone())), Cond::eq(SETUP_ROW, prior)], vec![])
+                    .await?;
+                if !unchanged.applied {
+                    continue;
+                }
+            }
             return if existing == &draft {
                 Ok(result())
             } else {
@@ -443,12 +496,18 @@ async fn save_room_draft(app: &App, owner: &str, input: SetupInput) -> XResult<V
         }
         drafts.insert(input.operation_id.clone(), draft.clone());
         let updated = bytes::Bytes::from(serde_json::to_vec(&drafts).map_err(XrpcError::from_err)?);
-        if app
-            .private_cas(owner, vec![Cond::eq(SETUP_ROW, prior)], vec![Op::put(SETUP_ROW, Some(updated))])
-            .await?
-            .applied
-        {
+        let mut conditions = vec![Cond::eq(SETUP_ROW, prior)];
+        if let Some((key, expected)) = grant {
+            conditions.push(Cond::eq(key, Some(expected.clone())));
+            crate::xrpc::cas::pause_point("setup_draft_before_cas", owner).await;
+        }
+        if app.private_cas(owner, conditions, vec![Op::put(SETUP_ROW, Some(updated))]).await?.applied {
             return Ok(result());
+        }
+    }
+    if let Some((key, expected)) = grant {
+        if app.get_private(owner, key).await?.as_ref() != Some(expected) {
+            return Err(super::setup_grant::refused());
         }
     }
     Err(XrpcError {
@@ -768,6 +827,7 @@ async fn approve_room_members(
 #[serde(deny_unknown_fields)]
 struct HistoryQuery {
     room: String,
+    cursor: Option<String>,
 }
 
 async fn history(
@@ -785,7 +845,8 @@ async fn history(
         return Err(unavailable());
     }
     let refs: Vec<_> = repos.iter().map(String::as_str).collect();
-    let mut page = session.history_with_credential(&credential, &refs).await.map_err(|_| unavailable())?;
+    let mut page =
+        session.history_page(&credential, &refs, input.cursor.as_deref()).await.map_err(|_| unavailable())?;
     let messages = page["messages"].as_array_mut().ok_or_else(unavailable)?;
     let authors: BTreeSet<_> = messages.iter().filter_map(|message| message["authorDid"].as_str()).collect();
     let handles: BTreeMap<_, _> = futures::future::join_all(authors.into_iter().map(|author| {
@@ -834,11 +895,11 @@ async fn send(
         return Err(XrpcError::bad("InvalidRequest", "Expected a message ID and up to 4096 characters"));
     }
     let session = mount.session(&app, &room, &did).await?;
-    let credential = session.credential().await.ok_or_else(unavailable)?;
+    session.credential().await.ok_or_else(unavailable)?;
     if !room.allows(&app, &did).await {
         return Err(unavailable());
     }
-    session.send_record(&input.message_id, &input.text, &credential).await.map(Json).map_err(|code| {
+    session.send_browser_ordered(&app, &room.id, &input.message_id, &input.text).await.map(Json).map_err(|code| {
         if code == "idempotency_conflict" {
             XrpcError::bad("MessageConflict", "This message ID already contains different text")
         } else {

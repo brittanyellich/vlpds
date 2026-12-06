@@ -18,7 +18,8 @@ export function permitted(url: URL, host: string, handleDomain: string, agentEna
   const p = url.pathname;
   return !(/^\/(admin|metrics|internal|debug)(\/|$)/.test(p)
     || p.startsWith("/xrpc/vlpds.admin.")
-    || p.startsWith("/xrpc/vlpds.internal."));
+    || p.startsWith("/xrpc/vlpds.internal.")
+    || p === "/xrpc/vlpds.agent.dispatch");
 }
 
 export function forwarded(request: Request): Request {
@@ -39,4 +40,27 @@ export function containerRequest(request: Request): Request {
   const url = new URL(request.url);
   url.protocol = "http:";
   return new Request(url, request);
+}
+
+const chatDispatchOrigin = "http://chat-dispatch.internal:2584";
+const chatRecoveryPath = "/internal/agent-grant-recovery";
+const chatDispatchPath = "/xrpc/vlpds.agent.dispatch";
+
+/** Request shape accepted by the binding-only Chat entrypoint. */
+export function chatPrivateRequest(request: Request): Request | undefined {
+  const url = new URL(request.url);
+  if (url.origin !== chatDispatchOrigin || url.username || url.password || url.search || url.hash
+    || request.method !== "POST" || request.headers.has("origin")
+    || !request.headers.has("authorization")
+    || (url.pathname !== chatRecoveryPath && url.pathname !== chatDispatchPath)) return;
+  const headers = new Headers();
+  for (const name of ["authorization", "content-type", "accept", "mcp-protocol-version"]) {
+    const value = request.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  if (url.pathname === chatRecoveryPath) {
+    const ownerSession = request.headers.get("x-vlpds-owner-session");
+    if (ownerSession !== null) headers.set("x-vlpds-owner-session", ownerSession);
+  }
+  return new Request(request, { headers, redirect: "manual" });
 }

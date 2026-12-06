@@ -146,8 +146,27 @@ async fn approve_row(app: &App, grant: Grant<'_>, approval: Row) -> XResult<()> 
 pub async fn revoke(app: &App, owner_session: &Credentials, grant: Grant<'_>) -> XResult<()> {
     verify_owner(app, owner_session, grant).await?;
     let row = grant.row()?;
-    app.private_cas(grant.owner, vec![], vec![Op::put(row, Some(encode(&Row::Revoked)?))]).await?;
-    Ok(())
+    let tombstone = encode(&Row::Revoked)?;
+    for _ in 0..8 {
+        let current = app.get_private(grant.owner, &row).await?;
+        match current {
+            Some(current) if current == tombstone => return Ok(()),
+            Some(current) => {
+                return super::agent_chat::write_ordering::OwnerJournal::new(app, grant.owner, &row, &current)
+                    .revoke_chat(&tombstone)
+                    .await;
+            }
+            None => {
+                let result = app
+                    .private_cas(grant.owner, vec![Cond::eq(&row, None)], vec![Op::put(&row, Some(tombstone.clone()))])
+                    .await?;
+                if result.applied {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(XrpcError::unavailable("DispatchGrantBusy", "Retry exact grant revocation"))
 }
 
 /// Resolve only while the owner, binding, and original grant mapping are
@@ -158,6 +177,12 @@ pub async fn resolve(app: &App, grant: Grant<'_>) -> Option<Binding> {
 }
 
 pub(super) async fn resolve_mode(app: &App, grant: Grant<'_>, shared: bool) -> Option<Binding> {
+    resolve_snapshot(app, grant, shared).await.map(|(binding, _)| binding)
+}
+
+/// Return the exact durable value observed during binding verification so a
+/// later owner-side CAS can compare the same grant generation.
+pub(super) async fn resolve_snapshot(app: &App, grant: Grant<'_>, shared: bool) -> Option<(Binding, Bytes)> {
     let row = grant.row().ok()?;
     let before = app.get_private(grant.owner, &row).await.ok()??;
     let binding = match (serde_json::from_slice(&before).ok()?, shared) {
@@ -175,7 +200,7 @@ pub(super) async fn resolve_mode(app: &App, grant: Grant<'_>, shared: bool) -> O
     super::cas::pause_point("agent_dispatch_before_final_read", grant.owner).await;
     verify().await.then_some(())?;
     let after = app.get_private(grant.owner, &row).await.ok()??;
-    (before == after).then_some(binding)
+    (before == after).then_some((binding, before))
 }
 
 #[cfg(test)]

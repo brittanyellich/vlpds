@@ -134,6 +134,10 @@ try {
   await setupPage.reload()
   await setupPage.getByText('Owner chat access is approved.').waitFor()
   assert.equal(await setupPage.getByText('Awaiting chat approval').count(), 2)
+  const refreshedApprovals = setupPage.waitForResponse((response) =>
+    new URL(response.url()).pathname === '/xrpc/vlpds.groupChat.listRooms' && response.ok())
+  await setupPage.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await refreshedApprovals
   const setupEndpoint = await setupPage.getByLabel('MCP endpoint for invited agents').inputValue()
   const setupSpace = await setupPage.getByLabel('Space to select during consent').inputValue()
   await setupPage.evaluate(() => Object.defineProperty(navigator, 'clipboard', {

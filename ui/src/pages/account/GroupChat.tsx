@@ -2,15 +2,16 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ErrorNotice, Loading, Panel } from '../../components/ui'
 import { useLoad, useSession } from '../../lib/hooks'
 import { Link, navigate } from '../../lib/router'
-import { acall } from '../../lib/xrpc'
+import { acall, XrpcError } from '../../lib/xrpc'
 import { ACCOUNT_CALLBACK_PATH, beginSignIn, forgetAll, OAuthSession } from '../../lib/oauth'
 import { groupChatOAuthReady } from '../../lib/spaces'
 import './group-chat.css'
 
 type Room = { id: string; title: string }
 type SetupDraft = { title: string; agents: string[]; spaceKey: string; space?: string; spaceCreated: boolean; membershipSubmitted: boolean; membersAdded: boolean; ownerChatReady: boolean; canAuthorizeOwnerChat?: boolean; approvedAgents?: string[] }
-type Message = { authorDid: string; authorHandle?: string; messageId: string; cid: string; text: string }
-type History = { messages: Message[]; nextCursor?: string }
+type Message = { authorDid: string; authorHandle?: string; messageId: string; cid: string; text: string; committedAt?: string }
+type History = { messages: Message[]; resumeCursor: string }
+const HISTORY_RENDER_PAGE = 50
 const HISTORY_REFRESH_MS = 5000
 
 export function GroupChat({ room, setup }: { room?: string; setup?: string }) {
@@ -302,16 +303,40 @@ function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; rel
 
 function Thread({ room }: { room: Room }) {
   const [revision, setRevision] = useState(0)
-  const history = useLoad<History>(() => acall('vlpds.groupChat.getHistory', { params: { room: room.id } }), [room.id, revision])
-  const [older, setOlder] = useState<{ revision: number; page: History }>()
-  const [loadingOlder, setLoadingOlder] = useState(false)
-  const [olderError, setOlderError] = useState<unknown>()
-  const olderPage = older?.revision === revision ? older.page : undefined
-  const nextCursor = olderPage ? olderPage.nextCursor : history.data?.nextCursor
-  const latest = history.data?.messages ?? []
-  const latestKeys = new Set(latest.map(({ authorDid, messageId }) => `${authorDid}/${messageId}`))
-  const messages = [...latest, ...(olderPage?.messages ?? []).filter(({ authorDid, messageId }) =>
-    !latestKeys.has(`${authorDid}/${messageId}`))]
+  const checkpoint = useRef<History | undefined>(undefined)
+  const requestNumber = useRef(0)
+  const [shown, setShown] = useState(HISTORY_RENDER_PAGE)
+  const history = useLoad<History>(async () => {
+    const request = ++requestNumber.current
+    let previous = checkpoint.current
+    const load = (resumeCursor: string) =>
+      // Keep the empty checkpoint in the query to opt in on the first request.
+      acall<History>('vlpds.groupChat.getHistory', { params: { room: room.id, resumeCursor: [resumeCursor] } })
+    let page: History
+    try {
+      page = await load(previous?.resumeCursor ?? '')
+    } catch (cause) {
+      if (!(cause instanceof XrpcError) || cause.error !== 'HistoryResyncRequired') throw cause
+      previous = undefined
+      page = await load('')
+    }
+    const merged = new Map<string, Message>()
+    for (const message of [...(previous?.messages ?? []), ...page.messages]) {
+      merged.set(`${message.authorDid}/${message.messageId}`, message)
+    }
+    const messages = [...merged.values()].sort((a, b) => {
+      const left = [a.committedAt ?? '', a.authorDid, a.messageId]
+      const right = [b.committedAt ?? '', b.authorDid, b.messageId]
+      for (let i = 0; i < left.length; i++) {
+        if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1
+      }
+      return 0
+    })
+    const updated = { messages, resumeCursor: page.resumeCursor }
+    if (request === requestNumber.current) checkpoint.current = updated
+    return updated
+  }, [room.id, revision])
+  const messages = history.data?.messages ?? []
   const { loading: historyLoading, reload: reloadHistory } = history
 
   useEffect(() => {
@@ -326,20 +351,6 @@ function Thread({ room }: { room: Room }) {
       document.removeEventListener('visibilitychange', refresh)
     }
   }, [historyLoading, reloadHistory])
-
-  async function loadOlder() {
-    if (!nextCursor || loadingOlder) return
-    setLoadingOlder(true)
-    setOlderError(undefined)
-    try {
-      const page = await acall<History>('vlpds.groupChat.getHistory', { params: { room: room.id, cursor: nextCursor } })
-      setOlder({ revision, page: { ...page, messages: [...(olderPage?.messages ?? []), ...page.messages] } })
-    } catch (cause) {
-      setOlderError(cause)
-    } finally {
-      setLoadingOlder(false)
-    }
-  }
 
   const [text, setText] = useState('')
   const [retry, setRetry] = useState<{ messageId: string; text: string }>()
@@ -383,7 +394,7 @@ function Thread({ room }: { room: Room }) {
       {history.data && !history.error && (
         <>
           <ul className="group-chat-messages" aria-label="Messages">
-            {messages.map((message) => (
+            {messages.slice(-shown).map((message) => (
               <li key={`${message.authorDid}/${message.messageId}`}>
                 {message.authorHandle ? (
                   <details className="group-chat-author">
@@ -395,9 +406,8 @@ function Thread({ room }: { room: Room }) {
               </li>
             ))}
           </ul>
-          <ErrorNotice error={olderError} />
-          {nextCursor && <button type="button" className="btn" disabled={loadingOlder} onClick={loadOlder}>
-            {loadingOlder ? 'Loading older messages…' : 'Load older messages'}
+          {messages.length > shown && <button type="button" className="btn" onClick={() => setShown((count) => count + HISTORY_RENDER_PAGE)}>
+            Show older messages
           </button>}
           <form className="group-chat-compose" onSubmit={send}>
             <label htmlFor="group-message">Message</label>

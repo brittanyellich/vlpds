@@ -828,6 +828,8 @@ async fn approve_room_members(
 struct HistoryQuery {
     room: String,
     cursor: Option<String>,
+    #[serde(rename = "resumeCursor")]
+    resume_cursor: Option<String>,
 }
 
 async fn history(
@@ -843,6 +845,28 @@ async fn history(
     let repos = mount.repositories(&app, &room).await;
     if !room.allows(&app, &did).await {
         return Err(unavailable());
+    }
+    if let Some(cursor) = input.resume_cursor.as_deref() {
+        if input.cursor.is_some() || cursor.len() > 16384 {
+            return Err(XrpcError::bad("InvalidHistoryCursor", "Use one valid history cursor"));
+        }
+        let mut page = session.incremental_history(&credential, repos.iter().collect(), cursor).await.map_err(
+            |code| match code {
+                "invalid_history_cursor" | "history_cursor_expired" => {
+                    XrpcError::bad("HistoryResyncRequired", "Reload room history to get a fresh checkpoint")
+                }
+                _ => unavailable(),
+            },
+        )?;
+        crate::xrpc::cas::pause_point("browser_room_before_history_response", &did).await;
+        if !room.allows(&app, &did).await {
+            return Err(unavailable());
+        }
+        if mount.repositories(&app, &room).await != repos {
+            return Err(XrpcError::bad("HistoryResyncRequired", "Room access changed. Reload room history"));
+        }
+        page.as_object_mut().ok_or_else(unavailable)?.remove("nextCursor");
+        return Ok(Json(page));
     }
     let refs: Vec<_> = repos.iter().map(String::as_str).collect();
     let mut page =

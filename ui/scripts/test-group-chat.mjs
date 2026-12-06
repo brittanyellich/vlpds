@@ -178,6 +178,7 @@ try {
     response.url().includes('/xrpc/vlpds.groupChat.getHistory?') && response.ok(),
     { timeout: 12_000 })
   assert.equal(automaticRefresh.request().method(), 'GET')
+  assert.ok(new URL(automaticRefresh.url()).searchParams.get('resumeCursor'), 'poll resumes from its checkpoint')
   assert.equal(await admitted.getByLabel('Message', { exact: true }).inputValue(), 'Browser-authored workshop message')
   const attempts = []
   await admitted.route('**/xrpc/vlpds.groupChat.send', async (route) => {

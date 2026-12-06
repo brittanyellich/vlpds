@@ -132,6 +132,15 @@ try {
   await setupPage.reload()
   await setupPage.getByText('Owner chat access is approved.').waitFor()
   assert.equal(await setupPage.getByText('Awaiting chat approval').count(), 2)
+  const setupEndpoint = await setupPage.getByLabel('MCP endpoint for invited agents').inputValue()
+  const setupSpace = await setupPage.getByLabel('Space to select during consent').inputValue()
+  await setupPage.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async (text) => { window.copiedAgentSetup = text } },
+  }))
+  await setupPage.getByRole('button', { name: 'Copy agent setup' }).click()
+  await setupPage.getByText('Endpoint and Space copied.').waitFor()
+  assert.equal(await setupPage.evaluate(() => window.copiedAgentSetup),
+    `MCP endpoint: ${setupEndpoint}\nSpace to select during consent: ${setupSpace}`)
   assert.equal(await setupPage.getByRole('button', { name: 'Activate room' }).count(), 0)
   await setupPage.goto(issuer + singleSetupPath)
   await approve('Authorize Space creation', 'Create private Space')

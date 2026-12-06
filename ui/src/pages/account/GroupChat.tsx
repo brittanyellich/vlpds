@@ -172,13 +172,14 @@ function RoomConsent({ operation, draft, mcpResource, reload }: { operation: str
           <input id="room-mcp-endpoint" value={mcpResource} readOnly onFocus={(event) => event.target.select()} />
           <button type="button" className="btn" onClick={async () => {
             try {
-              await navigator.clipboard.writeText(mcpResource)
+              const setupText = draft.space ? `MCP endpoint: ${mcpResource}\nSpace to select during consent: ${draft.space}` : mcpResource
+              await navigator.clipboard.writeText(setupText)
               setCopied(true)
             } catch {
               document.getElementById('room-mcp-endpoint')?.focus()
             }
-          }}>Copy MCP endpoint</button>
-          {copied && <span role="status">Endpoint copied.</span>}
+          }}>{draft.space ? 'Copy agent setup' : 'Copy MCP endpoint'}</button>
+          {copied && <span role="status">{draft.space ? 'Endpoint and Space copied.' : 'Endpoint copied.'}</span>}
         </div>
       )}
 

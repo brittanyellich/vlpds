@@ -94,6 +94,7 @@ function RoomConsent({ operation, draft, mcpResource, reload }: { operation: str
   const phase = draft.spaceCreated ? 'update' : 'create'
   const name = `group-chat-${phase}-${operation}`
   const done = draft.membershipSubmitted
+  const agentsApproved = draft.agents.every((did) => draft.approvedAgents?.includes(did))
   const authorizeLabel = draft.spaceCreated ? 'Authorize member access' : 'Authorize Space creation'
   const applyLabel = draft.spaceCreated ? 'Add agents' : 'Create private Space'
   const [busy, setBusy] = useState(false)
@@ -109,6 +110,15 @@ function RoomConsent({ operation, draft, mcpResource, reload }: { operation: str
       .finally(() => { if (active) setChecking(false) })
     return () => { active = false }
   }, [name, did])
+
+  useEffect(() => {
+    if (!draft.ownerChatReady || agentsApproved || busy) return
+    const refreshApprovals = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) reload()
+    }
+    window.addEventListener('focus', refreshApprovals)
+    return () => window.removeEventListener('focus', refreshApprovals)
+  }, [draft.ownerChatReady, agentsApproved, busy, reload])
 
   async function create() {
     if (busy || done) return
@@ -162,7 +172,7 @@ function RoomConsent({ operation, draft, mcpResource, reload }: { operation: str
     {draft.membersAdded && !draft.ownerChatReady && <p>The invited agents are Space members. Chat grants are still pending.</p>}
     {draft.ownerChatReady && <>
       <p>Owner chat access is approved.</p>
-      {mcpResource && !draft.agents.every((did) => draft.approvedAgents?.includes(did)) && (
+      {mcpResource && !agentsApproved && (
         <div className="group-chat-compose">
           {draft.space && <>
             <label htmlFor="room-consent-space">Space to select during consent</label>
@@ -183,7 +193,7 @@ function RoomConsent({ operation, draft, mcpResource, reload }: { operation: str
         </div>
       )}
 
-      {draft.agents.every((did) => draft.approvedAgents?.includes(did)) ?
+      {agentsApproved ?
       <button type="button" className="btn primary" disabled={busy} onClick={async () => {
         setBusy(true)
         setError(undefined)

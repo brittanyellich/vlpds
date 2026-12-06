@@ -237,6 +237,9 @@ function setupStatus(draft: SetupDraft) {
 function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; reload: () => void }) {
   const [title, setTitle] = useState('')
   const [agentFields, setAgentFields] = useState(['', ''])
+  const [selectedAgents, setSelectedAgents] = useState<string[]>([])
+  const linkedAgents = useLoad<{ agents: { did: string; handle: string }[] }>(
+    () => acall('vlpds.groupChat.listInviteableAgents'), [])
   const [pending, setPending] = useState<{ operationId: string; title: string; agents: string[] }>()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<unknown>()
@@ -244,7 +247,11 @@ function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; rel
   async function prepare(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (saving) return
-    const agents = agentFields.map((did) => did.trim()).filter(Boolean).sort()
+    const agents = [...selectedAgents, ...agentFields.map((did) => did.trim()).filter(Boolean)].sort()
+    if (agents.length < 1 || agents.length > 16) {
+      setError(new Error('Select or enter between 1 and 16 agents.'))
+      return
+    }
     if (agents.some((did, index) => index > 0 && did === agents[index - 1])) {
       setError(new Error('Each agent can only be invited once. Remove the duplicate DID to continue.'))
       return
@@ -258,6 +265,7 @@ function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; rel
       const { reviewPath } = await acall<{ reviewPath?: string }>('vlpds.groupChat.prepareRoom', { body: next })
       setTitle('')
       setAgentFields(['', ''])
+      setSelectedAgents([])
       setPending(undefined)
       if (reviewPath === `/account/group-chat/setup/${next.operationId}`) navigate(reviewPath)
       else reload()
@@ -274,12 +282,24 @@ function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; rel
       <form className="group-chat-compose" onSubmit={prepare}>
         <label htmlFor="room-title">Room title</label>
         <input id="room-title" value={title} onChange={(event) => setTitle(event.target.value)} maxLength={128} required disabled={saving} />
+        {!!linkedAgents.data?.agents.length && <fieldset>
+          <legend>Agents linked to your account</legend>
+          {linkedAgents.data.agents.map(({ did, handle }) => (
+            <label key={did}>
+              <input type="checkbox" checked={selectedAgents.includes(did)} disabled={saving} onChange={(event) => {
+                setSelectedAgents((selection) => event.target.checked
+                  ? [...selection, did] : selection.filter((agent) => agent !== did))
+              }} />
+              {handle || did}
+            </label>
+          ))}
+        </fieldset>}
         {agentFields.map((did, index) => (
           <div key={index}>
             <label htmlFor={`room-agent-${index}`}>{['First agent DID', 'Second agent DID'][index] ?? `Agent ${index + 1} DID`}</label>
             <input id={`room-agent-${index}`} value={did} onChange={(event) => {
               setAgentFields((fields) => fields.map((field, i) => i === index ? event.target.value : field))
-            }} maxLength={2048} required={index === 0} disabled={saving} />
+            }} maxLength={2048} required={index === 0 && selectedAgents.length === 0} disabled={saving} />
             {agentFields.length > 1 && <button type="button" className="btn" disabled={saving}
               aria-label={`Remove agent ${index + 1}`}
               onClick={() => setAgentFields((fields) => fields.filter((_, i) => i !== index))}>Remove</button>}

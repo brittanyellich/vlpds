@@ -628,6 +628,12 @@ impl PreviewClient {
         })
     }
 
+    pub(crate) fn allows_draft_room_agent(&self, owner: &str, agent: &str) -> bool {
+        self.draft_room_participants.as_ref().is_none_or(|(allowed_owner, allowed_agents)| {
+            owner == allowed_owner && allowed_agents.iter().any(|allowed| allowed == agent)
+        })
+    }
+
     pub(crate) fn allows_draft_room_owner(&self, owner: &str) -> bool {
         self.draft_room_participants.as_ref().is_none_or(|(allowed_owner, _)| owner == allowed_owner)
     }

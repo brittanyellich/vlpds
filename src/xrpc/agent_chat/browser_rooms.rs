@@ -17,6 +17,7 @@ use axum::{
     routing::{get, post},
     Extension, Json, Router,
 };
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -252,6 +253,7 @@ impl Mount {
             .route("/xrpc/vlpds.groupChat.send", post(send));
         if self.room_setup {
             routes = routes
+                .route("/xrpc/vlpds.groupChat.listInviteableAgents", get(list_inviteable_agents))
                 .route("/xrpc/vlpds.groupChat.prepareRoom", post(prepare_room))
                 .route("/xrpc/vlpds.groupChat.registerRoomManagement", post(register_room_management))
                 .route("/xrpc/vlpds.groupChat.createRoomSpace", post(create_room_space))
@@ -356,6 +358,57 @@ fn setup_space(owner: &str, operation: &str) -> XResult<Space> {
     let digest = Sha256::digest(format!("group-chat-space/v1\0{owner}\0{operation}"));
     let key = format!("room{}", hex::encode(&digest[..16]));
     Space::parse(&format!("{}{owner}/{ROOM_SPACE_TYPE}/{key}", vlatproto::syntax::SPACE_URI_PREFIX))
+}
+
+async fn list_inviteable_agents(State(app): State<Arc<App>>, Auth(creds): Auth) -> XResult<Json<Value>> {
+    let owner = active_owner(&app, &creds).await?;
+    if app.config.preview_oauth_client.as_ref().is_some_and(|client| !client.allows_draft_room_owner(&owner)) {
+        return Err(unavailable());
+    }
+    let generation = app.repo_gen(&owner).await?;
+    let prefix = crate::state::record_key(&owner, generation, "link.ident.endorsement/");
+    let end = vlsync_store::keys::prefix_end(&prefix);
+    let partition = app.partition(&owner)?;
+    let mut records = partition.db.scan(prefix.clone()..end).await.map_err(XrpcError::from_err)?;
+    let rows = records.next_batch(32).await.map_err(XrpcError::from_err)?;
+    let candidates: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let did = std::str::from_utf8(&row.key[prefix.len()..]).ok()?;
+            (vlatproto::plc::valid_plc_did(did)
+                && app
+                    .config
+                    .preview_oauth_client
+                    .as_ref()
+                    .is_none_or(|client| client.allows_draft_room_agent(&owner, did)))
+            .then(|| did.to_owned())
+        })
+        .collect();
+    let agents: Vec<_> = futures::stream::iter(candidates)
+        .map(|did| {
+            let app = &app;
+            let owner = &owner;
+            async move {
+                let account = internal::account_anywhere(app, &did).await.ok()?;
+                if account.status.is_some()
+                    || !matches!(
+                        crate::xrpc::agent_binding::observe(app, &did, owner).await.status,
+                        crate::xrpc::agent_binding::PairStatus::Verified { .. }
+                    )
+                {
+                    return None;
+                }
+                Some(json!({"did": did, "handle": account.handle}))
+            }
+        })
+        .buffered(8)
+        .filter_map(futures::future::ready)
+        .collect()
+        .await;
+    if app.repo_gen(&owner).await? != generation {
+        return Err(unavailable());
+    }
+    Ok(Json(json!({"agents": agents})))
 }
 
 async fn verify_setup_agents(app: &App, owner: &str, draft: &SetupDraft) -> XResult<()> {

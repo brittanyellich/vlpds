@@ -923,7 +923,7 @@ async fn check_browser_rooms(
         .spawn()
         .unwrap();
     let input = json!({"human":fixture.human.handle,"outsider":fixture.outsider.handle,"owner":owner.handle,"ownerDid":owner.did,"oauthOrigin":s.app.public_url,"password":oauth::PASSWORD,
-        "authors":[agents[0].did,agents[1].did,fixture.human.did]});
+        "authors":[agents[0].did,agents[1].did,fixture.human.did],"agentHandles":[agents[0].handle,agents[1].handle]});
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).await.unwrap();
     let status = tokio::time::timeout(std::time::Duration::from_secs(45), child.wait()).await.unwrap().unwrap();
     assert!(status.success());

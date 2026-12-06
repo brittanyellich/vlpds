@@ -178,6 +178,7 @@ try {
     response.url().includes('/xrpc/vlpds.groupChat.getHistory?') && response.ok(),
     { timeout: 12_000 })
   assert.equal(automaticRefresh.request().method(), 'GET')
+  assert.ok(new URL(automaticRefresh.url()).searchParams.get('resumeCursor'), 'poll resumes from its checkpoint')
   assert.equal(await admitted.getByLabel('Message', { exact: true }).inputValue(), 'Browser-authored workshop message')
   const attempts = []
   await admitted.route('**/xrpc/vlpds.groupChat.send', async (route) => {
@@ -204,7 +205,13 @@ try {
   await messages.getByText(authors[2], { exact: true }).waitFor()
   await admitted.keyboard.press('Enter')
   await messages.getByText(authors[2], { exact: true }).waitFor({ state: 'hidden' })
+  const reloadedHistory = admitted.waitForResponse((response) =>
+    new URL(response.url()).pathname === '/xrpc/vlpds.groupChat.getHistory')
   await admitted.reload()
+  const response = await reloadedHistory
+  const historyPayload = await response.json()
+  assert.ok(response.ok(), `Reloading history returned ${response.status()}: ${historyPayload.error}`)
+  assert.deepEqual([...new Set(historyPayload.messages.map(({ authorDid }) => authorDid))].sort(), [...authors].sort())
   for (const did of authors) await messages.getByTitle(did, { exact: true }).waitFor()
 
   const denied = await signIn(outsider)

@@ -540,6 +540,91 @@ impl Session {
         Ok(page)
     }
 
+    pub(super) async fn incremental_history(
+        &self,
+        credential: &str,
+        repos: BTreeSet<&String>,
+        cursor: &str,
+    ) -> ToolResult {
+        let now = vlatproto::tid::now_micros();
+        let context = serde_json::to_vec(&(self.binding().space.as_str(), &repos)).map_err(|_| "storage_error")?;
+        let baseline = HistoryCursor {
+            version: 1,
+            observed_at: now,
+            context: hex::encode(Sha256::digest(context)),
+            revisions: vec![None; repos.len()],
+        };
+        let mut checkpoint = if cursor.is_empty() {
+            baseline
+        } else {
+            let decoded = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| "invalid_history_cursor")?;
+            let parsed: HistoryCursor = serde_json::from_slice(&decoded).map_err(|_| "invalid_history_cursor")?;
+            if parsed.version != 1
+                || parsed.observed_at > now
+                || parsed.context != baseline.context
+                || parsed.revisions.len() != repos.len()
+                || parsed.revisions.iter().flatten().any(|rev| Tid::parse(rev).is_none())
+            {
+                return Err("invalid_history_cursor");
+            }
+            if self
+                .oplog_retention
+                .is_some_and(|window| u128::from(now.saturating_sub(parsed.observed_at)) >= window.as_micros())
+            {
+                return Err("history_cursor_expired");
+            }
+            parsed
+        };
+        let mut advanced = false;
+        let mut messages = Vec::new();
+        for (repo, since) in repos.into_iter().zip(&mut checkpoint.revisions) {
+            // An initial read includes records that predate retained commit
+            // metadata, with no timestamp inferred from their client-chosen IDs.
+            let baseline_records =
+                if cursor.is_empty() { self.history_records(repo, credential).await? } else { Vec::new() };
+            let (revision, mut batch) = self.history_ops(repo, credential, since.as_deref()).await?;
+            let known: BTreeSet<_> = batch.iter().filter_map(|message| message["messageId"].as_str()).collect();
+            let unknown = baseline_records
+                .into_iter()
+                .filter(|message| message["messageId"].as_str().is_some_and(|id| !known.contains(id)))
+                .collect::<Vec<_>>();
+            batch.extend(unknown);
+            if since.as_ref().zip(revision.as_ref()).is_some_and(|(since, rev)| since > rev) {
+                return Err("invalid_history_cursor");
+            }
+            advanced |= *since != revision;
+            *since = revision;
+            if !batch.is_empty() {
+                if let Some(handle) = self.verified_label(repo).await {
+                    for message in &mut batch {
+                        message["authorHandle"] = handle.clone().into();
+                    }
+                }
+            }
+            messages.extend(batch);
+        }
+        let key = |message: &J| {
+            ["committedAt", "authorDid", "messageId"].map(|field| message[field].as_str().unwrap_or("").to_owned())
+        };
+        messages.sort_by_cached_key(key);
+        if advanced {
+            checkpoint.observed_at = now;
+        }
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&checkpoint).map_err(|_| "storage_error")?);
+        let history_status = match (cursor.is_empty(), messages.is_empty()) {
+            (true, true) => "empty_room",
+            (false, true) => "caught_up",
+            (_, false) => "messages",
+        };
+        Ok(json!({
+            "conversationId": self.conversation(),
+            "messages": messages,
+            "historyStatus": history_status,
+            "resumeCursor": encoded,
+            "nextCursor": encoded,
+        }))
+    }
+
     pub(super) async fn history_with_credential(&self, credential: &str, repos: &[&str]) -> ToolResult {
         let mut messages = Vec::new();
         for repo in repos {
@@ -597,83 +682,7 @@ impl ChatSession for Session {
     async fn history_since(&self, cursor: &str) -> ToolResult {
         let legacy = [self.scope.owner().to_owned(), self.binding().agent.clone()];
         let repos: BTreeSet<_> = self.shared_repos.as_deref().unwrap_or(&legacy).iter().collect();
-        let now = vlatproto::tid::now_micros();
-        let context = serde_json::to_vec(&(self.binding().space.as_str(), &repos)).map_err(|_| "storage_error")?;
-        let baseline = HistoryCursor {
-            version: 1,
-            observed_at: now,
-            context: hex::encode(Sha256::digest(context)),
-            revisions: vec![None; repos.len()],
-        };
-        let mut checkpoint = if cursor.is_empty() {
-            baseline
-        } else {
-            let decoded = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| "invalid_history_cursor")?;
-            let parsed: HistoryCursor = serde_json::from_slice(&decoded).map_err(|_| "invalid_history_cursor")?;
-            if parsed.version != 1
-                || parsed.observed_at > now
-                || parsed.context != baseline.context
-                || parsed.revisions.len() != repos.len()
-                || parsed.revisions.iter().flatten().any(|rev| Tid::parse(rev).is_none())
-            {
-                return Err("invalid_history_cursor");
-            }
-            if self
-                .oplog_retention
-                .is_some_and(|window| u128::from(now.saturating_sub(parsed.observed_at)) >= window.as_micros())
-            {
-                return Err("history_cursor_expired");
-            }
-            parsed
-        };
-        let mut advanced = false;
         let credential = self.active_thread().await?;
-        let mut messages = Vec::new();
-        for (repo, since) in repos.into_iter().zip(&mut checkpoint.revisions) {
-            // An initial read includes records that predate retained commit
-            // metadata, with no timestamp inferred from their client-chosen IDs.
-            let baseline_records =
-                if cursor.is_empty() { self.history_records(repo, &credential).await? } else { Vec::new() };
-            let (revision, mut batch) = self.history_ops(repo, &credential, since.as_deref()).await?;
-            let known: BTreeSet<_> = batch.iter().filter_map(|message| message["messageId"].as_str()).collect();
-            let unknown = baseline_records
-                .into_iter()
-                .filter(|message| message["messageId"].as_str().is_some_and(|id| !known.contains(id)))
-                .collect::<Vec<_>>();
-            batch.extend(unknown);
-            if since.as_ref().zip(revision.as_ref()).is_some_and(|(since, rev)| since > rev) {
-                return Err("invalid_history_cursor");
-            }
-            advanced |= *since != revision;
-            *since = revision;
-            if !batch.is_empty() {
-                if let Some(handle) = self.verified_label(repo).await {
-                    for message in &mut batch {
-                        message["authorHandle"] = handle.clone().into();
-                    }
-                }
-            }
-            messages.extend(batch);
-        }
-        let key = |message: &J| {
-            ["committedAt", "authorDid", "messageId"].map(|field| message[field].as_str().unwrap_or("").to_owned())
-        };
-        messages.sort_by_cached_key(key);
-        if advanced {
-            checkpoint.observed_at = now;
-        }
-        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&checkpoint).map_err(|_| "storage_error")?);
-        let history_status = match (cursor.is_empty(), messages.is_empty()) {
-            (true, true) => "empty_room",
-            (false, true) => "caught_up",
-            (_, false) => "messages",
-        };
-        Ok(json!({
-            "conversationId": self.conversation(),
-            "messages": messages,
-            "historyStatus": history_status,
-            "resumeCursor": encoded,
-            "nextCursor": encoded,
-        }))
+        self.incremental_history(&credential, repos, cursor).await
     }
 }

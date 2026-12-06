@@ -174,6 +174,11 @@ try {
   await admitted.context().setOffline(false)
   await admitted.getByLabel('Message', { exact: true }).waitFor()
   assert.equal(await admitted.getByLabel('Message', { exact: true }).inputValue(), 'Browser-authored workshop message')
+  const automaticRefresh = await admitted.waitForResponse((response) =>
+    response.url().includes('/xrpc/vlpds.groupChat.getHistory?') && response.ok(),
+    { timeout: 12_000 })
+  assert.equal(automaticRefresh.request().method(), 'GET')
+  assert.equal(await admitted.getByLabel('Message', { exact: true }).inputValue(), 'Browser-authored workshop message')
   const attempts = []
   await admitted.route('**/xrpc/vlpds.groupChat.send', async (route) => {
     attempts.push(route.request().postDataJSON())

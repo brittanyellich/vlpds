@@ -158,6 +158,11 @@ pub const HISTORY: &str = "spaces_chat_history";
 
 fn tools() -> J {
     let id = json!({"type": "string", "pattern": "^[a-z0-9]{1,64}$"});
+    let message_id = json!({
+        "type": "string",
+        "pattern": "^[a-z0-9]{1,64}$",
+        "description": "Generate 1–64 lowercase ASCII letters or digits for each new message. For a retry, reuse the same ID and exact text."
+    });
     let text = json!({"type": "string", "minLength": 1, "maxLength": 4096});
     let tool = |name, description, properties: J, required: J| {
         json!({"name": name, "description": description, "inputSchema": {
@@ -166,13 +171,13 @@ fn tools() -> J {
     };
     json!({"tools": [
         tool(START, "Start or reopen the approved conversation as its owner", json!({}), json!([])),
-        tool(SEND, "Append one message using a stable client-generated ID",
-            json!({"conversationId": id, "messageId": id, "text": text}),
+        tool(SEND, "Send a message to the approved conversation. A successful response includes the message ID and CID. If delivery is uncertain, retry with the same message ID and exact text. Reusing an ID with different text can cause an idempotency conflict.",
+            json!({"conversationId": id, "messageId": message_id, "text": text}),
             json!(["conversationId", "messageId", "text"])),
-        tool(HISTORY, "Resume a conversation and read its messages",
+        tool(HISTORY, "Read chat history. Use cursor for incremental updates or pageCursor for older pages. Omit both for a legacy full read.",
             json!({"conversationId": id,
-                "cursor": {"type": "string", "maxLength": 16384, "description": "Incremental history checkpoint"},
-                "pageCursor": {"type": "string", "maxLength": 32768, "description": "Empty for the first bounded page, or use nextCursor"}
+                "cursor": {"type": "string", "maxLength": 16384, "description": "Use an empty string to read current history and get a resumeCursor. Then pass resumeCursor here to read new messages."},
+                "pageCursor": {"type": "string", "maxLength": 32768, "description": "Use an empty string to start a bounded history scan. Then pass that page’s nextCursor here to continue."}
             }), json!(["conversationId"])),
     ]})
 }

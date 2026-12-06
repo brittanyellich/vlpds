@@ -30,6 +30,7 @@ pub struct Session {
     grant: super::rotation::Grant,
     agent_authored: bool,
     shared_repos: Option<Vec<String>>,
+    room_title: Option<String>,
     oplog_retention: Option<std::time::Duration>,
 }
 
@@ -123,6 +124,7 @@ impl Session {
             grant,
             agent_authored,
             shared_repos: None,
+            room_title: None,
             oplog_retention: app.config.space_oplog_retention,
         })
     }
@@ -133,9 +135,11 @@ impl Session {
         scope: SessionScope,
         oauth: LoopbackOAuth,
         repos: Vec<String>,
+        room_title: Option<String>,
     ) -> Option<Self> {
         let mut session = Self::open_for(app, scope, oauth, true).await?;
         session.shared_repos = Some(repos);
+        session.room_title = room_title;
         Some(session)
     }
 
@@ -570,7 +574,16 @@ impl ChatSession for Session {
                 return Err("conversation_unavailable");
             }
         }
-        Ok(json!({"conversationId": self.conversation()}))
+        let mut conversation = json!({"conversationId": self.conversation()});
+        if let Some(title) = &self.room_title {
+            conversation["title"] = json!(title);
+            conversation["space"] = json!(self.binding().space);
+            conversation["authorDid"] = json!(self.author());
+            if let Some(handle) = self.verified_label(self.author()).await {
+                conversation["authorHandle"] = json!(handle);
+            }
+        }
+        Ok(conversation)
     }
 
     async fn send(&self, message_id: &str, text: &str) -> ToolResult {

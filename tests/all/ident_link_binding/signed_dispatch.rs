@@ -421,7 +421,20 @@ impl Bridge {
         let mut receipts = Vec::new();
         for (id, author, peer) in [("muse", muse, duet), ("duet", duet, muse)] {
             let started = Self::chat_result(self.chat_call(owner, id, START, json!({})).await).await;
-            assert_eq!(started, history);
+            if browser.is_some() {
+                assert_eq!(
+                    started,
+                    json!({
+                        "conversationId": "sharedagents",
+                        "title": "Private agent workshop",
+                        "space": binding.space,
+                        "authorDid": author.did,
+                        "authorHandle": author.handle,
+                    })
+                );
+            } else {
+                assert_eq!(started, history);
+            }
             assert_eq!(Self::chat_result(self.chat_call(owner, id, START, json!({})).await).await, started);
             let message = json!({"conversationId": "sharedagents", "messageId": "first", "text": format!("From {id}")});
             let mut forged = message.clone();
@@ -1372,6 +1385,9 @@ async fn check_browser_rooms(
         let grant_id = format!("setupagent{i}");
         let started = Bridge::chat_result(chat_rpc(&grant_id, "spaces_chat_start", json!({})).await.unwrap()).await;
         assert_eq!(started["conversationId"], room_key);
+        assert_eq!(started["authorDid"], agent.did);
+        assert_eq!(started["space"], created["space"]);
+        assert_eq!(started["title"], "Scoped Space creation");
         let sent = Bridge::chat_result(
             chat_rpc(
                 &grant_id,
@@ -1419,6 +1435,18 @@ async fn check_browser_rooms(
         assert_eq!(authored, expected);
     }
     assert_eq!(browser_history().bearer_auth(&fixture.outsider.jwt).send().await.unwrap().status(), 404);
+    let initial: J = browser_history()
+        .query(&[("resumeCursor", "")])
+        .bearer_auth(&owner.jwt)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let checkpoint = initial["resumeCursor"].as_str().unwrap();
     let removal = manager
         .post(
             "com.atproto.memberspace.removeMembers",
@@ -1438,6 +1466,32 @@ async fn check_browser_rooms(
         .await
         .unwrap();
     assert_eq!(removed_invitee.status(), 404);
+    let stale: J = browser_history()
+        .query(&[("resumeCursor", checkpoint)])
+        .bearer_auth(&owner.jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale["error"], "HistoryResyncRequired");
+    let refreshed: J = browser_history()
+        .query(&[("resumeCursor", "")])
+        .bearer_auth(&owner.jwt)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(refreshed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|message| message["authorDid"] != fixture.human.did && message["authorDid"] != agents[0].did));
     let roster = recover(json!({"operation": "owner"})).await.unwrap();
     assert_eq!(roster.status(), 200);
     let roster: J = serde_json::from_slice(&axum::body::to_bytes(roster.into_body(), 8192).await.unwrap()).unwrap();

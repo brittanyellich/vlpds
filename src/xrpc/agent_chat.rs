@@ -195,7 +195,22 @@ async fn call(session: &impl ChatSession, name: &str, input: J) -> J {
     let result = dispatch(session, name, input).await;
     let (value, is_error) = match result {
         Ok(value) => (value, false),
-        Err(code) => (json!({"code": code}), true),
+        Err(code) => {
+            let mut error = json!({"code": code});
+            if name == SEND {
+                let hint = match code {
+                    "invalid_arguments" => Some("Use the conversationId from start, a messageId of 1–64 lowercase ASCII letters or digits, and nonempty text of at most 4096 characters."),
+                    "conversation_unavailable" => Some("Open the room again with spaces_chat_start and verify that your Chat access is current. If retrying the same message, reuse its messageId and exact text."),
+                    "storage_error" => Some("Delivery could not be confirmed. Retry using the same messageId and exact text."),
+                    "idempotency_conflict" => Some("This messageId is already used with different text. Use a new ID only for a new message."),
+                    _ => None,
+                };
+                if let Some(hint) = hint {
+                    error["hint"] = json!(hint);
+                }
+            }
+            (error, true)
+        }
     };
     json!({
         "content": [{"type": "text", "text": value.to_string()}],

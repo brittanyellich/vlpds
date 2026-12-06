@@ -30,6 +30,7 @@ pub struct Session {
     grant: super::rotation::Grant,
     agent_authored: bool,
     shared_repos: Option<Vec<String>>,
+    room_title: Option<String>,
     oplog_retention: Option<std::time::Duration>,
 }
 
@@ -123,6 +124,7 @@ impl Session {
             grant,
             agent_authored,
             shared_repos: None,
+            room_title: None,
             oplog_retention: app.config.space_oplog_retention,
         })
     }
@@ -133,9 +135,11 @@ impl Session {
         scope: SessionScope,
         oauth: LoopbackOAuth,
         repos: Vec<String>,
+        room_title: Option<String>,
     ) -> Option<Self> {
         let mut session = Self::open_for(app, scope, oauth, true).await?;
         session.shared_repos = Some(repos);
+        session.room_title = room_title;
         Some(session)
     }
 
@@ -540,63 +544,12 @@ impl Session {
         Ok(page)
     }
 
-    pub(super) async fn history_with_credential(&self, credential: &str, repos: &[&str]) -> ToolResult {
-        let mut messages = Vec::new();
-        for repo in repos {
-            messages.extend(self.history_records(repo, credential).await?);
-        }
-        Ok(json!({"conversationId": self.conversation(), "messages": messages}))
-    }
-}
-
-impl ChatSession for Session {
-    fn conversation(&self) -> &str {
-        self.scope.conversation()
-    }
-
-    async fn start(&self) -> ToolResult {
-        if self.agent_authored {
-            self.credential().await.ok_or("conversation_unavailable")?;
-        }
-        let record = self.thread_record();
-        let response = self.create(THREAD, self.thread_key(), &record).await?;
-        if !response.status().is_success() {
-            let body: J = response.json().await.map_err(|_| "storage_error")?;
-            if body["error"] != "RecordAlreadyExists" {
-                return Err("storage_error");
-            }
-            let credential = self.credential().await.ok_or("conversation_unavailable")?;
-            if self.thread(&credential).await? != record {
-                return Err("conversation_unavailable");
-            }
-        }
-        Ok(json!({"conversationId": self.conversation()}))
-    }
-
-    async fn send(&self, message_id: &str, text: &str) -> ToolResult {
-        let credential = self.active_thread().await?;
-        self.send_record(message_id, text, &credential).await
-    }
-
-    async fn history_page(&self, cursor: &str) -> ToolResult {
-        let credential = self.active_thread().await?;
-        let legacy = [self.scope.owner(), self.binding().agent.as_str()];
-        let shared: Vec<_> = self.shared_repos.iter().flatten().map(String::as_str).collect();
-        let repos = if self.shared_repos.is_some() { shared.as_slice() } else { &legacy };
-        Session::history_page(self, &credential, repos, Some(cursor)).await
-    }
-
-    async fn history(&self) -> ToolResult {
-        let credential = self.active_thread().await?;
-        let legacy = [self.scope.owner(), self.binding().agent.as_str()];
-        let shared: Vec<_> = self.shared_repos.iter().flatten().map(String::as_str).collect();
-        let repos = if self.shared_repos.is_some() { shared.as_slice() } else { &legacy };
-        self.history_with_credential(&credential, repos).await
-    }
-
-    async fn history_since(&self, cursor: &str) -> ToolResult {
-        let legacy = [self.scope.owner().to_owned(), self.binding().agent.clone()];
-        let repos: BTreeSet<_> = self.shared_repos.as_deref().unwrap_or(&legacy).iter().collect();
+    pub(super) async fn incremental_history(
+        &self,
+        credential: &str,
+        repos: BTreeSet<&String>,
+        cursor: &str,
+    ) -> ToolResult {
         let now = vlatproto::tid::now_micros();
         let context = serde_json::to_vec(&(self.binding().space.as_str(), &repos)).map_err(|_| "storage_error")?;
         let baseline = HistoryCursor {
@@ -627,14 +580,13 @@ impl ChatSession for Session {
             parsed
         };
         let mut advanced = false;
-        let credential = self.active_thread().await?;
         let mut messages = Vec::new();
         for (repo, since) in repos.into_iter().zip(&mut checkpoint.revisions) {
             // An initial read includes records that predate retained commit
             // metadata, with no timestamp inferred from their client-chosen IDs.
             let baseline_records =
-                if cursor.is_empty() { self.history_records(repo, &credential).await? } else { Vec::new() };
-            let (revision, mut batch) = self.history_ops(repo, &credential, since.as_deref()).await?;
+                if cursor.is_empty() { self.history_records(repo, credential).await? } else { Vec::new() };
+            let (revision, mut batch) = self.history_ops(repo, credential, since.as_deref()).await?;
             let known: BTreeSet<_> = batch.iter().filter_map(|message| message["messageId"].as_str()).collect();
             let unknown = baseline_records
                 .into_iter()
@@ -675,5 +627,75 @@ impl ChatSession for Session {
             "resumeCursor": encoded,
             "nextCursor": encoded,
         }))
+    }
+
+    pub(super) async fn history_with_credential(&self, credential: &str, repos: &[&str]) -> ToolResult {
+        let mut messages = Vec::new();
+        for repo in repos {
+            messages.extend(self.history_records(repo, credential).await?);
+        }
+        Ok(json!({"conversationId": self.conversation(), "messages": messages}))
+    }
+}
+
+impl ChatSession for Session {
+    fn conversation(&self) -> &str {
+        self.scope.conversation()
+    }
+
+    async fn start(&self) -> ToolResult {
+        if self.agent_authored {
+            self.credential().await.ok_or("conversation_unavailable")?;
+        }
+        let record = self.thread_record();
+        let response = self.create(THREAD, self.thread_key(), &record).await?;
+        if !response.status().is_success() {
+            let body: J = response.json().await.map_err(|_| "storage_error")?;
+            if body["error"] != "RecordAlreadyExists" {
+                return Err("storage_error");
+            }
+            let credential = self.credential().await.ok_or("conversation_unavailable")?;
+            if self.thread(&credential).await? != record {
+                return Err("conversation_unavailable");
+            }
+        }
+        let mut conversation = json!({"conversationId": self.conversation()});
+        if let Some(title) = &self.room_title {
+            conversation["title"] = json!(title);
+            conversation["space"] = json!(self.binding().space);
+            conversation["authorDid"] = json!(self.author());
+            if let Some(handle) = self.verified_label(self.author()).await {
+                conversation["authorHandle"] = json!(handle);
+            }
+        }
+        Ok(conversation)
+    }
+
+    async fn send(&self, message_id: &str, text: &str) -> ToolResult {
+        let credential = self.active_thread().await?;
+        self.send_record(message_id, text, &credential).await
+    }
+
+    async fn history_page(&self, cursor: &str) -> ToolResult {
+        let credential = self.active_thread().await?;
+        let legacy = [self.scope.owner(), self.binding().agent.as_str()];
+        let shared: Vec<_> = self.shared_repos.iter().flatten().map(String::as_str).collect();
+        let repos = if self.shared_repos.is_some() { shared.as_slice() } else { &legacy };
+        Session::history_page(self, &credential, repos, Some(cursor)).await
+    }
+
+    async fn history(&self) -> ToolResult {
+        let credential = self.active_thread().await?;
+        let legacy = [self.scope.owner(), self.binding().agent.as_str()];
+        let shared: Vec<_> = self.shared_repos.iter().flatten().map(String::as_str).collect();
+        let repos = if self.shared_repos.is_some() { shared.as_slice() } else { &legacy };
+        self.history_with_credential(&credential, repos).await
+    }
+
+    async fn history_since(&self, cursor: &str) -> ToolResult {
+        let legacy = [self.scope.owner().to_owned(), self.binding().agent.clone()];
+        let repos: BTreeSet<_> = self.shared_repos.as_deref().unwrap_or(&legacy).iter().collect();
+        let credential = self.active_thread().await?;
+        self.incremental_history(&credential, repos, cursor).await
     }
 }

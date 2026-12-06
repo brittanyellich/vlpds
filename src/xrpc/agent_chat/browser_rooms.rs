@@ -251,9 +251,16 @@ impl Mount {
         repos
     }
 
-    async fn session(&self, app: &App, room: &Room, did: &str) -> XResult<Session> {
+    async fn session(&self, app: &Arc<App>, room: &Room, did: &str) -> XResult<Session> {
         let scope = SessionScope::from_binding(room.binding(did)).ok_or_else(unavailable)?;
-        Session::open_browser(app, scope, self.oauth.clone()).await.ok_or_else(unavailable)
+        // A browser disconnect must not cancel refresh after the durable rotation claim.
+        let app = app.clone();
+        let oauth = self.oauth.clone();
+        tokio::spawn(async move { Session::open_browser(&app, scope, oauth).await })
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(unavailable)
     }
 
     pub fn routes(&self, app: Arc<App>) -> Router {

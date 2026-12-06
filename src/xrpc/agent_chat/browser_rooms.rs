@@ -113,40 +113,34 @@ impl Mount {
         self
     }
 
-    pub(in crate::xrpc) async fn room_history_repositories(
+    pub(in crate::xrpc) async fn admitted_room_history(
         &self,
         app: &App,
         space: &str,
         grant: Grant<'_>,
         agents: &[String],
-    ) -> Vec<String> {
+    ) -> Option<(String, Vec<String>)> {
         if grant.issuer != self.issuer || grant.resource != self.resource {
-            return Vec::new();
+            return None;
         }
         let room = if let Some(room) = self.rooms.iter().find(|room| room.space == space) {
             room.clone()
         } else if self.room_setup {
-            let Ok((_, drafts)) = setup_drafts(app, grant.owner).await else { return Vec::new() };
-            let Some((id, draft)) = drafts
+            let (_, drafts) = setup_drafts(app, grant.owner).await.ok()?;
+            let (id, draft) = drafts
                 .iter()
-                .find(|(id, _)| setup_space(grant.owner, id).is_ok_and(|candidate| candidate.uri == space))
-            else {
-                return Vec::new();
-            };
-            let Ok(Some(room)) = self.active_setup_room(app, grant.owner, id, draft).await else {
-                return Vec::new();
-            };
-            room
+                .find(|(id, _)| setup_space(grant.owner, id).is_ok_and(|candidate| candidate.uri == space))?;
+            self.active_setup_room(app, grant.owner, id, draft).await.ok()??
         } else {
-            return Vec::new();
+            return None;
         };
         if room.owner != grant.owner
             || !room.agents.iter().any(|(_, id)| id == grant.id)
             || !agents.iter().all(|did| room.agents.iter().any(|(agent, _)| agent == did))
         {
-            return Vec::new();
+            return None;
         }
-        self.repositories(app, &room).await
+        Some((room.title.clone(), self.repositories(app, &room).await))
     }
 
     async fn setup_room(&self, app: &App, owner: &str, id: &str, draft: &SetupDraft) -> XResult<Room> {

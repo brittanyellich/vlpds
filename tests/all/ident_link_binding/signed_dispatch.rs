@@ -421,7 +421,20 @@ impl Bridge {
         let mut receipts = Vec::new();
         for (id, author, peer) in [("muse", muse, duet), ("duet", duet, muse)] {
             let started = Self::chat_result(self.chat_call(owner, id, START, json!({})).await).await;
-            assert_eq!(started, history);
+            if browser.is_some() {
+                assert_eq!(
+                    started,
+                    json!({
+                        "conversationId": "sharedagents",
+                        "title": "Private agent workshop",
+                        "space": binding.space,
+                        "authorDid": author.did,
+                        "authorHandle": author.handle,
+                    })
+                );
+            } else {
+                assert_eq!(started, history);
+            }
             assert_eq!(Self::chat_result(self.chat_call(owner, id, START, json!({})).await).await, started);
             let message = json!({"conversationId": "sharedagents", "messageId": "first", "text": format!("From {id}")});
             let mut forged = message.clone();
@@ -1338,6 +1351,9 @@ async fn check_browser_rooms(
         let grant_id = format!("setupagent{i}");
         let started = Bridge::chat_result(chat_rpc(&grant_id, "spaces_chat_start", json!({})).await.unwrap()).await;
         assert_eq!(started["conversationId"], room_key);
+        assert_eq!(started["authorDid"], agent.did);
+        assert_eq!(started["space"], created["space"]);
+        assert_eq!(started["title"], "Scoped Space creation");
         let sent = Bridge::chat_result(
             chat_rpc(
                 &grant_id,

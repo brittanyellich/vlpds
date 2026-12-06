@@ -784,7 +784,10 @@ async fn activate_room(
     if !credentials::is_subject_enrolled(&app, &owner, &binding).await?
         || !draft.agents.iter().all(|agent| room.agents.iter().any(|(did, _)| did == agent))
     {
-        return Err(XrpcError::bad("RoomGrantsPending", "Chat grants for the owner and both agents are required"));
+        return Err(XrpcError::bad(
+            "RoomGrantsPending",
+            "Chat grants for the owner and every selected agent are required",
+        ));
     }
     let row = active_row(id);
     app.private_cas(

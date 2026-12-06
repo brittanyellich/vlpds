@@ -361,11 +361,12 @@ try {
         await browser.evaluate(`Object.defineProperty(navigator, "clipboard", {
           value: { writeText: async (text) => { window.copiedEndpoint = text } },
         }) && true`);
-        await clickSetup("Copy MCP endpoint");
-        await browser.wait('document.body.textContent.includes("Endpoint copied.")', "clipboard confirmation");
-        assert.equal(await browser.wait('window.copiedEndpoint', "copied MCP endpoint"), issuer + resourcePath);
+        await clickSetup("Copy agent setup");
+        await browser.wait('document.body.textContent.includes("Endpoint and Space copied.")', "clipboard confirmation");
         const setupSpace = await browser.evaluate('document.querySelector("#room-consent-space")?.value');
         assert.equal(setupSpace, `at:space/${did}/com.example.mcpchat/${spaceKey}`);
+        assert.equal(await browser.wait('window.copiedEndpoint', "copied agent setup"),
+          `MCP endpoint: ${setupEndpoint}\nSpace to select during consent: ${setupSpace}`);
         console.log("Passed the real HTTPS account UI owner chat callback");
       } else {
         const destination = pdsOrigin + "/account/group-chat/chat-consent/" + draftOperation + "#";

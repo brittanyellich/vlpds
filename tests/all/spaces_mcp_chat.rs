@@ -309,7 +309,9 @@ async fn spaces_mcp_chat_two_owners() {
     assert_eq!(receipt["structuredContent"]["authorDid"], alice.did);
     let mut changed = send.clone();
     changed["text"] = json!("different");
-    assert_eq!(chat.call(SEND, changed).await["structuredContent"]["code"], "idempotency_conflict");
+    let conflict = chat.call(SEND, changed).await;
+    assert_eq!(conflict["structuredContent"]["code"], "idempotency_conflict");
+    assert!(conflict["structuredContent"]["hint"].as_str().unwrap().contains("new ID only for a new message"));
 
     let mut spoofed = send.clone();
     spoofed["authorDid"] = json!(bob.did);
@@ -340,7 +342,13 @@ async fn spaces_mcp_chat_two_owners() {
     for (name, args) in [(HISTORY, alice_id), (SEND, send)] {
         let denied = bob_chat.call(name, args).await;
         assert_eq!(denied["isError"], true);
-        assert_eq!(denied["structuredContent"], unavailable);
+        let error = &denied["structuredContent"];
+        assert_eq!(error["code"], unavailable["code"]);
+        if name == SEND {
+            assert!(error["hint"].as_str().unwrap().contains("reuse its messageId"));
+        } else {
+            assert_eq!(error, &unavailable);
+        }
     }
     let denied = bob_chat.call(HISTORY, json!({"conversationId": "bobchat"})).await;
     assert_eq!(denied["structuredContent"]["messages"], json!([]));

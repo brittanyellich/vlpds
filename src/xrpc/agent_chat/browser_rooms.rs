@@ -158,7 +158,7 @@ impl Mount {
             title: draft.title.clone(),
             space,
             owner: owner.into(),
-            humans: vec![owner.into()],
+            humans: std::iter::once(owner.to_owned()).chain(draft.humans.iter().cloned()).collect(),
             agents: Vec::new(),
             history_agents: draft.agents.clone(),
         };
@@ -200,6 +200,16 @@ impl Mount {
             }
         }
         Err(unavailable())
+    }
+
+    async fn browser_room(&self, app: &App, did: &str, id: &str, owner: Option<String>) -> XResult<Room> {
+        let Some(owner) = owner else { return self.room(app, did, id).await };
+        if !self.room_setup {
+            return Err(unavailable());
+        }
+        let invite = RoomInvitation { owner, operation_id: id.to_owned() };
+        let (draft, _) = invited_room(app, &invite, did).await?;
+        self.active_setup_room(app, &invite.owner, id, &draft).await?.ok_or_else(unavailable)
     }
 
     /// Trusted local enrollment. Requires an active full browser session
@@ -254,6 +264,9 @@ impl Mount {
         if self.room_setup {
             routes = routes
                 .route("/xrpc/vlpds.groupChat.listInviteableAgents", get(list_inviteable_agents))
+                .route("/xrpc/vlpds.groupChat.getRoomInvitation", get(get_room_invitation))
+                .route("/xrpc/vlpds.groupChat.beginInviteeChat", post(begin_invitee_chat))
+                .route("/xrpc/vlpds.groupChat.finishInviteeChat", post(finish_invitee_chat))
                 .route("/xrpc/vlpds.groupChat.prepareRoom", post(prepare_room))
                 .route("/xrpc/vlpds.groupChat.registerRoomManagement", post(register_room_management))
                 .route("/xrpc/vlpds.groupChat.createRoomSpace", post(create_room_space))
@@ -301,10 +314,11 @@ async fn list_rooms(
         for (operation, draft) in drafts {
             if !mount.rooms.iter().any(|room| room.id == operation) {
                 if let Some(room) = mount.active_setup_room(&app, &did, &operation, &draft).await? {
-                    result["rooms"]
-                        .as_array_mut()
-                        .ok_or_else(unavailable)?
-                        .push(json!({"id": room.id, "title": room.title}));
+                    let mut entry = json!({"id": room.id, "title": room.title});
+                    if !read_only && !draft.humans.is_empty() {
+                        entry["hasHumanInvitees"] = json!(true);
+                    }
+                    result["rooms"].as_array_mut().ok_or_else(unavailable)?.push(entry);
                     continue;
                 }
             }
@@ -345,6 +359,8 @@ async fn list_rooms(
         if !read_only {
             result["setupDrafts"] = json!(summaries);
             result["mcpResource"] = json!(mount.resource);
+            result["humanInvitations"] =
+                json!(app.config.preview_oauth_client.as_ref().is_none_or(|client| client.allows_draft_room_humans()));
         }
     }
     Ok(Json(result))
@@ -358,6 +374,87 @@ fn setup_space(owner: &str, operation: &str) -> XResult<Space> {
     let digest = Sha256::digest(format!("group-chat-space/v1\0{owner}\0{operation}"));
     let key = format!("room{}", hex::encode(&digest[..16]));
     Space::parse(&format!("{}{owner}/{ROOM_SPACE_TYPE}/{key}", vlatproto::syntax::SPACE_URI_PREFIX))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomInvitation {
+    owner: String,
+    operation_id: String,
+}
+
+async fn invited_room(app: &App, invite: &RoomInvitation, subject: &str) -> XResult<(SetupDraft, Space)> {
+    if !valid_id(&invite.operation_id) || !vlatproto::syntax::valid_did(&invite.owner) {
+        return Err(unavailable());
+    }
+    let (_, mut drafts) = setup_drafts(app, &invite.owner).await?;
+    let draft = drafts
+        .remove(&invite.operation_id)
+        .filter(|draft| draft.humans.iter().any(|did| did == subject))
+        .ok_or_else(unavailable)?;
+    if app.get_private(&invite.owner, &active_row(&invite.operation_id)).await?.is_none() {
+        return Err(unavailable());
+    }
+    let space = setup_space(&invite.owner, &invite.operation_id)?;
+    let row = space_policy::live_space(app, &space).await.map_err(|_| unavailable())?;
+    if !is_setup_policy(&row.policy)
+        || !space_policy::authorize_repo(app, &space, &row, Some(subject), "read", None).await?
+        || !space_policy::authorize_repo(app, &space, &row, Some(subject), "write", None).await?
+    {
+        return Err(unavailable());
+    }
+    Ok((draft, space))
+}
+
+async fn get_room_invitation(
+    State(app): State<Arc<App>>,
+    Auth(creds): Auth,
+    Query(invite): Query<RoomInvitation>,
+) -> XResult<Json<Value>> {
+    let subject = active_owner(&app, &creds).await?;
+    let (draft, space) = invited_room(&app, &invite, &subject).await?;
+    let binding = Binding { agent: subject.clone(), space: space.uri.clone() };
+    let ready = credentials::is_subject_enrolled(&app, &subject, &binding).await?;
+    Ok(Json(json!({"title": draft.title, "space": space.uri, "chatReady": ready})))
+}
+
+async fn begin_invitee_chat(
+    State(app): State<Arc<App>>,
+    Extension(mount): Extension<Mount>,
+    Auth(creds): Auth,
+    Json(invite): Json<RoomInvitation>,
+) -> XResult<Json<super::enrollment::Authorization>> {
+    let subject = active_owner(&app, &creds).await?;
+    let (_, space) = invited_room(&app, &invite, &subject).await?;
+    let binding = Binding { agent: subject.clone(), space: space.uri };
+    let redirect = browser_consent_redirect(&app, &invite.operation_id);
+    super::enrollment::start_browser(&app, &mount.oauth, &subject, &binding, &redirect, &invite.operation_id)
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InviteeChatCallback {
+    invitation: RoomInvitation,
+    state: String,
+    issuer: String,
+    code: String,
+}
+
+async fn finish_invitee_chat(
+    State(app): State<Arc<App>>,
+    Extension(mount): Extension<Mount>,
+    Auth(creds): Auth,
+    Json(input): Json<InviteeChatCallback>,
+) -> XResult<Json<Value>> {
+    let subject = active_owner(&app, &creds).await?;
+    let (_, space) = invited_room(&app, &input.invitation, &subject).await?;
+    let binding = Binding { agent: subject.clone(), space: space.uri };
+    let callback = super::enrollment::Callback { state: &input.state, issuer: &input.issuer, code: &input.code };
+    super::enrollment::finish_browser(&app, &mount.oauth, &subject, &binding, callback).await?;
+    invited_room(&app, &input.invitation, &subject).await?;
+    Ok(Json(json!({"chatReady": true})))
 }
 
 async fn list_inviteable_agents(State(app): State<Arc<App>>, Auth(creds): Auth) -> XResult<Json<Value>> {
@@ -436,6 +533,8 @@ async fn verify_setup_agents(app: &App, owner: &str, draft: &SetupDraft) -> XRes
 struct SetupDraft {
     title: String,
     agents: Vec<String>,
+    #[serde(default)]
+    humans: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -444,6 +543,8 @@ pub(crate) struct SetupInput {
     operation_id: String,
     title: String,
     agents: Vec<String>,
+    #[serde(default)]
+    humans: Vec<String>,
 }
 
 type SetupDrafts = BTreeMap<String, SetupDraft>;
@@ -460,7 +561,10 @@ async fn load_setup_drafts(app: &App, did: &str) -> XResult<(Option<bytes::Bytes
 async fn setup_drafts(app: &App, did: &str) -> XResult<(Option<bytes::Bytes>, SetupDrafts)> {
     let (raw, mut drafts) = load_setup_drafts(app, did).await?;
     if let Some(client) = &app.config.preview_oauth_client {
-        drafts.retain(|_, draft| client.allows_draft_room(did, &draft.agents));
+        drafts.retain(|_, draft| {
+            client.allows_draft_room(did, &draft.agents)
+                && (draft.humans.is_empty() || client.allows_draft_room_humans())
+        });
     }
     Ok((raw, drafts))
 }
@@ -472,8 +576,11 @@ async fn prepare_room(
 ) -> XResult<Json<Value>> {
     let owner = match &creds {
         Credentials::OAuth { did, scopes, .. }
-            if scopes
-                .has(&format!("rpc:vlpds.groupChat.prepareRoom?aud={}%23group_chat_setup", app.config.service_did)) =>
+            if input.humans.is_empty()
+                && scopes.has(&format!(
+                    "rpc:vlpds.groupChat.prepareRoom?aud={}%23group_chat_setup",
+                    app.config.service_did
+                )) =>
         {
             if internal::account_anywhere(&app, did).await?.status.is_some() {
                 return Err(XrpcError::auth("An active owner account is required"));
@@ -511,7 +618,29 @@ pub(crate) async fn save_room_draft_checked(
     {
         return Err(XrpcError::bad("InvalidRequest", "Enter a title and one to sixteen distinct agent DIDs"));
     }
-    let draft = SetupDraft { title: title.to_owned(), agents };
+    let mut humans = input.humans;
+    humans.sort_unstable();
+    if !humans.is_empty()
+        && (grant.is_some()
+            || app.config.preview_oauth_client.as_ref().is_some_and(|client| !client.allows_draft_room_humans()))
+    {
+        return Err(unavailable());
+    }
+    if humans.len() > 15
+        || humans.windows(2).any(|pair| pair[0] == pair[1])
+        || humans.iter().any(|did| did == owner || agents.contains(did) || !vlatproto::syntax::valid_did(did))
+    {
+        return Err(XrpcError::bad(
+            "InvalidRequest",
+            "Enter up to fifteen distinct human DIDs separate from the owner and agents",
+        ));
+    }
+    for did in &humans {
+        if !internal::account_anywhere(app, did).await.is_ok_and(|account| account.status.is_none()) {
+            return Err(XrpcError::bad("ParticipantUnavailable", "Each invited human must have an active account"));
+        }
+    }
+    let draft = SetupDraft { title: title.to_owned(), agents, humans };
     let space = setup_space(owner, &input.operation_id)?;
     let result = || {
         json!({
@@ -720,6 +849,14 @@ pub(crate) async fn setup_participant_bindings(app: &App, owner: &str) -> XResul
     Ok(bindings)
 }
 
+fn browser_consent_redirect(app: &App, operation: &str) -> String {
+    app.config
+        .preview_oauth_client
+        .as_ref()
+        .map(|client| client.redirect().to_owned())
+        .unwrap_or_else(|| format!("{}/account/group-chat/chat-consent/{operation}", app.public_url))
+}
+
 async fn begin_owner_chat(
     State(app): State<Arc<App>>,
     Extension(mount): Extension<Mount>,
@@ -728,12 +865,7 @@ async fn begin_owner_chat(
 ) -> XResult<Json<super::enrollment::Authorization>> {
     let owner = active_owner(&app, &creds).await?;
     let binding = setup_owner_binding(&app, &owner, &input.operation_id).await?;
-    let redirect = app
-        .config
-        .preview_oauth_client
-        .as_ref()
-        .map(|client| client.redirect().to_owned())
-        .unwrap_or_else(|| format!("{}/account/group-chat/chat-consent/{}", app.public_url, input.operation_id));
+    let redirect = browser_consent_redirect(&app, &input.operation_id);
     super::enrollment::start_browser(&app, &mount.oauth, &owner, &binding, &redirect, &input.operation_id)
         .await
         .map(Json)
@@ -809,9 +941,9 @@ async fn setup_members_present(
     row: &crate::space::rows::SpaceRow,
     draft: &SetupDraft,
 ) -> XResult<bool> {
-    for agent in &draft.agents {
+    for member in draft.agents.iter().chain(&draft.humans) {
         for access in ["read", "write"] {
-            if !space_policy::authorize_repo(app, space, row, Some(agent), access, None).await? {
+            if !space_policy::authorize_repo(app, space, row, Some(member), access, None).await? {
                 return Ok(false);
             }
         }
@@ -867,7 +999,8 @@ async fn approve_room_members(
             "Use Spaces to review this room's current membership",
         ));
     }
-    let members: Vec<_> = draft.agents.iter().map(|did| json!({"did": did, "read": true, "write": true})).collect();
+    let members: Vec<_> =
+        draft.agents.iter().chain(&draft.humans).map(|did| json!({"did": did, "read": true, "write": true})).collect();
     space_policy::put_members(
         State(app),
         Auth(creds),
@@ -883,6 +1016,7 @@ async fn approve_room_members(
 #[serde(deny_unknown_fields)]
 struct HistoryQuery {
     room: String,
+    owner: Option<String>,
     cursor: Option<String>,
 }
 
@@ -893,7 +1027,7 @@ async fn history(
     Query(input): Query<HistoryQuery>,
 ) -> XResult<Json<Value>> {
     let did = active_owner(&app, &creds).await?;
-    let room = mount.room(&app, &did, &input.room).await?;
+    let room = mount.browser_room(&app, &did, &input.room, input.owner).await?;
     let session = mount.session(&app, &room, &did).await?;
     let credential = session.credential().await.ok_or_else(unavailable)?;
     let repos = mount.repositories(&app, &room).await;
@@ -935,6 +1069,7 @@ async fn history(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendInput {
     room: String,
+    owner: Option<String>,
     message_id: String,
     text: String,
 }
@@ -946,7 +1081,7 @@ async fn send(
     Json(input): Json<SendInput>,
 ) -> XResult<Json<Value>> {
     let did = active_owner(&app, &creds).await?;
-    let room = mount.room(&app, &did, &input.room).await?;
+    let room = mount.browser_room(&app, &did, &input.room, input.owner).await?;
     if !valid_id(&input.message_id) || input.text.trim().is_empty() || input.text.chars().count() > 4096 {
         return Err(XrpcError::bad("InvalidRequest", "Expected a message ID and up to 4096 characters"));
     }

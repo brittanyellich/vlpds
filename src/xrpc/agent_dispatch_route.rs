@@ -206,8 +206,14 @@ impl Mount {
                         }
                     }
                 }
+                let mut room_title = None;
                 if let Some(rooms) = &rooms {
-                    repos.extend(rooms.room_history_repositories(&app, &admission.binding.space, grant, &repos).await);
+                    if let Some((title, history_repos)) =
+                        rooms.admitted_room_history(&app, &admission.binding.space, grant, &repos).await
+                    {
+                        room_title = Some(title);
+                        repos.extend(history_repos);
+                    }
                 } else if participant_grants.is_none() {
                     let Ok(prior) =
                         super::agent_grant_recovery::prior_participants(&app, grant, &admission.binding).await
@@ -218,8 +224,15 @@ impl Mount {
                 }
                 repos.sort_unstable();
                 repos.dedup();
-                let open =
-                    |scope| super::agent_chat::runtime::Session::open_shared(&app, scope, oauth.clone(), repos.clone());
+                let open = |scope| {
+                    super::agent_chat::runtime::Session::open_shared(
+                        &app,
+                        scope,
+                        oauth.clone(),
+                        repos.clone(),
+                        room_title.clone(),
+                    )
+                };
                 dispatch_scoped(&app, &open, admission, &body).await
             }
         })?;

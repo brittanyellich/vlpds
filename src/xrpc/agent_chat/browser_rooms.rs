@@ -114,40 +114,34 @@ impl Mount {
         self
     }
 
-    pub(in crate::xrpc) async fn room_history_repositories(
+    pub(in crate::xrpc) async fn admitted_room_history(
         &self,
         app: &App,
         space: &str,
         grant: Grant<'_>,
         agents: &[String],
-    ) -> Vec<String> {
+    ) -> Option<(String, Vec<String>)> {
         if grant.issuer != self.issuer || grant.resource != self.resource {
-            return Vec::new();
+            return None;
         }
         let room = if let Some(room) = self.rooms.iter().find(|room| room.space == space) {
             room.clone()
         } else if self.room_setup {
-            let Ok((_, drafts)) = setup_drafts(app, grant.owner).await else { return Vec::new() };
-            let Some((id, draft)) = drafts
+            let (_, drafts) = setup_drafts(app, grant.owner).await.ok()?;
+            let (id, draft) = drafts
                 .iter()
-                .find(|(id, _)| setup_space(grant.owner, id).is_ok_and(|candidate| candidate.uri == space))
-            else {
-                return Vec::new();
-            };
-            let Ok(Some(room)) = self.active_setup_room(app, grant.owner, id, draft).await else {
-                return Vec::new();
-            };
-            room
+                .find(|(id, _)| setup_space(grant.owner, id).is_ok_and(|candidate| candidate.uri == space))?;
+            self.active_setup_room(app, grant.owner, id, draft).await.ok()??
         } else {
-            return Vec::new();
+            return None;
         };
         if room.owner != grant.owner
             || !room.agents.iter().any(|(_, id)| id == grant.id)
             || !agents.iter().all(|did| room.agents.iter().any(|(agent, _)| agent == did))
         {
-            return Vec::new();
+            return None;
         }
-        self.repositories(app, &room).await
+        Some((room.title.clone(), self.repositories(app, &room).await))
     }
 
     async fn setup_room(&self, app: &App, owner: &str, id: &str, draft: &SetupDraft) -> XResult<Room> {
@@ -1025,6 +1019,8 @@ struct HistoryQuery {
     room: String,
     owner: Option<String>,
     cursor: Option<String>,
+    #[serde(rename = "resumeCursor")]
+    resume_cursor: Option<String>,
 }
 
 async fn history(
@@ -1040,6 +1036,28 @@ async fn history(
     let repos = mount.repositories(&app, &room).await;
     if !room.allows(&app, &did).await {
         return Err(unavailable());
+    }
+    if let Some(cursor) = input.resume_cursor.as_deref() {
+        if input.cursor.is_some() || cursor.len() > 16384 {
+            return Err(XrpcError::bad("InvalidHistoryCursor", "Use one valid history cursor"));
+        }
+        let mut page = session.incremental_history(&credential, repos.iter().collect(), cursor).await.map_err(
+            |code| match code {
+                "invalid_history_cursor" | "history_cursor_expired" => {
+                    XrpcError::bad("HistoryResyncRequired", "Reload room history to get a fresh checkpoint")
+                }
+                _ => unavailable(),
+            },
+        )?;
+        crate::xrpc::cas::pause_point("browser_room_before_history_response", &did).await;
+        if !room.allows(&app, &did).await {
+            return Err(unavailable());
+        }
+        if mount.repositories(&app, &room).await != repos {
+            return Err(XrpcError::bad("HistoryResyncRequired", "Room access changed. Reload room history"));
+        }
+        page.as_object_mut().ok_or_else(unavailable)?.remove("nextCursor");
+        return Ok(Json(page));
     }
     let refs: Vec<_> = repos.iter().map(String::as_str).collect();
     let mut page =

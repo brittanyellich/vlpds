@@ -929,7 +929,7 @@ async fn check_browser_rooms(
     assert!(status.success());
     let operation = "scopedcreation";
     let input = json!({"operationId": operation, "title": "Scoped Space creation",
-        "agents": [agents[0].did, agents[1].did]});
+        "agents": [agents[0].did, agents[1].did], "humans": [fixture.human.did]});
     let draft = srv
         .http
         .post(format!("{origin}/xrpc/vlpds.groupChat.prepareRoom"))
@@ -1202,7 +1202,38 @@ async fn check_browser_rooms(
     }
     assert_eq!(activate().send().await.unwrap().status(), 200);
     let listed: J = list_rooms().send().await.unwrap().json().await.unwrap();
-    assert_eq!(listed["rooms"], json!([{"id": operation, "title": "Scoped Space creation"}]));
+    assert_eq!(listed["rooms"], json!([{"id": operation, "title": "Scoped Space creation", "hasHumanInvitees": true}]));
+    let invite = |jwt: &str| {
+        srv.http
+            .get(format!("{origin}/xrpc/vlpds.groupChat.getRoomInvitation"))
+            .query(&[("owner", owner.did.as_str()), ("operationId", operation)])
+            .bearer_auth(jwt)
+    };
+    let invitation: J =
+        invite(&fixture.human.jwt).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(invitation, json!({"title": "Scoped Space creation", "space": created["space"], "chatReady": false}));
+    assert_eq!(invite(&fixture.outsider.jwt).send().await.unwrap().status(), 404);
+    let unapproved = srv
+        .http
+        .get(format!("{origin}/xrpc/vlpds.groupChat.getHistory"))
+        .query(&[("owner", owner.did.as_str()), ("room", operation)])
+        .bearer_auth(&fixture.human.jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unapproved.status(), 404);
+    let mut child = tokio::process::Command::new("node")
+        .arg("ui/scripts/test-group-chat-invitation.mjs")
+        .arg(&origin)
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let input = json!({"human": fixture.human.handle, "humanDid": fixture.human.did, "ownerDid": owner.did,
+        "oauthOrigin": s.app.public_url, "password": oauth::PASSWORD, "operation": operation});
+    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).await.unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(45), child.wait()).await.unwrap().unwrap();
+    assert!(status.success());
     let list_scope = format!("atproto rpc:vlpds.groupChat.listRooms?aud={}%23group_chat", s.app.config.service_did);
     let list_key = DpopKey::new();
     let list_client = Flow::loopback(&list_scope, &list_key);
@@ -1241,7 +1272,10 @@ async fn check_browser_rooms(
     assert!(scoped.headers().get_all("access-control-expose-headers").iter().any(|headers| {
         headers.to_str().unwrap().split(',').any(|value| value.trim().eq_ignore_ascii_case("dpop-nonce"))
     }));
-    assert_eq!(scoped.json::<J>().await.unwrap(), json!({"rooms": listed["rooms"]}));
+    assert_eq!(
+        scoped.json::<J>().await.unwrap(),
+        json!({"rooms": [{"id": operation, "title": "Scoped Space creation"}]})
+    );
     let outsider_key = DpopKey::new();
     let outsider_client = Flow::loopback(&list_scope, &outsider_key);
     let outsider_token = oauth::grant(srv, &mut Browser::default(), &outsider_client, &fixture.outsider).await;
@@ -1356,7 +1390,7 @@ async fn check_browser_rooms(
         chat_rpc("setupagent1", "spaces_chat_history", json!({"conversationId": room_key})).await.unwrap(),
     )
     .await;
-    assert_eq!(history["messages"].as_array().unwrap().len(), 3, "{history}");
+    assert_eq!(history["messages"].as_array().unwrap().len(), 4, "{history}");
     let browser_history = || srv.http.get(format!("{origin}/xrpc/vlpds.groupChat.getHistory?room={operation}"));
     let browser_messages = browser_history()
         .bearer_auth(&owner.jwt)
@@ -1368,11 +1402,12 @@ async fn check_browser_rooms(
         .json::<J>()
         .await
         .unwrap();
-    assert_eq!(browser_messages["messages"].as_array().unwrap().len(), 3, "{browser_messages}");
+    assert_eq!(browser_messages["messages"].as_array().unwrap().len(), 4, "{browser_messages}");
     let expected = std::collections::BTreeSet::from([
         (owner.did.as_str(), "Owner in new room"),
         (agents[0].did.as_str(), "Agent in new room"),
         (agents[1].did.as_str(), "Agent in new room"),
+        (fixture.human.did.as_str(), "Human invitee browser message"),
     ]);
     for view in [&history, &browser_messages] {
         let authored: std::collections::BTreeSet<_> = view["messages"]
@@ -1388,11 +1423,21 @@ async fn check_browser_rooms(
         .post(
             "com.atproto.memberspace.removeMembers",
             json!({
-                "space": created["space"], "dids": [agents[0].did],
+                "space": created["space"], "dids": [agents[0].did, fixture.human.did],
             }),
         )
         .await;
     assert_eq!(removal.status, 200);
+    assert_eq!(invite(&fixture.human.jwt).send().await.unwrap().status(), 404);
+    let removed_invitee = srv
+        .http
+        .post(format!("{origin}/xrpc/vlpds.groupChat.send"))
+        .bearer_auth(&fixture.human.jwt)
+        .json(&json!({"owner": owner.did, "room": operation, "messageId": "removedinvitee", "text": "Removed invitee"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed_invitee.status(), 404);
     let roster = recover(json!({"operation": "owner"})).await.unwrap();
     assert_eq!(roster.status(), 200);
     let roster: J = serde_json::from_slice(&axum::body::to_bytes(roster.into_body(), 8192).await.unwrap()).unwrap();

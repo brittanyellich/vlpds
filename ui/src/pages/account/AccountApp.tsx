@@ -10,7 +10,7 @@ import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
 import { loadSession, Overview } from './Overview'
 import { CreateAgent } from './CreateAgent'
-import { GroupChat, OwnerChatConsentCallback } from './GroupChat'
+import { GroupChat, OwnerChatConsentCallback, RoomInvitation } from './GroupChat'
 import { Identity } from './Identity'
 import { Security } from './Security'
 import { Collections, Records, RecordView } from './Repo'
@@ -83,6 +83,7 @@ function SignedIn({ p }: { p: string }) {
   else if (p === '/account/agents/new') page = <AgentSignup />
   else if (p === '/account/group-chat') page = <GroupChat key={s.did} />
   else if ((m = match('/account/group-chat/chat-consent/:operation', p))) page = <OwnerChatConsentCallback operation={m.operation} />
+  else if ((m = match('/account/group-chat/invite/:owner/:operation', p))) page = <RoomInvitation key={p} owner={m.owner} operation={m.operation} />
   else if ((m = match('/account/group-chat/setup/:setup', p))) page = <GroupChat key={`${s.did}/setup/${m.setup}`} setup={m.setup} />
   else if ((m = match('/account/group-chat/:room', p))) page = <GroupChat key={s.did} room={m.room} />
   else if (p === '/account/identity') page = <Identity />

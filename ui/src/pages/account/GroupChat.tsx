@@ -7,14 +7,14 @@ import { ACCOUNT_CALLBACK_PATH, beginSignIn, forgetAll, OAuthSession } from '../
 import { groupChatOAuthReady } from '../../lib/spaces'
 import './group-chat.css'
 
-type Room = { id: string; title: string }
+type Room = { id: string; title: string; owner?: string; hasHumanInvitees?: boolean }
 type SetupDraft = { title: string; agents: string[]; spaceKey: string; space?: string; spaceCreated: boolean; membershipSubmitted: boolean; membersAdded: boolean; ownerChatReady: boolean; canAuthorizeOwnerChat?: boolean; approvedAgents?: string[] }
 type Message = { authorDid: string; authorHandle?: string; messageId: string; cid: string; text: string }
 type History = { messages: Message[]; nextCursor?: string }
 const HISTORY_REFRESH_MS = 5000
 
 export function GroupChat({ room, setup }: { room?: string; setup?: string }) {
-  const catalog = useLoad<{ rooms: Room[]; setupDrafts?: Record<string, SetupDraft>; mcpResource?: string }>(() => acall('vlpds.groupChat.listRooms'), [room])
+  const catalog = useLoad<{ rooms: Room[]; setupDrafts?: Record<string, SetupDraft>; mcpResource?: string; humanInvitations?: boolean }>(() => acall('vlpds.groupChat.listRooms'), [room])
   const rooms = catalog.error ? undefined : catalog.data?.rooms
   const selected = rooms?.find((entry) => entry.id === room)
   const drafts = catalog.error ? undefined : catalog.data?.setupDrafts
@@ -46,7 +46,7 @@ export function GroupChat({ room, setup }: { room?: string; setup?: string }) {
         )}
       </Panel>
       {drafts && !setup && !room && (
-        <div id="room-setup"><RoomSetup drafts={drafts} reload={catalog.reload} /></div>
+        <div id="room-setup"><RoomSetup drafts={drafts} reload={catalog.reload} humanInvitations={catalog.data?.humanInvitations} /></div>
       )}
       {setup && catalog.data && !catalog.error && (
         review ? (
@@ -64,10 +64,48 @@ export function GroupChat({ room, setup }: { room?: string; setup?: string }) {
   )
 }
 
+function invitationPath(owner: string, operation: string) {
+  return `/account/group-chat/invite/${encodeURIComponent(owner)}/${encodeURIComponent(operation)}`
+}
+
+export function RoomInvitation({ owner, operation }: { owner: string; operation: string }) {
+  const invitation = { owner, operationId: operation }
+  const lookup = useLoad<{ title: string; space: string; chatReady: boolean }>(
+    () => acall('vlpds.groupChat.getRoomInvitation', { params: invitation }), [owner, operation])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  if (!lookup.error && lookup.data?.chatReady) return <Thread room={{ id: operation, owner, title: lookup.data.title }} />
+  return <Panel title="Room invitation">
+    <ErrorNotice error={lookup.error ?? error} />
+    {lookup.loading && <Loading />}
+    {!lookup.error && lookup.data && <>
+      <p>{lookup.data.title}</p>
+      <button type="button" className="btn primary" disabled={busy} onClick={async () => {
+        setBusy(true)
+        setError(undefined)
+        try {
+          const { authorizationUrl, state } = await acall<{ authorizationUrl: string; state: string }>(
+            'vlpds.groupChat.beginInviteeChat', { body: invitation })
+          sessionStorage.setItem(`group-chat-invite:${state}`, owner)
+          location.assign(authorizationUrl)
+        } catch (cause) {
+          setError(cause)
+          setBusy(false)
+        }
+      }}>Authorize chat access</button>
+    </>}
+    <Link to="/account/group-chat">Back to group chat</Link>
+  </Panel>
+}
+
 export function OwnerChatConsentCallback({ operation }: { operation: string }) {
   const started = useRef(false)
   const [error, setError] = useState<unknown>()
-  const back = `/account/group-chat/setup/${operation}`
+  const [inviteOwner] = useState(() => {
+    const state = new URLSearchParams(location.hash.slice(1)).get('state')
+    return state ? sessionStorage.getItem(`group-chat-invite:${state}`) : null
+  })
+  const back = inviteOwner ? invitationPath(inviteOwner, operation) : `/account/group-chat/setup/${operation}`
   useEffect(() => {
     if (started.current) return
     started.current = true
@@ -80,10 +118,14 @@ export function OwnerChatConsentCallback({ operation }: { operation: string }) {
       setError(new Error('Chat consent did not complete. Return to room setup to try again.'))
       return
     }
-    void acall('vlpds.groupChat.finishOwnerChat', { body: { operationId: operation, code, state, issuer } })
-      .then(() => navigate(back, { replace: true }), setError)
-  }, [operation, back])
-  return <Panel title="Authorize owner chat">
+    if (inviteOwner) sessionStorage.removeItem(`group-chat-invite:${state}`)
+    const method = inviteOwner ? 'vlpds.groupChat.finishInviteeChat' : 'vlpds.groupChat.finishOwnerChat'
+    const body = inviteOwner
+      ? { invitation: { owner: inviteOwner, operationId: operation }, code, state, issuer }
+      : { operationId: operation, code, state, issuer }
+    void acall(method, { body }).then(() => navigate(back, { replace: true }), setError)
+  }, [operation, back, inviteOwner])
+  return <Panel title={inviteOwner ? 'Authorize chat access' : 'Authorize owner chat'}>
     {error ? <><ErrorNotice error={error} /><Link to={back}>Return to room setup</Link></> : <Loading />}
   </Panel>
 }
@@ -244,13 +286,16 @@ function setupStatus(draft: SetupDraft) {
   return `${approved} of ${draft.agents.length} agent approvals received`
 }
 
-function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; reload: () => void }) {
+function RoomSetup({ drafts, reload, humanInvitations }: {
+  drafts: Record<string, SetupDraft>; reload: () => void; humanInvitations?: boolean
+}) {
   const [title, setTitle] = useState('')
+  const [humanDids, setHumanDids] = useState('')
   const [agentFields, setAgentFields] = useState(['', ''])
   const [selectedAgents, setSelectedAgents] = useState<string[]>([])
   const linkedAgents = useLoad<{ agents: { did: string; handle: string }[] }>(
     () => acall('vlpds.groupChat.listInviteableAgents'), [])
-  const [pending, setPending] = useState<{ operationId: string; title: string; agents: string[] }>()
+  const [pending, setPending] = useState<{ operationId: string; title: string; agents: string[]; humans: string[] }>()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<unknown>()
 
@@ -266,14 +311,18 @@ function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; rel
       setError(new Error('Each agent can only be invited once. Remove the duplicate DID to continue.'))
       return
     }
-    const next = pending?.title === title.trim() && pending.agents.length === agents.length && pending.agents.every((did, i) => did === agents[i])
-      ? pending : { operationId: crypto.randomUUID().replace(/-/g, ''), title: title.trim(), agents }
+    const humans = humanInvitations ? humanDids.split(/\s+/).filter(Boolean).sort() : []
+    const sameRoster = (previous: string[], next: string[]) =>
+      previous.length === next.length && previous.every((did, i) => did === next[i])
+    const next = pending?.title === title.trim() && sameRoster(pending.agents, agents) && sameRoster(pending.humans, humans)
+      ? pending : { operationId: crypto.randomUUID().replace(/-/g, ''), title: title.trim(), agents, humans }
     setPending(next)
     setSaving(true)
     setError(undefined)
     try {
       const { reviewPath } = await acall<{ reviewPath?: string }>('vlpds.groupChat.prepareRoom', { body: next })
       setTitle('')
+      setHumanDids('')
       setAgentFields(['', ''])
       setSelectedAgents([])
       setPending(undefined)
@@ -317,6 +366,11 @@ function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; rel
         ))}
         {agentFields.length < 16 && <button type="button" className="btn" disabled={saving}
           onClick={() => setAgentFields((fields) => [...fields, ''])}>Add another agent</button>}
+        {humanInvitations && <>
+          <label htmlFor="room-human-dids">Human invitee DIDs (optional, one per line)</label>
+          <textarea id="room-human-dids" value={humanDids} onChange={(event) => setHumanDids(event.target.value)}
+            maxLength={30735} disabled={saving} />
+        </>}
         <button type="submit" className="btn primary" disabled={saving}>Save room setup</button>
       </form>
       {!!Object.keys(drafts).length && <ul aria-label="Room setup drafts">
@@ -331,9 +385,28 @@ function RoomSetup({ drafts, reload }: { drafts: Record<string, SetupDraft>; rel
   )
 }
 
+function HumanInviteLink({ operation }: { operation: string }) {
+  const { did } = useSession()!
+  const [copied, setCopied] = useState(false)
+  const url = location.origin + invitationPath(did, operation)
+  return <div className="group-chat-compose">
+    <label htmlFor="human-invitation-link">Human invitation link</label>
+    <input id="human-invitation-link" value={url} readOnly onFocus={(event) => event.target.select()} />
+    <button type="button" className="btn" onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(url)
+        setCopied(true)
+      } catch {
+        document.getElementById('human-invitation-link')?.focus()
+      }
+    }}>Copy invitation link</button>
+    {copied && <span role="status">Invitation link copied.</span>}
+  </div>
+}
+
 function Thread({ room }: { room: Room }) {
   const [revision, setRevision] = useState(0)
-  const history = useLoad<History>(() => acall('vlpds.groupChat.getHistory', { params: { room: room.id } }), [room.id, revision])
+  const history = useLoad<History>(() => acall('vlpds.groupChat.getHistory', { params: { room: room.id, owner: room.owner } }), [room.id, room.owner, revision])
   const [older, setOlder] = useState<{ revision: number; page: History }>()
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [olderError, setOlderError] = useState<unknown>()
@@ -363,7 +436,7 @@ function Thread({ room }: { room: Room }) {
     setLoadingOlder(true)
     setOlderError(undefined)
     try {
-      const page = await acall<History>('vlpds.groupChat.getHistory', { params: { room: room.id, cursor: nextCursor } })
+      const page = await acall<History>('vlpds.groupChat.getHistory', { params: { room: room.id, owner: room.owner, cursor: nextCursor } })
       setOlder({ revision, page: { ...page, messages: [...(olderPage?.messages ?? []), ...page.messages] } })
     } catch (cause) {
       setOlderError(cause)
@@ -391,7 +464,7 @@ function Thread({ room }: { room: Room }) {
     setSending(true)
     setError(undefined)
     try {
-      await acall('vlpds.groupChat.send', { body: { room: room.id, ...pending } })
+      await acall('vlpds.groupChat.send', { body: { room: room.id, owner: room.owner, ...pending } })
       setText('')
       setRetry(undefined)
       setRevision((current) => current + 1)
@@ -407,6 +480,7 @@ function Thread({ room }: { room: Room }) {
     <Panel title={room.title} actions={<button type="button" className="btn" disabled={history.loading} onClick={() => setRevision((current) => current + 1)}>
       {history.loading ? 'Loading history…' : history.error ? 'Retry loading history' : 'Refresh history'}
     </button>}>
+      {room.hasHumanInvitees && <HumanInviteLink operation={room.id} />}
       <ErrorNotice error={history.error} />
       <ErrorNotice error={error} />
       {!history.data && !history.error && <Loading />}

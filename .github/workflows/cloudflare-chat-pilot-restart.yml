@@ -27,7 +27,10 @@ jobs:
           : "${ACCOUNT_ID:?Use the protected Cloudflare account ID}"
           [[ "$DEPLOY_TOKEN" =~ ^[a-f0-9]{64}$ && "$ACCOUNT_ID" =~ ^[a-f0-9]{32}$ ]] || exit 1
 
-          image="registry.cloudflare.com/$ACCOUNT_ID/exp713-chat-production-pilot@sha256:b33676d1b280fbdfe199ac5cabcd302baa01f67fd24d1ef397b18d897b064c3b"
+          previous="registry.cloudflare.com/$ACCOUNT_ID/exp713-chat-production-pilot@sha256:b33676d1b280fbdfe199ac5cabcd302baa01f67fd24d1ef397b18d897b064c3b"
+          image="registry.cloudflare.com/$ACCOUNT_ID/vlpds@sha256:006ba5344214236d44242b4ec0435ee4ef7993a036ef9bcc68824fa6b7ee68ba"
+          revision=d4b54478b3d4b9f64d8591c78bd43b7a32ebcacd
+          ui_asset=/assets/index-D5Kw0XPW.js
           pds=https://pds.crate.social
           admin=https://admin.crate.social
 
@@ -36,7 +39,11 @@ jobs:
               curl --config - -fsS --max-time 10 -H 'Cache-Control: no-store' "$admin/_deploy/status"
           }
           public_checks() {
-            curl -fsS --max-time 10 "$pds/xrpc/_health" >/dev/null &&
+            curl -fsS --max-time 10 "$pds/xrpc/_health" |
+              jq -e --arg revision "$revision" '.version | endswith("+" + $revision)' >/dev/null &&
+              curl -fsS --max-time 10 -H 'Cache-Control: no-cache' "$pds/account" |
+                grep -F "src=\"$ui_asset\"" >/dev/null &&
+              curl -fsS --max-time 10 "$pds$ui_asset" >/dev/null &&
               [[ "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$pds/xrpc/vlpds.groupChat.listRooms")" == 401 ]] &&
               [[ "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X POST "$pds/xrpc/vlpds.agent.dispatch")" == 404 ]]
           }
@@ -48,6 +55,11 @@ jobs:
             echo 'Pilot image and public route checks already verified.'
             exit 0
           fi
+
+          jq -e --arg previous "$previous" '.current == $previous' <<<"$before" >/dev/null || {
+            echo 'Unexpected running image. Restart was not requested.' >&2
+            exit 1
+          }
 
           code=$(printf 'header = "Authorization: Bearer %s"\n' "$DEPLOY_TOKEN" |
             curl --config - -sS --max-time 75 -o /dev/null -w '%{http_code}' -X POST     -H "X-Deploy-Image: $image" "$admin/_deploy/restart")

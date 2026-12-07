@@ -1,0 +1,74 @@
+name: Restore the previous EXP-713 Chat pilot PDS image
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: crate-pds-cloudflare-production
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: production
+    steps:
+      - name: Complete the guarded rollback to the previous Chat pilot image
+        env:
+          DEPLOY_TOKEN: ${{ secrets.VLPDS_DEPLOY_TOKEN }}
+          ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_TOKEN:?Use the protected production deployment secret}"
+          : "${ACCOUNT_ID:?Use the protected Cloudflare account ID}"
+          [[ "$DEPLOY_TOKEN" =~ ^[a-f0-9]{64}$ && "$ACCOUNT_ID" =~ ^[a-f0-9]{32}$ ]] || exit 1
+
+          image="registry.cloudflare.com/$ACCOUNT_ID/exp713-chat-production-pilot@sha256:b33676d1b280fbdfe199ac5cabcd302baa01f67fd24d1ef397b18d897b064c3b"
+          newer="registry.cloudflare.com/$ACCOUNT_ID/vlpds@sha256:006ba5344214236d44242b4ec0435ee4ef7993a036ef9bcc68824fa6b7ee68ba"
+          pds=https://pds.crate.social
+          admin=https://admin.crate.social
+
+          status() {
+            printf 'header = "Authorization: Bearer %s"\n' "$DEPLOY_TOKEN" |
+              curl --config - -fsS --max-time 10 -H 'Cache-Control: no-store' "$admin/_deploy/status"
+          }
+          public_checks() {
+            curl -fsS --max-time 10 "$pds/xrpc/_health" >/dev/null &&
+              [[ "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$pds/xrpc/vlpds.groupChat.listRooms")" == 401 ]] &&
+              [[ "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X POST "$pds/xrpc/vlpds.agent.dispatch")" == 404 ]]
+          }
+
+          curl -fsS --max-time 10 "$pds/xrpc/_health" >/dev/null
+          before=$(status)
+          jq -e --arg image "$image" '.desired == $image and .running == true' <<<"$before" >/dev/null
+          if jq -e --arg image "$image" '.current == $image' <<<"$before" >/dev/null && public_checks; then
+            echo 'Pilot image and public route checks already verified.'
+            exit 0
+          fi
+
+          jq -e --arg newer "$newer" '.current == $newer' <<<"$before" >/dev/null || {
+            echo 'Unexpected running image. Rollback restart was not requested.' >&2
+            exit 1
+          }
+
+          code=$(printf 'header = "Authorization: Bearer %s"\n' "$DEPLOY_TOKEN" |
+            curl --config - -sS --max-time 75 -o /dev/null -w '%{http_code}' -X POST     -H "X-Deploy-Image: $image" "$admin/_deploy/restart")
+          [[ "$code" == 202 ]] || { printf 'Guarded restart returned HTTP %s. Inspect state before retrying.\n' "$code" >&2; exit 1; }
+
+          deadline=$((SECONDS + 280))
+          while (( SECONDS < deadline )); do
+            if after=$(status); then
+              jq -e --arg image "$image" '.desired == $image' <<<"$after" >/dev/null
+              if jq -e --arg image "$image" '.current == $image and .running == true' <<<"$after" >/dev/null && public_checks; then
+                echo 'Guarded restart verified the exact pilot image, room authentication, and public dispatch denial.'
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          echo 'Restart acknowledged, but the pilot image and route checks did not verify.' >&2
+          exit 1

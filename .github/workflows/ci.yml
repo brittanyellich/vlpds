@@ -76,19 +76,25 @@ jobs:
           retention-days: 1
 
 
-      # Cargo's default integration run skips the Chromium fixture.
+      # Run this separately even if the regular integration suite fails.
+      # Keep the regular suite's failure as a failure of this job.
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        id: chat-node
+        if: ${{ !cancelled() && (steps.integration.outcome == 'success' || steps.integration.outcome == 'failure') }}
         with:
           node-version: "26.12.1"
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - name: Build the account UI and install Chromium for Chat acceptance
+        id: chat-browser-setup
+        if: ${{ !cancelled() && steps.chat-node.outcome == 'success' }}
         working-directory: ui
         run: |
           npm ci --no-audit --no-fund
           npm run build
           ./node_modules/.bin/playwright install --with-deps chromium
       - name: Disposable browser-to-agent Chat acceptance
+        if: ${{ !cancelled() && steps.chat-browser-setup.outcome == 'success' }}
         timeout-minutes: 5
         run: |
           test_name=ident_link_binding::browser_room_list_opens_private_thread_for_admitted_humans

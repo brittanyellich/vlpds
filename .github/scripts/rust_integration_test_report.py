@@ -21,6 +21,11 @@ FAILED = re.compile(rb"^test ([A-Za-z_][A-Za-z0-9_:]{0,511}) \.\.\. FAILED\s*$")
 PANIC_LOCATION = re.compile(
     rb"^thread '[^\r\n']{1,512}'(?: \([0-9]{1,20}\))? panicked at "
     rb"(tests/[A-Za-z0-9_/-]{1,240}\.rs):([1-9][0-9]{0,6}):([1-9][0-9]{0,6}):\r?\n$")
+FANOUT_TEST = b"spaces_sync::one_slow_syncer_holds_up_nobody"
+FANOUT_CHAIN = re.compile(
+    rb"^fanout-chain expected=([0-9]{1,2}) arrival=([0-9]{1,2})"
+    rb"(?: observed=([0-9]{1,2}|unseen) direction=(behind|ahead|unknown))?"
+    rb" class=(fork|reorder|forward-gap-candidate|missing-revision)\r?\n$")
 TEST_FUNCTION = re.compile(
     r"^\s*#\[(?:tokio::)?test(?:\([^\]]*\))?\]\s*"
     r"(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
@@ -53,11 +58,26 @@ def source_locations(root):
 
 def report(stream, code, known, locations=None):
     categories, failed, observed_locations = set(), set(), set()
+    fanout = None
+    fanout_panic = False
     stream.seek(0)
     while True:
         line = stream.readline(65537)
         if not line:
             break
+        if fanout_panic and fanout is None:
+            match = FANOUT_CHAIN.fullmatch(line)
+            if match:
+                expected, arrival, observed, direction, classification = match.groups()
+                if int(arrival) == int(expected) + 1:
+                    fanout = {
+                        "expectedPredecessorPosition": int(expected),
+                        "arrivalPosition": int(arrival),
+                        "observedPredecessorPosition": None if observed in (None, b"unseen") else int(observed),
+                        "predecessorDirection": direction.decode("ascii") if direction else "unknown",
+                        "classification": classification.decode("ascii"),
+                    }
+        fanout_panic = False
         if len(line) > 65536:
             while line and not line.endswith(b"\n"):
                 line = stream.readline(65537)
@@ -76,12 +96,16 @@ def report(stream, code, known, locations=None):
             number = int(location[2])
             if path in (locations or {}) and number <= locations[path]:
                 observed_locations.add((path, number))
-    return {"version": 1, "kind": "rust-integration-test-result",
+                fanout_panic = path == "tests/all/spaces_sync.rs" and line.startswith(b"thread '" + FANOUT_TEST + b"'")
+    result = {"version": 1, "kind": "rust-integration-test-result",
             "result": "passed" if code == 0 else "failed", "exitCode": code,
             "categories": sorted(categories), "observedTestFunctionLabels": sorted(failed),
             "observedPanicLocations": [{"path": path, "line": number} for path, number in sorted(observed_locations)],
             "locationsAreUnverifiedCandidates": True,
             "rawOutputRetained": False}
+    if fanout is not None and code != 0:
+        result["observedFanoutChainCandidate"] = fanout
+    return result
 
 
 def run_gate(root, output, capture):

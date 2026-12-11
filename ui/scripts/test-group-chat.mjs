@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
+import { createInterface } from 'node:readline'
 import { chromium } from 'playwright'
 
 const origin = process.argv[2]
 assert.match(origin, /^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/)
-let input = ''
-for await (const part of process.stdin) input += part
-const { human, outsider, owner, ownerDid, oauthOrigin, password, authors, agentHandles } = JSON.parse(input)
+const input = createInterface({ input: process.stdin })
+const lines = input[Symbol.asyncIterator]()
+const { human, outsider, owner, ownerDid, oauthOrigin, password, authors, agentHandles } = JSON.parse((await lines.next()).value)
 const browser = await chromium.launch(process.env.EXP713_CHROME ? { executablePath: process.env.EXP713_CHROME } : {})
 try {
   const path = '/account/group-chat'
@@ -220,6 +221,8 @@ try {
   await messages.getByText(authors[2], { exact: true }).waitFor()
   await admitted.keyboard.press('Enter')
   await messages.getByText(authors[2], { exact: true }).waitFor({ state: 'hidden' })
+  console.log('human-message-visible')
+  assert.equal((await lines.next()).value, 'agent-reply-stored')
   const reloadedHistory = admitted.waitForResponse((response) =>
     new URL(response.url()).pathname === '/xrpc/vlpds.groupChat.getHistory')
   await admitted.reload()
@@ -227,7 +230,11 @@ try {
   const historyPayload = await response.json()
   assert.ok(response.ok(), `Reloading history returned ${response.status()}: ${historyPayload.error}`)
   assert.deepEqual([...new Set(historyPayload.messages.map(({ authorDid }) => authorDid))].sort(), [...authors].sort())
-  for (const did of authors) await messages.getByTitle(did, { exact: true }).waitFor()
+  for (const did of authors) await messages.getByTitle(did, { exact: true }).first().waitFor()
+  const reply = messages.getByRole('listitem').filter({
+    has: admitted.getByText('Agent reply after reading the browser message', { exact: true }),
+  })
+  await reply.getByTitle(authors[0], { exact: true }).waitFor()
 
   const denied = await signIn(outsider)
   await denied.getByText('No private rooms are available for this account.').waitFor()
@@ -261,5 +268,6 @@ try {
   assert.deepEqual(direct, [404, 404])
   console.log('Real browser/PDS room list, private history, send, stable authors, and uninvited denial passed.')
 } finally {
+  input.close()
   await browser.close()
 }

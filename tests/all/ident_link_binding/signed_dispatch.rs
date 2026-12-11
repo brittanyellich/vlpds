@@ -485,7 +485,8 @@ impl Bridge {
             let after = json!({"conversationId": "sharedagents", "cursor": baseline["nextCursor"]});
             let delta = Self::chat_result(self.chat_call(owner, "muse", HISTORY, after).await).await;
             let messages = delta["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 1, "{delta}");
+            assert_eq!(messages.len(), 2, "{delta}");
+            assert_eq!(messages[1]["authorDid"], muse.did, "{delta}");
             assert_eq!(messages[0]["authorDid"], fixture.human.did, "{delta}");
             assert_eq!(messages[0]["authorHandle"], fixture.human.handle, "{delta}");
             let human_time =
@@ -496,11 +497,11 @@ impl Bridge {
             let complete = Self::chat_result(self.chat_call(owner, "duet", HISTORY, chronological).await).await;
             let authors: Vec<_> =
                 complete["messages"].as_array().unwrap().iter().map(|message| &message["authorDid"]).collect();
-            assert_eq!(authors, [&json!(muse.did), &json!(duet.did), &json!(fixture.human.did)]);
+            assert_eq!(authors, [&json!(muse.did), &json!(duet.did), &json!(fixture.human.did), &json!(muse.did)]);
             for id in ["muse", "duet"] {
                 let page = Self::chat_result(self.chat_call(owner, id, HISTORY, history.clone()).await).await;
                 let rows = page["messages"].as_array().unwrap();
-                assert_eq!(rows.len(), 3, "{page}");
+                assert_eq!(rows.len(), 4, "{page}");
                 assert!(
                     rows.iter().any(|row| row["authorDid"] == fixture.human.did
                         && row["text"] == "Browser-authored workshop message"),
@@ -535,7 +536,7 @@ impl Bridge {
         let messages = page["messages"].as_array().unwrap();
         assert_eq!(messages.iter().filter(|record| record["authorDid"] == duet.did).count(), 2);
         assert_eq!(messages.iter().any(|record| record["authorDid"] == muse.did), with_browser);
-        assert_eq!(messages.len(), if with_browser { 4 } else { 2 });
+        assert_eq!(messages.len(), if with_browser { 5 } else { 2 });
         if let Some(fixture) = &browser {
             check_browser_send_revocation(s, srv, fixture).await;
         }
@@ -911,7 +912,8 @@ async fn check_browser_rooms(
     owner: &Account,
     agents: [&Account; 2],
 ) {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use vlpds::xrpc::agent_chat::{HISTORY, SEND};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let transport =
@@ -932,12 +934,43 @@ async fn check_browser_rooms(
         .arg("ui/scripts/test-group-chat.mjs")
         .arg(&origin)
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let input = json!({"human":fixture.human.handle,"outsider":fixture.outsider.handle,"owner":owner.handle,"ownerDid":owner.did,"oauthOrigin":s.app.public_url,"password":oauth::PASSWORD,
         "authors":[agents[0].did,agents[1].did,fixture.human.did],"agentHandles":[agents[0].handle,agents[1].handle]});
-    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).await.unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(format!("{input}\n").as_bytes()).await.unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(45), stdout.next_line()).await.unwrap().unwrap();
+    assert_eq!(ready.as_deref(), Some("human-message-visible"));
+    let history =
+        Bridge::chat_result(bridge.chat_call(owner, "muse", HISTORY, json!({"conversationId": "sharedagents"})).await)
+            .await;
+    assert!(history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["authorDid"] == fixture.human.did && row["text"] == "Browser-authored workshop message"));
+    let reply = Bridge::chat_result(
+        bridge
+            .chat_call(
+                owner,
+                "muse",
+                SEND,
+                json!({
+                    "conversationId": "sharedagents",
+                    "messageId": "browserreply",
+                    "text": "Agent reply after reading the browser message"
+                }),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(reply["authorDid"], agents[0].did);
+    stdin.write_all(b"agent-reply-stored\n").await.unwrap();
+    drop(stdin);
     let status = tokio::time::timeout(std::time::Duration::from_secs(45), child.wait()).await.unwrap().unwrap();
     assert!(status.success());
     let operation = "scopedcreation";
@@ -1369,10 +1402,8 @@ async fn check_browser_rooms(
         .await
         .unwrap();
     assert_eq!(sent["authorDid"], owner.did);
-    let chat_rpc = |id: &str, name: &str, arguments: J| {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}})
-        .to_string();
+    let signed_rpc = |id: &str, request: J| {
+        let body = request.to_string();
         let mut claims = bridge.claims(owner, id);
         claims["body_sha256"] = json!(hex::encode(Sha256::digest(body.as_bytes())));
         srv.http
@@ -1381,8 +1412,36 @@ async fn check_browser_rooms(
             .body(body)
             .send()
     };
+    let chat_rpc = |id: &str, name: &str, arguments: J| {
+        signed_rpc(
+            id,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}),
+        )
+    };
+    let initialize = || {
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "chat-acceptance", "version": "1"}}
+        })
+    };
+    let owner_auth = owner_credentials(s, owner).await;
+    vlpds::xrpc::agent_dispatch::approve_participant(
+        &s.app,
+        &owner_auth,
+        grant(owner, "withoutintent"),
+        Binding { agent: agents[0].did.clone(), space: created["space"].as_str().unwrap().into() },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(signed_rpc("withoutintent", initialize()).await.unwrap().status(), 403);
     for (i, agent) in agents.iter().enumerate() {
         let grant_id = format!("setupagent{i}");
+        for _ in 0..2 {
+            let initialized = signed_rpc(&grant_id, initialize()).await.unwrap().error_for_status().unwrap();
+            assert!(initialized.json::<J>().await.unwrap()["result"]["serverInfo"].is_object());
+        }
         let started = Bridge::chat_result(chat_rpc(&grant_id, "spaces_chat_start", json!({})).await.unwrap()).await;
         assert_eq!(started["conversationId"], room_key);
         assert_eq!(started["authorDid"], agent.did);
@@ -1729,7 +1788,7 @@ async fn check_browser_history_revocation(
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let page: J = serde_json::from_slice(&bytes).unwrap();
     let messages = page["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 3, "{page}");
+    assert_eq!(messages.len(), 4, "{page}");
     assert!(messages.iter().any(|message| message["authorDid"] == revoked.did), "{page}");
 }
 

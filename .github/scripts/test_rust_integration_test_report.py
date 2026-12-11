@@ -20,6 +20,21 @@ class ReporterTests(unittest.TestCase):
         self.assertNotIn('PRIVATE', json.dumps(result))
         self.assertEqual(set(result['observedPanicLocations'][0]), {'path', 'line'})
 
+    def test_fanout_chain_retains_only_relative_positions_after_attributed_panic(self):
+        header = (b"thread 'spaces_sync::one_slow_syncer_holds_up_nobody' (42) "
+                  b"panicked at tests/all/spaces_sync.rs:506:3:\n")
+        marker = b"fanout-chain expected=5 arrival=6 observed=unseen direction=ahead class=forward-gap-candidate\n"
+        locations = {"tests/all/spaces_sync.rs": 600}
+        result = reporter.report(io.BytesIO(header + marker + b"PRIVATE_PAYLOAD\n"), 101, {}, locations)
+        self.assertEqual(result["observedFanoutChainCandidate"], {
+            "expectedPredecessorPosition": 5, "arrivalPosition": 6,
+            "observedPredecessorPosition": None, "predecessorDirection": "ahead",
+            "classification": "forward-gap-candidate",
+        })
+        self.assertNotIn("PRIVATE_PAYLOAD", json.dumps(result))
+        for raw in (marker, header + marker.replace(b"unseen", b"PRIVATE"), header + b"PRIVATE\n" + marker):
+            self.assertNotIn("observedFanoutChainCandidate", reporter.report(io.BytesIO(raw), 101, {}, locations))
+
     def test_malformed_unknown_truncated_and_out_of_range_locations_are_excluded(self):
         headers = [
             b"tests/all/example.rs:0:1:\n", b"tests/all/example.rs:4:1:\n",

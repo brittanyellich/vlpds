@@ -497,13 +497,27 @@ async fn one_slow_syncer_holds_up_nobody() {
         // one lease, since a new lease's first forward names the true
         // predecessor
         let a = sy.arrivals();
-        let chain: Vec<_> = a.iter().map(|x| (x.body["prevSpaceRev"].clone(), x.body["spaceRev"].clone())).collect();
         let epoch = s.app.partition(&owner.did).ok().map(|q| q.epoch);
         let one_lease = epoch == Some(p.epoch);
-        for w in a.windows(2) {
-            assert!(w[1].body["spaceRev"].as_str() > w[0].body["spaceRev"].as_str(), "out of order: {chain:?}");
-            if one_lease {
-                assert_eq!(w[1].body["prevSpaceRev"], w[0].body["spaceRev"], "no gap: {chain:?}");
+        for (expected, pair) in a.windows(2).enumerate() {
+            let last = pair[0].body["spaceRev"].as_str();
+            let current = pair[1].body["spaceRev"].as_str();
+            assert!(current > last, "fanout-chain expected={expected} arrival={} class=reorder", expected + 1);
+            let predecessor = pair[1].body["prevSpaceRev"].as_str();
+            if one_lease && predecessor != last {
+                let observed = predecessor
+                    .and_then(|rev| a.iter().position(|arrival| arrival.body["spaceRev"].as_str() == Some(rev)));
+                let (direction, class) = match (predecessor, last, current) {
+                    (Some(prev), Some(last), Some(_)) if prev < last => ("behind", "fork"),
+                    (Some(prev), Some(_), Some(current)) if prev >= current => ("ahead", "reorder"),
+                    (Some(_), Some(_), Some(_)) => ("ahead", "forward-gap-candidate"),
+                    _ => ("unknown", "missing-revision"),
+                };
+                let observed = observed.map_or_else(|| "unseen".to_owned(), |position| position.to_string());
+                panic!(
+                    "fanout-chain expected={expected} arrival={} observed={observed} direction={direction} class={class}",
+                    expected + 1
+                );
             }
         }
         if !one_lease {

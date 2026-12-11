@@ -18,7 +18,7 @@ const MAX_TXT_BYTES: usize = 4096;
 const SUBDOMAIN: &str = "_atproto";
 const PREFIX: &str = "did=";
 
-/// Each record's character-strings joined.
+/// Each record's character-strings joined. An absent name or TXT RRset returns an empty list.
 pub trait TxtResolver: Send + Sync {
     fn txt<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>>;
 }
@@ -33,16 +33,26 @@ impl std::fmt::Debug for TxtResolverRef {
     }
 }
 
-struct SystemTxt;
+struct HickoryTxt(Result<hickory_resolver::TokioResolver, String>);
 
-static SYSTEM: LazyLock<Option<hickory_resolver::TokioResolver>> =
-    LazyLock::new(|| hickory_resolver::TokioResolver::builder_tokio().and_then(|b| b.build()).ok());
+/// Use the public Cloudflare DNS-over-HTTPS service for handle proofs.
+pub fn cloudflare_https() -> Result<TxtResolverRef, hickory_resolver::net::NetError> {
+    use hickory_resolver::config::{ResolverConfig, CLOUDFLARE};
+    let resolver =
+        hickory_resolver::TokioResolver::builder_with_config(ResolverConfig::https(&CLOUDFLARE), Default::default())
+            .build()?;
+    Ok(TxtResolverRef(Arc::new(HickoryTxt(Ok(resolver)))))
+}
 
-impl TxtResolver for SystemTxt {
+impl TxtResolver for HickoryTxt {
     fn txt<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
         Box::pin(async move {
-            let r = SYSTEM.as_ref().ok_or("DNS resolver unavailable")?;
-            let lookup = r.txt_lookup(name).await.map_err(|e| e.to_string())?;
+            let r = self.0.as_ref().map_err(Clone::clone)?;
+            let lookup = match r.txt_lookup(name).await {
+                Ok(lookup) => lookup,
+                Err(e) if e.is_no_records_found() => return Ok(Vec::new()),
+                Err(e) => return Err(e.to_string()),
+            };
             Ok(lookup
                 .answers()
                 .iter()
@@ -50,7 +60,7 @@ impl TxtResolver for SystemTxt {
                     RData::TXT(txt) => Some(txt),
                     _ => None,
                 })
-                .take(MAX_TXT_RECORDS)
+                .take(MAX_TXT_RECORDS + 1)
                 .map(|txt| txt.txt_data.iter().map(|c| String::from_utf8_lossy(c).into_owned()).collect::<String>())
                 .collect())
         })
@@ -58,7 +68,11 @@ impl TxtResolver for SystemTxt {
 }
 
 pub fn resolver(configured: Option<&TxtResolverRef>) -> Arc<dyn TxtResolver> {
-    static DEFAULT: LazyLock<Arc<dyn TxtResolver>> = LazyLock::new(|| Arc::new(SystemTxt));
+    static DEFAULT: LazyLock<Arc<dyn TxtResolver>> = LazyLock::new(|| {
+        let resolver =
+            hickory_resolver::TokioResolver::builder_tokio().and_then(|b| b.build()).map_err(|e| e.to_string());
+        Arc::new(HickoryTxt(resolver))
+    });
     configured.map(|r| r.0.clone()).unwrap_or_else(|| DEFAULT.clone())
 }
 
@@ -83,17 +97,18 @@ pub enum DnsAnswer {
     One(String),
     /// Several `did=` records, which prove nothing.
     Several,
-    /// No `did=` record, no such name, or no answer in time.
+    /// No `did=` record or no such name.
     Nothing,
+    Unavailable,
 }
 
 fn dns_answer(records: &[String]) -> DnsAnswer {
-    let found: Vec<&str> = records
-        .iter()
-        .take(MAX_TXT_RECORDS)
-        .filter(|r| r.len() <= MAX_TXT_BYTES)
-        .filter_map(|r| r.strip_prefix(PREFIX))
-        .collect();
+    // An incomplete RRset cannot establish that the proof is unique.
+    if records.len() > MAX_TXT_RECORDS {
+        return DnsAnswer::Unavailable;
+    }
+    let found: Vec<&str> =
+        records.iter().filter(|r| r.len() <= MAX_TXT_BYTES).filter_map(|r| r.strip_prefix(PREFIX)).collect();
     match found.as_slice() {
         [did] => DnsAnswer::One(did.to_string()),
         [] => DnsAnswer::Nothing,
@@ -105,7 +120,14 @@ pub async fn lookup_dns(r: &dyn TxtResolver, handle: &str) -> DnsAnswer {
     let name = format!("{SUBDOMAIN}.{handle}.");
     match tokio::time::timeout(TIMEOUT, r.txt(&name)).await {
         Ok(Ok(records)) => dns_answer(&records),
-        _ => DnsAnswer::Nothing,
+        Ok(Err(error)) => {
+            tracing::debug!(%name, %error, "handle TXT lookup failed");
+            DnsAnswer::Unavailable
+        }
+        Err(_) => {
+            tracing::debug!(%name, "handle TXT lookup timed out");
+            DnsAnswer::Unavailable
+        }
     }
 }
 
@@ -170,6 +192,10 @@ mod tests {
         assert_eq!(dns_answer(&s(&["did=did:plc:a", "did=did:plc:b"])), DnsAnswer::Several);
         assert_eq!(dns_answer(&s(&["foo"])), DnsAnswer::Nothing);
         assert_eq!(dns_answer(&[]), DnsAnswer::Nothing);
+        let mut over_limit = vec!["unrelated".to_string(); MAX_TXT_RECORDS + 1];
+        over_limit[0] = "did=did:plc:first".into();
+        over_limit[MAX_TXT_RECORDS] = "did=did:plc:second".into();
+        assert_eq!(dns_answer(&over_limit), DnsAnswer::Unavailable);
         let long = format!("did={}", "x".repeat(MAX_TXT_BYTES));
         assert_eq!(dns_answer(&[long, "did=did:plc:abc".into()]), one("did:plc:abc"));
     }
@@ -197,8 +223,11 @@ mod tests {
                 Box::pin(futures::future::pending())
             }
         }
-        // waits out the 3 s DNS deadline
-        let got = resolve(&Hang, "slow.test", async { Some("did:plc:http".to_string()) }).await;
+        let (dns, got) = tokio::join!(
+            lookup_dns(&Hang, "slow.test"),
+            resolve(&Hang, "slow.test", async { Some("did:plc:http".to_string()) }),
+        );
+        assert_eq!(dns, DnsAnswer::Unavailable);
         assert_eq!(got.as_deref(), Some("did:plc:http"));
     }
 }

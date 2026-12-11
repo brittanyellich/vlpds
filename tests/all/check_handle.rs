@@ -24,7 +24,12 @@ struct StubTxt(parking_lot::Mutex<HashMap<String, Vec<String>>>);
 impl vlpds::handle_resolver::TxtResolver for StubTxt {
     fn txt<'a>(&'a self, name: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<String>, String>> {
         let got = self.0.lock().get(name).cloned();
-        Box::pin(async move { got.ok_or_else(|| "NXDOMAIN".to_string()) })
+        Box::pin(async move {
+            if name == "_atproto.unavailable.external." {
+                return Err("SERVFAIL".into());
+            }
+            Ok(got.unwrap_or_default())
+        })
     }
 }
 
@@ -123,6 +128,10 @@ async fn own_domain_over_dns() {
     assert_eq!((r["status"].as_str(), r["kind"].as_str()), (Some("unverified"), Some("external")), "{r}");
     assert_eq!(r["proofRequired"], json!(true));
     assert_eq!((r["dns"]["result"].as_str(), r["http"]["result"].as_str()), (Some("none"), Some("none")), "{r}");
+
+    let unavailable = check(&s, &a, "unavailable.external").await;
+    assert_eq!(unavailable["dns"]["result"], json!("unavailable"));
+    assert_eq!(unavailable["status"], json!("unverified"));
 
     dns.set(&ext, &[&format!("did={}", b.did)]);
     let r = check(&s, &a, &ext).await;

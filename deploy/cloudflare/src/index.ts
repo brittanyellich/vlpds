@@ -83,6 +83,7 @@ export class Pds extends DurableObject<Env> {
     const values: Record<string, string> = {
       VLPDS_PUBLIC_URL: `https://${e.PUBLIC_HOST}`,
       VLPDS_HANDLE_DOMAIN: e.HANDLE_DOMAIN,
+      VLPDS_HANDLE_DNS_OVER_HTTPS: "true",
       VLPDS_SERVICE_DID: `did:web:${e.PUBLIC_HOST}`,
       VLPDS_S3_ENDPOINT: `https://${e.CF_ACCOUNT_ID}.r2.cloudflarestorage.com`,
       VLPDS_S3_REGION: "auto", VLPDS_S3_BUCKET: e.S3_BUCKET, VLPDS_PREFIX: e.S3_PREFIX,

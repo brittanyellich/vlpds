@@ -96,6 +96,9 @@ struct Args {
     public_url: String,
     #[arg(long, env = "VLPDS_HANDLE_DOMAIN", default_value = "vlpds.test")]
     handle_domain: String,
+    /// Resolve handle TXT proofs through Cloudflare over HTTPS.
+    #[arg(long, env = "VLPDS_HANDLE_DNS_OVER_HTTPS")]
+    handle_dns_over_https: bool,
     #[arg(long, env = "VLPDS_SERVICE_DID", default_value = "did:web:localhost")]
     service_did: String,
     /// Session JWT / OAuth key-derivation secret (>= 32 bytes; dev default
@@ -1719,7 +1722,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("invite epoch (ms): {e}"))?
             .unwrap_or(0),
         mod_service_did: flag_or_env(&args.mod_service_did, "PDS_MOD_SERVICE_DID"),
-        txt_resolver: None,
+        txt_resolver: args.handle_dns_over_https.then(vlpds::handle_resolver::cloudflare_https).transpose()?,
         ptr_resolver: None,
         asn_whois: (args.asn_lookup == AsnLookup::BgpTools).then(|| vlpds::asn::BGP_TOOLS.to_string()),
         asn_debounce: vlpds::asn::DEBOUNCE,

@@ -14,7 +14,7 @@ type Check = {
   message?: string | null
   proofRequired: boolean
   method?: 'dns' | 'http' | null
-  dns?: { result: 'match' | 'other' | 'several' | 'none'; did?: string | null }
+  dns?: { result: 'match' | 'other' | 'several' | 'none' | 'unavailable'; did?: string | null }
   http?: { result: 'match' | 'other' | 'none' | 'refused'; did?: string | null; detail?: string | null }
 }
 
@@ -554,6 +554,8 @@ function CheckStep({ d, method, onBack, onVerified }: { d: string; method: 'dns'
         </Notice>
       ) : check?.dns?.result === 'several' ? (
         <Notice kind="warn">There's more than one "did=" record for {d}. Keep only the one with your DID and delete the others.</Notice>
+      ) : check?.dns?.result === 'unavailable' ? (
+        <Notice kind="warn">The server couldn't complete the DNS lookup. You can try again with Check now.</Notice>
       ) : check?.status === 'unverified' ? (
         <Notice kind="info">
           {method === 'dns' ? (
@@ -610,6 +612,7 @@ function CheckRow({
   else if (result === 'match') s = <Status kind="ok">Found. It points to your account.</Status>
   else if (result === 'other') s = <Status kind="bad">Found, but it points to a different account{other ? ` (${other})` : ''}.</Status>
   else if (result === 'several') s = <Status kind="bad">Found more than one.</Status>
+  else if (result === 'unavailable') s = <Status kind="warn">DNS lookup failed.</Status>
   else if (result === 'refused') s = <Status kind="bad">{detail ?? "Can't be checked."}</Status>
   else s = <Status kind={preferred ? 'warn' : 'idle'}>Not found yet.</Status>
   return (

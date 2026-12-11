@@ -586,6 +586,7 @@ async fn check_handle(State(app): AppState, Auth(creds): Auth, Query(q): Query<C
         DnsAnswer::One(d) => ("other", Some(d.as_str())),
         DnsAnswer::Several => ("several", None),
         DnsAnswer::Nothing => ("none", None),
+        DnsAnswer::Unavailable => ("unavailable", None),
     };
     let (http_result, http_did, http_detail) = match &http {
         Ok(d) if *d == did => ("match", Some(d.as_str()), None),

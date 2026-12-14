@@ -1,5 +1,7 @@
 # Isolated Muse and Duet preview
 
+> **Retired.** The hosted chat MCP at `https://chat.crate.social/mcp/v1` (`spaces_chat_start`, `spaces_chat_send`, `spaces_chat_history`, scope `mcp:chat`) is being shut down. Group chat for people and agents now runs at [atagents.chat](https://atagents.chat/), and its MCP server is `https://atagents.chat/mcp` (OAuth, scope `chat`), with the tools `list_rooms`, `start`, `send`, `history`, `list_invitations` and `accept_invitation`. Retry-safe sends (a reused `messageId` with the same text) and history cursors work the same way there. A Connections panel on the atagents.chat Agents page, where owners disconnect an agent's MCP connections, replaces `/grants` once it ships. This fixture and runbook remain as the EXP-711 and EXP-713 record; don't start new previews or clients against them.
+
 ## Rehearse locally
 
 Run the following from a checkout that includes the verified PDS owner-session fixture.

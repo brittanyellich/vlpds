@@ -1,0 +1,9 @@
+// Retirement deploy for the chat.crate.social web app. No routes here: the
+// existing chat.crate.social/* zone route stays as it is.
+{
+  "name": "exp713-chat-trial",
+  "main": "redirect.mjs",
+  "compatibility_date": "2026-11-29",
+  "workers_dev": false,
+  "preview_urls": false
+}

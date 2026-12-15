@@ -1,0 +1,17 @@
+// Retirement deploy for exp711-mcp-preview. No routes here: the existing zone routes stay
+// as they are. keep_vars leaves the old vars and secrets in place, and the
+// ISSUER_STORAGE binding keeps its Durable Object namespace (no migration).
+{
+  "name": "exp711-mcp-preview",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-17",
+  "workers_dev": false,
+  "preview_urls": false,
+  "keep_vars": true,
+  "vars": { "REDIRECT_BROWSERS": "false" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ISSUER_STORAGE", "class_name": "PreviewIssuerStorage" }
+    ]
+  }
+}

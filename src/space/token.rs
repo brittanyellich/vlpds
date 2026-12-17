@@ -596,6 +596,18 @@ mod tests {
             let jwt = with_claims(&jwt, claims.clone(), &authority);
             assert_eq!(verify(TokenType::Credential, &jwt, &ak, NOW, None, None).unwrap_err().code, code, "{claims}");
         }
+        // A freshly minted ten-minute credential must work without sleeping,
+        // even when the issuer is ahead by the entire allowed skew.
+        for offset in [-3, -2, -1, 0, 1, CLOCK_SKEW_SECS, CLOCK_SKEW_SECS + 1] {
+            let iat = NOW + offset;
+            let fresh = with_claims(&jwt, serde_json::json!({"iat": iat, "exp": iat + 600}), &authority);
+            let result = verify(TokenType::Credential, &fresh, &ak, NOW, None, None);
+            if offset <= CLOCK_SKEW_SECS {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code, "BadJwt");
+            }
+        }
         // future issuance beyond the skew
         let future = with_claims(&jwt, serde_json::json!({"iat": NOW + 60, "exp": NOW + 660}), &authority);
         assert_eq!(verify(TokenType::Credential, &future, &ak, NOW, None, None).unwrap_err().code, "BadJwt");

@@ -250,3 +250,9 @@ to omit the origin required by CSRF checks. The login page CSP permits form
 redirects only to itself and `https://bsky.social`, the current operator OAuth
 authorization origin. If the operator moves to another authorization server,
 review and update this explicit origin rather than allowing all HTTPS sites.
+
+### Fresh Space credentials rejected as future-issued
+
+Check the verifier clock before changing JWT validation. The public Date header can reflect the edge. From a time-synchronized host, run `node scripts/check-origin-clock.mjs` in this directory. It makes one anonymous describeServer request. Only the first counted request of a new rate-limit window is conclusive. The fixed window and Space verifier use the same system clock. Positive lag means the container is behind. The bounds include one second of rounding and the request duration.
+
+Exit 0 means the measured range is within five seconds, 1 means it is wholly outside tolerance, and 2 means inconclusive. If drift is confirmed, check host time synchronization or arrange a guarded restart of the current image. Verify the clock again and retest a freshly minted credential from a separate authority. Preserve expiry, signature and revocation checks. Do not log credentials.

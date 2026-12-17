@@ -6,7 +6,7 @@ import test from 'node:test';
 const workflow = readFileSync(new URL('../../../.github/workflows/cloudflare-complete-deploy.yml', import.meta.url), 'utf8');
 const script = workflow.split('        run: |\n')[1];
 
-function complete({ mode = 'normal', digest = 'b'.repeat(64) } = {}) {
+function complete({ mode = 'normal', restartCurrent = false, digest = 'b'.repeat(64) } = {}) {
   const mock = `
 curl() {
   local arg method=GET
@@ -23,7 +23,7 @@ curl() {
     */status)
       local desired="$expected" current="$prior"
       if [ "$MODE" = mismatch ]; then desired="$prior"; fi
-      if [ "$MODE" = already ] || [ -e switched ]; then current="$expected"; fi
+      if [ "$MODE" = already ] || [ "$MODE" = staleRevision ] || [ -e switched ]; then current="$expected"; fi
       printf '{"desired":"%s","current":"%s","running":true}' "$desired" "$current";;
     */restart)
       [ "$method" = POST ] && [[ "$*" == *"X-Deploy-Image: $expected"* ]] || return 1
@@ -41,7 +41,7 @@ sleep() { :; }
   return spawnSync('bash', ['-c', 'scratch=$(mktemp -d)\ntrap \'rm -rf "$scratch"\' EXIT\ncd "$scratch"\n' + mock + script], {
     encoding: 'utf8',
     env: { ...process.env, ACCOUNT_ID: 'a'.repeat(32), DEPLOY_TOKEN: 'c'.repeat(64),
-      DIGEST: digest, REVISION: 'd'.repeat(40), UI_ASSET: '/assets/index-fixture.js', MODE: mode },
+      DIGEST: digest, REVISION: 'd'.repeat(40), UI_ASSET: '/assets/index-fixture.js', MODE: mode, RESTART_CURRENT: String(restartCurrent) },
   });
 }
 
@@ -70,4 +70,15 @@ test('an unacknowledged restart is attempted only once', () => {
   assert.equal(result.status, 1);
   assert.equal(result.stderr.match(/attempted/g)?.length, 1);
   assert.match(result.stderr, /Inspect production status/);
+});
+
+test('explicit same-image maintenance requires a matching live receipt', () => {
+  const result = complete({ mode: 'already', restartCurrent: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr.trim(), 'attempted');
+  for (const mode of ['normal', 'mismatch', 'staleRevision']) {
+    const refused = complete({ mode, restartCurrent: true });
+    assert.equal(refused.status, 1);
+    assert.doesNotMatch(refused.stderr, /attempted/);
+  }
 });

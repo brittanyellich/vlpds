@@ -3,6 +3,10 @@ name: Complete a published PDS deployment
 on:
   workflow_dispatch:
     inputs:
+      restart_current:
+        description: Restart only if the running image, desired image, public revision and UI all match the receipt
+        type: boolean
+        default: false
       digest:
         description: Verified published image SHA-256 from the deploy job (64 hex characters)
         required: true
@@ -33,6 +37,7 @@ jobs:
         env:
           DEPLOY_TOKEN: ${{ secrets.VLPDS_DEPLOY_TOKEN }}
           ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RESTART_CURRENT: ${{ inputs.restart_current }}
           DIGEST: ${{ inputs.digest }}
           REVISION: ${{ inputs.revision }}
           UI_ASSET: ${{ inputs.ui_asset }}
@@ -75,7 +80,16 @@ jobs:
             .current | select(type == "string") | select(startswith($prefix)) | ltrimstr($prefix) |
             select(test("^(vlpds|crate-pds-pds-pds)@sha256:[a-f0-9]{64}$"))
           ' <<< "$before")
-          if [[ "$previous" == "vlpds@sha256:$DIGEST" ]] && check_public; then
+          if [[ "${RESTART_CURRENT:-false}" == true ]]; then
+            # Same-image maintenance cannot complete a pending deployment.
+            if [[ "$previous" != "vlpds@sha256:$DIGEST" ]] || ! check_public; then
+              echo 'Current deployment does not match the receipt. Restart was not requested.' >&2
+              exit 1
+            fi
+            status | jq -e --arg image "$image" '
+              .desired == $image and .current == $image and .running == true
+            ' >/dev/null
+          elif [[ "$previous" == "vlpds@sha256:$DIGEST" ]] && check_public; then
             echo 'The published image, revision and UI are already live.'
             exit 0
           fi

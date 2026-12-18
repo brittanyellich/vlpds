@@ -421,3 +421,20 @@ fn dump_rows() {
     let j = serde_json::to_string_pretty(&sessions).unwrap() + "\n";
     std::fs::write(format!("{dir}/oauth-sessions.json"), j).unwrap();
 }
+
+#[test]
+fn consent_distinguishes_named_spaces_from_wildcards() {
+    let names = SpaceNames::default();
+    let mut permission = SpacePermission {
+        space_type: "com.example.group".into(),
+        authority: "self".into(),
+        skey: "notes-123".into(),
+        collection: None,
+        action: vec!["read_self".into()],
+        manage: None,
+    };
+    let text = describe_space(&permission, &names);
+    assert!(text.contains("Space key notes-123") && text.contains("read your own space repos"));
+    permission.skey = "*".into();
+    assert!(!describe_space(&permission, &names).contains("Space key"));
+}

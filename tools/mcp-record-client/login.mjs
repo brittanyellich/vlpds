@@ -35,10 +35,10 @@ export function boundedFetch(base, did, send = fetch) {
   }
 }
 
-export function loopback(callback, fetch) {
+export function loopback(callback, fetch, requested = scope) {
   return new NodeOAuthClient({
     fetch,
-    clientMetadata: buildAtprotoLoopbackClientMetadata({ scope, redirect_uris: [callback] }),
+    clientMetadata: buildAtprotoLoopbackClientMetadata({ scope: requested, redirect_uris: [callback] }),
     stateStore: store(), sessionStore: store(), requestLock: requestLocalLock,
   })
 }
@@ -147,14 +147,19 @@ async function authorize(base, did, use, signal, ready) {
   const doc = await metadata.json()
   if (doc.resource !== base + '/mcp' || doc.authorization_servers?.length !== 1 || doc.authorization_servers[0] !== base)
     throw new Error('Unexpected resource')
+  await withGrant(base, did, scope, limited, session => use(() => verify(session, base, did, limited)), signal, ready)
+  console.error('Profile URI and CID matched. Local session cleared and revocation requested.')
+}
+
+export async function withGrant(base, did, requested, limited, use, signal, ready) {
   const server = createServer()
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const origin = 'http://127.0.0.1:' + server.address().port
   const start = '/' + randomUUID()
   try {
-    const oauth = loopback(origin + '/callback', limited)
-    const auth = await oauth.authorize(did, { scope })
+    const oauth = loopback(origin + '/callback', limited, requested)
+    const auth = await oauth.authorize(did, { scope: requested })
     if (auth.origin !== base) throw new Error('Unexpected authorization server')
     signal?.throwIfAborted()
     const params = await new Promise((resolve, reject) => {
@@ -181,11 +186,10 @@ async function authorize(base, did, use, signal, ready) {
     server.closeIdleConnections()
     const { session } = await oauth.callback(params)
     try {
-      await use(() => verify(session, base, did, limited))
+      await use(session)
     } finally {
       await session.signOut()
     }
-    console.error('Profile URI and CID matched. Local session cleared and revocation requested.')
   } finally {
     if (server.listening) server.close()
     server.closeAllConnections()

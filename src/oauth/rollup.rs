@@ -1351,6 +1351,7 @@ pub fn describe_space(p: &SpacePermission, names: &SpaceNames) -> String {
         (_, "*") => format!("{kind} spaces"),
         _ => format!("{kind} spaces on {owner}"),
     };
+    let what = if p.skey == "*" { what } else { format!("{what} (Space key {})", p.skey) };
     let mut parts: Vec<String> = Vec::new();
     if p.action.iter().any(|a| a == "read") {
         parts.push("read what members share with you".into());

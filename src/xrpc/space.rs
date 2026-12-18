@@ -1961,8 +1961,10 @@ pub async fn deliver(app: &App, p: &Pending) -> Outcome {
     let sent = req.bearer_auth(jwt).timeout(NOTIFY_TIMEOUT).json(&body).send().await;
     match sent {
         Ok(r) if r.status().is_success() => Outcome::Delivered,
-        Ok(r) if retryable_status(r.status().as_u16()) => Outcome::Retry(format!("{} from {url}", r.status())),
-        Ok(r) => Outcome::Refused(format!("{} from {url}", r.status())),
+        Ok(r) if retryable_status(r.status().as_u16()) => {
+            Outcome::Retry(format!("{} from {url}", crate::space::host::describe_response(r).await))
+        }
+        Ok(r) => Outcome::Refused(format!("{} from {url}", crate::space::host::describe_response(r).await)),
         Err(e) => Outcome::Retry(crate::space::host::http_error(&url, e)),
     }
 }

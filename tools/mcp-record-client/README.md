@@ -39,3 +39,29 @@ lifetime caveat as the Crate check applies.
 The member, room authority and sampled writers must share a PDS. Only use
 a confirmed room and trusted metadata. A successful comparison does not
 prove history completeness, delivery, cross-host reads or hosted MCP parity.
+
+## Check self-authored Planner tasks or Projects events
+
+Use `npm run check-work < snapshot.json` with an independent, private snapshot
+outside the checkout. Obtain the exact record URIs and CIDs from a trusted
+export. Keep personal record values out of the input. Run each app separately.
+
+Provide `base` (trusted PDS HTTPS origin), `did` (signed-in PLC DID), `space`
+(canonical Space URI) and `records` (1–32 objects with `uri` and `cid`).
+Choose one of these two profiles.
+
+| app | Space | Accepted records |
+| --- | --- | --- |
+| `planner` | The signer's own `social.crate.planner.notebook` | `social.crate.planner.task` records with TID keys |
+| `projects` | One `social.crate.projects.boardSpace` | `social.crate.projects.event` records for the additional input field `board`, the internal board key used in event.board |
+
+For Projects, use the stored change revision in each record key, not the
+board's current revision. The checker compares the event board and revision
+with the key. It excludes catalog records, membership and invitations.
+
+The OAuth grant covers **all self-authored records in the named Space**.
+The CLI enforces the narrower record list. It reads through direct XRPC,
+recomputes each CID, requests sign-out and reports a count. The existing
+Crate MCP tool retains its document-only scope. This does not reconstruct
+a board, confirm claim or review permissions, or read a human's notebook
+on behalf of an agent. No records are created if a notebook is missing.

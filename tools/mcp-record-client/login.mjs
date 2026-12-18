@@ -1,0 +1,169 @@
+import { isDeepStrictEqual } from 'node:util'
+import { NodeOAuthClient, buildAtprotoLoopbackClientMetadata, requestLocalLock } from '@atproto/oauth-client-node'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { bridge } from './bridge.mjs'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { randomUUID } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
+
+const scope = 'atproto'
+function store() {
+  const values = new Map()
+  return { get: key => values.get(key), set: (key, value) => { values.set(key, value) }, del: key => { values.delete(key) } }
+}
+// Limit decoded response sizes before OAuth schema validation. No redirects.
+export function boundedFetch(base, did, send = fetch) {
+  return async (input, init) => {
+    const request = new Request(input, { ...init, redirect: 'error' })
+    const url = new URL(request.url)
+    const plc = url.origin === 'https://plc.directory' && request.method === 'GET' &&
+      decodeURIComponent(url.pathname) === '/' + did && !request.headers.has('authorization')
+    if (url.origin !== base && !plc) throw new Error('Unexpected OAuth destination')
+    const response = await send(request)
+    if (!response.body) return response
+    const chunks = []
+    let size = 0
+    for await (const chunk of response.body) {
+      size += chunk.byteLength
+      if (size > 256 * 1024) throw new Error('Response too large')
+      chunks.push(chunk)
+    }
+    return new Response(Buffer.concat(chunks), { status: response.status, headers: response.headers })
+  }
+}
+
+export function loopback(callback, fetch) {
+  return new NodeOAuthClient({
+    fetch,
+    clientMetadata: buildAtprotoLoopbackClientMetadata({ scope, redirect_uris: [callback] }),
+    stateStore: store(), sessionStore: store(), requestLock: requestLocalLock,
+  })
+}
+
+export async function verify(session, base, did, publicFetch = fetch) {
+  const token = await session.getTokenInfo(false)
+  if (token.expired || token.sub !== did || token.scope !== scope || token.iss !== base || ![base, base + "/"].includes(token.aud))
+    throw new Error('Unexpected grant')
+  const endpoint = new URL('/mcp', base)
+  const client = new Client({ name: 'vlpds-read-check', version: '1.0.0' })
+  try {
+    await client.connect(new StreamableHTTPClientTransport(endpoint, {
+      fetch(url, init) {
+        if (new URL(url).href !== endpoint.href || init.method !== 'POST') throw new Error('Unexpected destination')
+        return session.fetchHandler('/mcp', { ...init, redirect: 'error' })
+      },
+    }))
+    const { tools, nextCursor } = await client.listTools()
+    if (tools.length !== 1 || tools[0].name !== 'get_record' || nextCursor) throw new Error('Unexpected tool surface')
+    const args = { collection: 'app.bsky.actor.profile', rkey: 'self' }
+    const result = await client.callTool({ name: 'get_record', arguments: args })
+    const url = new URL('/xrpc/com.atproto.repo.getRecord', base)
+    url.search = new URLSearchParams({ repo: did, ...args })
+    const response = await publicFetch(url, { redirect: 'error' })
+    if (!response.ok) throw new Error('Profile unavailable')
+    const { uri, cid, value } = await response.json()
+    if (result.isError || !cid || uri !== `at://${did}/app.bsky.actor.profile/self` ||
+        result.structuredContent?.uri !== uri || result.structuredContent.cid !== cid ||
+        !value || !isDeepStrictEqual(result.structuredContent.value, value))
+      throw new Error('Profile mismatch')
+    return result.structuredContent
+  } finally {
+    await client.close()
+  }
+}
+
+export async function login(base, did, stdio = false) {
+  if (!stdio) return authorize(base, did, async read => { await read() })
+  // Start the host transport immediately. Never block initialization on consent.
+  let active
+  const local = bridge(async () => {
+    if (!active) throw new Error('Awaiting consent')
+    return active()
+  })
+  const controller = new AbortController()
+  const stopped = new Promise(resolve => {
+    local.onclose = () => { controller.abort(); resolve() }
+  })
+  const stop = () => { void local.close() }
+  process.once('SIGTERM', stop)
+  process.once('SIGINT', stop)
+  process.stdin.once('end', stop)
+  try {
+    await local.connect(new StdioServerTransport())
+    await authorize(base, did, async read => {
+      await read()
+      active = read
+      console.error('Connected. Profile verified.')
+      await stopped
+    }, controller.signal)
+  } finally {
+    active = undefined
+    process.off('SIGTERM', stop)
+    process.off('SIGINT', stop)
+    process.stdin.off('end', stop)
+    await local.close()
+  }
+}
+
+async function authorize(base, did, use, signal) {
+  const limited = boundedFetch(base, did)
+  const metadata = await limited(base + '/.well-known/oauth-protected-resource/mcp', { redirect: 'error' })
+  if (!metadata.ok) throw new Error('Discovery unavailable')
+  const doc = await metadata.json()
+  if (doc.resource !== base + '/mcp' || doc.authorization_servers?.length !== 1 || doc.authorization_servers[0] !== base)
+    throw new Error('Unexpected resource')
+  const server = createServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const origin = 'http://127.0.0.1:' + server.address().port
+  const start = '/' + randomUUID()
+  try {
+    const oauth = loopback(origin + '/callback', limited)
+    const auth = await oauth.authorize(did, { scope })
+    if (auth.origin !== base) throw new Error('Unexpected authorization server')
+    signal?.throwIfAborted()
+    const params = await new Promise((resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(new Error('Host closed')), { once: true })
+      const timer = setTimeout(() => reject(new Error('Login timed out')), 300000)
+      server.once('close', () => clearTimeout(timer))
+      server.on('request', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store')
+        res.setHeader('Referrer-Policy', 'no-referrer')
+        if (req.method !== 'GET' || req.headers.host !== new URL(origin).host)
+          return res.writeHead(403).end()
+        if (req.url === start) return res.writeHead(302, { Location: auth.href }).end()
+        if (!req.url.startsWith('/callback?')) return res.writeHead(404).end()
+        const query = new URL(req.url, origin).searchParams
+        if (!query.has('state')) return res.writeHead(400).end()
+        res.writeHead(200, { 'Content-Type': 'text/plain' }).end('Return to your assistant for the verification result.')
+        clearTimeout(timer)
+        resolve(query)
+      })
+      console.error('Open locally to approve identity-only access:', origin + start)
+    })
+    server.close()
+    server.closeIdleConnections()
+    const { session } = await oauth.callback(params)
+    try {
+      await use(() => verify(session, base, did, limited))
+    } finally {
+      await session.signOut()
+    }
+    console.error('Profile URI and CID matched. Local session cleared and revocation requested.')
+  } finally {
+    if (server.listening) server.close()
+    server.closeAllConnections()
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [base, did] = process.argv.slice(2)
+  if (!/^https:\/\/[a-z0-9.-]+$/.test(base) || !/^did:plc:[a-z2-7]{24}$/.test(did)) process.exitCode = 2
+  else await login(base, did, process.argv[4] === '--stdio').catch(() => {
+    console.error('Verification incomplete. Check discovery, consent and connected apps before retrying.')
+    process.exitCode = 1
+  })
+}

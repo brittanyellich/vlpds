@@ -60,3 +60,43 @@ app.bsky.actor.profile at key self. Compare its CID with the public XRPC result.
 Revoke the pilot grant and verify subsequent reads fail. To disable the route,
 remove the DID configuration and restart. Check both discovery and /mcp are
 unavailable. Keep existing app connections intact.
+
+## Verify an approved HTTPS pilot
+
+Use the machine where the owner can open a browser. Choose a trusted HTTPS
+PDS origin with no trailing slash and the approved account's PLC DID. Run
+these commands from tools/mcp-record-client.
+
+```sh
+npm ci --ignore-scripts
+npm test
+npm run verify-profile -- "$PDS_ORIGIN" "$ACCOUNT_DID"
+```
+
+Open the temporary loopback address on that machine within five minutes.
+Check the issuer and select the intended agent. Approve only identity
+access. The client keeps state in memory and checks the account, issuer,
+audience and exact grant before connecting. It requires the sole advertised
+tool to be get_record, reads the public profile and compares its URI and CID
+with public XRPC. It attempts sign-out even on a mismatch. If interrupted,
+review connected apps in the PDS and revoke the temporary grant there.
+
+This is a one-time acceptance check. It does not configure a persistent
+host or grant access to private records. Never paste the callback or
+authorization URL into a ticket or chat.
+
+The OAuth dependency currently pulls Zod 3. npm audit reports an oversized
+collection validation advisory with no compatible automatic fix. The client
+restricts origins, blocks redirects and caps decoded responses at 256 KiB
+before validation. Use only trusted PDS origins and revisit the dependency
+when a compatible fix ships.
+
+For a session-scoped stdio connection, configure the host to invoke Node
+directly with the absolute path to login.mjs followed by the HTTPS origin,
+PLC DID and --stdio. Run it on the same machine as the browser. The host
+can list read_agent_profile immediately. Open the temporary local link from
+the process's stderr and wait for the verification message before using the
+tool. The tool takes no arguments and checks the DID, grant, tool list and
+public profile CID on every call. Closing stdin or sending SIGTERM requests
+sign-out. A new process needs a new login. This adapter cannot read private
+documents, browse arbitrary accounts or write records.

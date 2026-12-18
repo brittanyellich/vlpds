@@ -1,1 +1,1 @@
-{"name":"vlpds-mcp-record-client","private":true,"type":"module","dependencies":{"@modelcontextprotocol/sdk":"1.32.2"}}
+{"name":"vlpds-mcp-record-client","private":true,"type":"module","dependencies":{"@atproto/oauth-client-node":"^0.6.1","@modelcontextprotocol/sdk":"1.32.2"},"scripts":{"test":"node --test login.test.mjs","verify-profile":"node login.mjs"}}

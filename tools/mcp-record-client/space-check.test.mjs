@@ -48,3 +48,67 @@ test('verify actual content, URI and CID and return just the count', async () =>
   for (const diff of [{ uri: uri + 'x' }, { cid: 'wrong' }, { value: { ...value, text: 'changed' } }])
     await assert.rejects(run(diff), /Record mismatch/)
 })
+
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { spaceTool } from './space-tool.mjs'
+
+test('MCP checks the pinned snapshot once, waits for sign-out and returns only a count', async () => {
+  const approved = Promise.withResolvers()
+  const finished = Promise.withResolvers()
+  const link = 'http://127.0.0.1:45678/00000000-0000-0000-0000-000000000000'
+  let starts = 0
+  const server = spaceTool(input, async (origin, account, requested, limited, use, signal, ready) => {
+    starts++
+    assert.deepEqual([origin, account, requested], [base, did, check.scope])
+    ready(link)
+    await approved.promise
+    await use({ getTokenInfo: async () => info, fetchHandler: async () => Response.json({ uri, cid, value }) })
+    await finished.promise
+  })
+  const [a,b] = InMemoryTransport.createLinkedPair()
+  const client = new Client({name:'fixture',version:'1'})
+  try {
+    await server.connect(b)
+    await client.connect(a)
+    const name = 'verify_own_documents'
+    assert.deepEqual((await client.listTools()).tools.map(t => t.name), [name])
+    for (const request of [{name:'create_record'}, {name,arguments:{space:'other'}}, {name,arguments:{records:[]}}]) {
+      assert.equal((await client.callTool(request)).isError, true)
+    }
+    assert.equal(starts, 0)
+    const run = async () => (await client.callTool({name})).content[0].text
+    assert.deepEqual(await Promise.all([run(),run()]), Array(2).fill('Approve reading your own records in the configured Space locally, then retry: ' + link))
+    approved.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.match(await run(), /Checking/)
+    finished.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(await run(), 'Verified document CIDs: 1')
+    assert.equal(starts, 1)
+  } finally {
+    await client.close()
+    await server.close()
+  }
+})
+
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { fileURLToPath } from 'node:url'
+
+test('stdio discovery exposes no snapshot or write tool and makes no login request', async () => {
+  const client = new Client({name:'fixture',version:'1'})
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('./space-tool.mjs', import.meta.url))],
+    env: { VLPDS_SPACE_SNAPSHOT: JSON.stringify(input) },
+  })
+  try {
+    await client.connect(transport)
+    const listing = await client.listTools()
+    assert.deepEqual(listing.tools.map(t => t.name), ['verify_own_documents'])
+    for (const field of [did, owner, cid, space]) assert.ok(!JSON.stringify(listing).includes(field))
+    assert.equal((await client.callTool({name:'verify_own_documents',arguments:{repo:owner}})).isError, true)
+  } finally {
+    await client.close()
+  }
+})

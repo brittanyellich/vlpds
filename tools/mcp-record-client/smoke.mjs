@@ -12,7 +12,7 @@ import {
 const { base, access, jwk } = JSON.parse(await text(process.stdin))
 assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/)
 const endpoint = new URL('/mcp', base)
-const metadata = new URL('/.well-known/oauth-protected-resource/mcp', base)
+
 const local = (url, init) => {
   assert.equal(new URL(url).origin, base)
   return fetch(url, { ...init, redirect: 'error' })
@@ -22,7 +22,11 @@ const probe = await local(endpoint, {
   body: JSON.stringify({ jsonrpc: '2.0', method: 'initialize', id: 1 }),
 })
 assert.equal(probe.status, 401)
-assert.equal(probe.headers.get('www-authenticate'), `DPoP resource_metadata="${metadata}", scope="atproto"`)
+const challenge = probe.headers.get('www-authenticate')
+const match = /^DPoP resource_metadata="([^"]+)", scope="atproto"$/.exec(challenge)
+assert.ok(match)
+const metadata = new URL(match[1])
+assert.equal(metadata.href, base + '/.well-known/oauth-protected-resource/mcp')
 const resource = await discoverOAuthProtectedResourceMetadata(endpoint, { resourceMetadataUrl: metadata }, local)
 assert.equal(resource.resource, endpoint.href)
 assert.deepEqual(resource.authorization_servers, [base])

@@ -125,7 +125,7 @@ impl RecordBody {
         Ok(v)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "mcp-record-pilot"))]
     pub fn new(nsid: &str, body: Vec<u8>) -> RecordBody {
         let nsid = crate::lexicon::has_input_schema(nsid).then(|| nsid.to_string());
         RecordBody { body, nsid }

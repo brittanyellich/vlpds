@@ -14,7 +14,10 @@ export function bridge(read) {
     if (params.name !== 'read_agent_profile' || Object.keys(params.arguments ?? {}).length)
       return { isError: true, content: [{ type: 'text', text: 'Only read_agent_profile without arguments is supported.' }] }
     try {
-      const { uri, cid, value } = await read()
+      const result = await read()
+      if (result?.link) return { isError: true, content: [{ type: 'text', text: 'Approve identity-only access locally, then retry: ' + result.link }] }
+      if (result?.pending) return { isError: true, content: [{ type: 'text', text: 'Finishing sign-in. Retry shortly.' }] }
+      const { uri, cid, value } = result
       if (!uri || !cid || !value) throw new Error()
       return { content: [{ type: 'text', text: JSON.stringify({ uri, cid, value }) }] }
     } catch {

@@ -2372,9 +2372,16 @@ async fn otto_mcp_record_consent() {
     let mut changed = write;
     changed["arguments"]["record"]["text"] = json!("overwrite");
     assert_eq!(call(&s, &key, &token, "tools/call", changed).await.body["result"]["isError"], true);
-    let got = call(&s, &key, &token, "tools/call", read).await.body;
+    let got = call(&s, &key, &token, "tools/call", read.clone()).await.body;
     assert_eq!(got["result"]["structuredContent"]["value"]["text"], "hello world");
     assert_eq!(got["result"]["structuredContent"]["cid"], result["cid"]);
+    // The Node OAuth client revokes its access token on sign-out. Exercise
+    // the same request and check the resource with a fresh DPoP proof.
+    let revoked = as_post(&s, &key, "/oauth/revoke", &[("client_id", &flow.client_id), ("token", &token)]).await;
+    assert_eq!(revoked.status, 200);
+    let after = call(&s, &key, &token, "tools/call", read).await;
+    assert_eq!(after.status, 401);
+    assert_eq!(after.body["error"], "invalid_token");
 }
 
 #[cfg(feature = "mcp-record-pilot")]

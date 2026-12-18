@@ -94,9 +94,7 @@ when a compatible fix ships.
 For a session-scoped stdio connection, configure the host to invoke Node
 directly with the absolute path to login.mjs followed by the HTTPS origin,
 PLC DID and --stdio. Run it on the same machine as the browser. The host
-can list read_agent_profile immediately. Open the temporary local link from
-the process's stderr and wait for the verification message before using the
-tool. The tool takes no arguments and checks the DID, grant, tool list and
+can list read_agent_profile immediately. The first call starts sign-in. Open the returned loopback link on the same machine, approve identity access and retry the tool. Concurrent calls share one login attempt. Timeout or refusal clears the attempt. The tool takes no arguments and checks the DID, grant, tool list and
 public profile CID on every call. Closing stdin or sending SIGTERM requests
 sign-out. A new process needs a new login. This adapter cannot read private
 documents, browse arbitrary accounts or write records.

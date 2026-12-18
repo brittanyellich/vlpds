@@ -101,3 +101,43 @@ test('reject different profile content even with the expected CID field', async 
   await assert.rejects(verify(fixture(['get_record']), base, did,
     async () => Response.json({ ...record, value: {displayName:'Changed'} })), /Profile mismatch/)
 })
+
+import { sessionReader } from './login.mjs'
+const localLink = 'http://127.0.0.1:30123/00000000-0000-0000-0000-000000000000'
+test('lazy login shares one prompt, reuses the grant and signs out on close', async () => {
+  let attempts = 0, signedOut = 0
+  const approved = Promise.withResolvers()
+  const session = sessionReader(async (use, signal, ready) => {
+    attempts++
+    ready(localLink)
+    await approved.promise
+    try { await use(async () => record) } finally { signedOut++ }
+  })
+  assert.equal(attempts, 0)
+  assert.deepEqual(await Promise.all([session.read(), session.read()]), [{link:localLink},{link:localLink}])
+  approved.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(await session.read(), record)
+  assert.deepEqual(await session.read(), record)
+  assert.equal(attempts, 1)
+  await session.close()
+  assert.equal(signedOut, 1)
+})
+test('failed login can be retried and no remote authorization URL escapes', async () => {
+  let attempts = 0
+  const session = sessionReader(async (use, signal, ready) => {
+    attempts++
+    ready('https://pds.example/oauth/authorize?state=private')
+  })
+  assert.equal(await session.read(), null)
+  assert.equal(await session.read(), null)
+  assert.equal(attempts, 2)
+})
+test('host shutdown cancels pending approval', async () => {
+  const session = sessionReader(async (use, signal, ready) => {
+    ready(localLink)
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+  })
+  assert.deepEqual(await session.read(), {link:localLink})
+  await session.close()
+})

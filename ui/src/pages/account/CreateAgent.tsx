@@ -33,6 +33,7 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
   const [busy, setBusy] = useState(!!operation)
   const [missing, setMissing] = useState(false)
   const [error, setError] = useState('')
+  const differentHandle = !!(operation && suggestedHandle && operation.handle !== suggestedHandle)
 
   async function check(saved: Operation, signal?: AbortSignal) {
     setBusy(true)
@@ -65,7 +66,7 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || (operation && result?.status !== 'reserved' && !missing)) return
+    if (busy || differentHandle || (operation && result?.status !== 'reserved' && !missing)) return
     const form = event.currentTarget
     const fields = new FormData(form)
     const handle = String(fields.get('handle') ?? '').trim()
@@ -106,7 +107,7 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
 
   const returnPort = returnTo?.port
   const returnState = returnTo?.state
-  const readyDid = result?.status === 'ready' && result.handle === suggestedHandle ? result.did : undefined
+  const readyDid = !differentHandle && result?.status === 'ready' && result.handle === suggestedHandle ? result.did : undefined
   let setupUrl: string | undefined
   if (returnPort && returnState && readyDid && /^did:plc:[a-z2-7]{24}$/.test(readyDid)) {
     const url = new URL(`http://127.0.0.1:${returnPort}/provisioned`)
@@ -117,10 +118,16 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
     if (setupUrl) window.location.assign(setupUrl)
   }, [setupUrl])
 
-  const canSubmit = !operation || missing || result?.status === 'reserved'
+  const canSubmit = !differentHandle && (!operation || missing || result?.status === 'reserved')
   return (
     <Panel title="Create agent" desc="Create a separate account for your agent. The server handles the invite automatically.">
       {error && <Notice kind="err">{error}</Notice>}
+      {differentHandle && operation && (
+        <Notice kind="warn">
+          This link requests <strong>{suggestedHandle}</strong>. The saved signup and status below belong to <strong>{operation.handle}</strong>.
+          {result?.status !== 'ready' && !missing && <> Check the saved signup in <a href="/account">your account</a> before starting another.</>}
+        </Notice>
+      )}
       {operation && (
         <p role="status">
           {busy ? 'Checking agent provisioning…'
@@ -137,13 +144,14 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
           ? <a href={setupUrl} rel="noreferrer">Continue to owner linking</a>
           : 'Sign in as the agent to complete its declaration, and approve the matching owner endorsement.'}</p>
       )}
-      {result?.status === 'ready' && !setupUrl && (
+      {((result?.status === 'ready' && !setupUrl) || (differentHandle && missing)) && (
         <button type="button" className="btn" onClick={() => {
           sessionStorage.removeItem(key)
           setOperation(null)
+          setMissing(false)
           setResult(undefined)
           setError('')
-        }}>Create another agent</button>
+        }}>{differentHandle ? `Start signup for ${suggestedHandle}` : 'Create another agent'}</button>
       )}
       {operation && result?.status !== 'ready' && (
         <button type="button" className="btn" disabled={busy} onClick={() => void check(operation)}>Check status</button>

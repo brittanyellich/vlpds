@@ -46,6 +46,9 @@ try {
     return route.abort('connectionreset')
   })
   await page.route('**/xrpc/vlpds.agent.getProvisioningStatus?**', (route) => {
+    if (status === 'missing') {
+      return route.fulfill({ status: 400, json: { error: 'AgentReservationNotFound', message: 'No reservation' } })
+    }
     requested.push(new URL(route.request().url()).searchParams.get('operationId'))
     assert.equal(route.request().headers().authorization, 'Bearer alice')
     return route.fulfill({ json: { ...operation, status, ...(status === 'ready' && { did: agentDid }) } })
@@ -76,6 +79,16 @@ try {
   }
   assert.equal(await page.getByRole('button', { name: 'Retry signup' }).count(), 0)
 
+  const other = handoff.replace('agent.example.com', 'second.example.com')
+  status = 'reserved'
+  await page.goto(other)
+  await page.getByText('The operation is reserved.', { exact: false }).waitFor()
+  await page.getByText('This link requests second.example.com', { exact: false }).waitFor()
+  assert.equal(await page.getByLabel('Agent password').count(), 0)
+  assert.equal(await page.getByRole('button', { name: /Start signup/ }).count(), 0)
+  assert.equal(posts, 1)
+  await page.goto(handoff)
+  await page.getByRole('button', { name: 'Retry signup' }).waitFor()
   status = 'needsReconciliation'
   await page.getByRole('button', { name: 'Check status' }).click()
   await page.getByText('Signup needs reconciliation.', { exact: false }).waitFor()
@@ -96,6 +109,21 @@ try {
   assert.equal(posts, 1)
   await page.goto(handoff)
   await page.getByText('Agent account ready.').waitFor()
+  await page.goto(other + '&returnPort=19437&state=' + returnState)
+  await page.getByText('Agent account ready.').waitFor()
+  assert.equal(await page.getByText('Continue to owner linking').count(), 0)
+  await page.getByRole('button', { name: 'Start signup for second.example.com' }).click()
+  assert.equal(await handleField.inputValue(), 'second.example.com')
+  assert.equal(await page.getByText(agentDid, { exact: true }).count(), 0)
+  assert.equal(posts, 1)
+  status = 'missing'
+  await page.evaluate((saved) => sessionStorage.setItem('vlpds.agent.provision.did:plc:alice', JSON.stringify(saved)), operation)
+  await page.goto(other)
+  await page.getByText('No reservation was found.', { exact: false }).waitFor()
+  assert.equal(await page.getByLabel('Agent password').count(), 0)
+  await page.getByRole('button', { name: 'Start signup for second.example.com' }).click()
+  assert.equal(await handleField.inputValue(), 'second.example.com')
+  assert.equal(posts, 1)
   const aliceChecks = requested.length
 
   await page.evaluate((session) => sessionStorage.setItem('vlpds.session', JSON.stringify(session)), bob)

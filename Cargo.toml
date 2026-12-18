@@ -19,6 +19,7 @@ autotests = false
 exclude = ["bench", "checker-rs", "passkey-differential", "deps"]
 
 [features]
+mcp-record-pilot = []
 default = ["jemalloc", "slatedb-metrics"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "vlsync-store/jemalloc", "dep:vlsync-heapprof"]
 # The test binary (benches) on jemalloc, the server's allocator: the system

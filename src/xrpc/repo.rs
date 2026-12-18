@@ -1,3 +1,5 @@
+#[cfg(feature = "mcp-record-pilot")]
+pub(super) mod pilot;
 use super::extract::RecordBody;
 use super::*;
 use vlatproto::cbor::{JsonValue, RecordRefs};

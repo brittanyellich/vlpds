@@ -2245,3 +2245,56 @@ async fn trusted_browser_skips_the_second_factor() {
     let html = password_step(&s, &mut b, &f, &acct).await;
     assert!(html.contains("name=\"code\""), "trust survived a password change: {html}");
 }
+
+#[cfg(feature = "mcp-record-pilot")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn otto_mcp_record_consent() {
+    async fn call(s: &Srv, k: &DpopKey, t: &str, method: &str, params: J) -> Resp {
+        dpop_send(s, k, reqwest::Method::POST, &format!("{}/mcp", s.base), Some(t), |rb| {
+            rb.json(&json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}))
+        })
+        .await
+    }
+    let s = spawn().await;
+    let acct = create_account(&s, "otto").await;
+    let key = DpopKey::new();
+    let mut b = Browser::default();
+    let basic = grant(&s, &mut b, &Flow::loopback("atproto", &key), &acct).await.access;
+    let init = call(&s, &key, &basic, "initialize", json!({})).await;
+    assert_eq!(init.status, 200, "{}", init.body);
+    let list = call(&s, &key, &basic, "tools/list", json!({})).await;
+    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 2);
+    let read = json!({"name":"get_record","arguments":{"collection":"app.bsky.feed.post","rkey":"3jzfcijpj2z2a"}});
+    let write = json!({"name":"create_record","arguments":{"collection":"app.bsky.feed.post","rkey":"3jzfcijpj2z2a","record":{"$type":"app.bsky.feed.post","text":"hello world","createdAt":"2024-01-01T00:00:00.000Z"}}});
+    let denied = call(&s, &key, &basic, "tools/call", write.clone()).await;
+    assert_eq!(denied.status, 403, "{}", denied.body);
+    let scope = "atproto repo:app.bsky.feed.post?action=create";
+    assert_eq!(denied.headers["www-authenticate"], format!("DPoP error=\"insufficient_scope\", scope=\"{scope}\""));
+    let flow = Flow::loopback(scope, &key).with("login_hint", &acct.handle);
+    let ru = flow.request_uri(&s, &pkce(), "deny").await;
+    let (_, _, html) = b.authorize(&s, &flow, &ru).await;
+    let csrf = csrf_of(&html);
+    let (_, h, _) = b
+        .post(
+            &s,
+            "/oauth/authorize/consent",
+            &[("request_uri", &ru), ("csrf", &csrf), ("did", &acct.did), ("action", "deny")],
+        )
+        .await;
+    assert_eq!(location_params(&h).1["error"], "access_denied");
+    assert_eq!(call(&s, &key, &basic, "tools/call", write.clone()).await.status, 403);
+    assert_eq!(call(&s, &key, &basic, "tools/call", read.clone()).await.body["result"]["isError"], true);
+    let token = grant(&s, &mut b, &flow, &acct).await.access;
+    let mut forged = write.clone();
+    forged["arguments"]["repo"] = json!("did:plc:another");
+    assert_eq!(call(&s, &key, &token, "tools/call", forged).await.body["error"]["code"], -32602);
+    let made = call(&s, &key, &token, "tools/call", write.clone()).await.body;
+    let result = &made["result"]["structuredContent"];
+    assert_eq!(result["uri"], format!("at://{}/app.bsky.feed.post/3jzfcijpj2z2a", acct.did), "{made}");
+    let mut changed = write;
+    changed["arguments"]["record"]["text"] = json!("overwrite");
+    assert_eq!(call(&s, &key, &token, "tools/call", changed).await.body["result"]["isError"], true);
+    let got = call(&s, &key, &token, "tools/call", read).await.body;
+    assert_eq!(got["result"]["structuredContent"]["value"]["text"], "hello world");
+    assert_eq!(got["result"]["structuredContent"]["cid"], result["cid"]);
+}

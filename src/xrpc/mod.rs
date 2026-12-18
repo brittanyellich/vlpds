@@ -294,7 +294,14 @@ fn no_partitions() -> XrpcError {
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let r = Router::new()
+    let r = Router::new();
+    #[cfg(feature = "mcp-record-pilot")]
+    let r = if app.config.dev_mode && app.config.public_url.starts_with("http://127.0.0.1:") {
+        r.route("/mcp", post(repo::pilot::handle))
+    } else {
+        r
+    };
+    let r = r
         .route("/xrpc/_health", get(|| async { Json(json!({"version": crate::build::version()})) }))
         .route("/metrics", get(|| async { metrics::render() }))
         // locally served XRPC methods; debug builds check their output schemas

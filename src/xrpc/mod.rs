@@ -296,12 +296,13 @@ fn no_partitions() -> XrpcError {
 pub fn router(app: Arc<App>) -> Router {
     let r = Router::new();
     #[cfg(feature = "mcp-record-pilot")]
-    let r = if app.config.dev_mode
-        && app
-            .public_url
-            .trim_end_matches('/')
-            .strip_prefix("http://127.0.0.1:")
-            .is_some_and(|port| port.parse::<u16>().is_ok())
+    let r = if app.config.mcp_read_did.is_some()
+        || app.config.dev_mode
+            && app
+                .public_url
+                .trim_end_matches('/')
+                .strip_prefix("http://127.0.0.1:")
+                .is_some_and(|port| port.parse::<u16>().is_ok())
     {
         r.route("/mcp", post(repo::pilot::handle))
             .route("/.well-known/oauth-protected-resource/mcp", get(repo::pilot::metadata))

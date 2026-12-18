@@ -137,3 +137,19 @@ test('operator consent selection is strict, default-off and reset on ordinary ro
  const c=config();c.vars.AGENT_A2A_REQUIRE_OWNER_CONSENT='true';
  assert.throws(()=>prepareDeployment(env('pds-runtime',c),bound('pds-runtime')));
 });
+
+test('read-only MCP requires an explicit single PLC DID and clears on rollback', () => {
+  const did = 'did:plc:' + 'a'.repeat(24);
+  const input = { ...env(), MCP_READ_DID: did };
+  const plan = prepareDeployment(input, undefined, { preflight: true });
+  assert.equal(plan.containers[0].images.pds.build_vars.VLPDS_FEATURES, 'mcp-record-pilot');
+  assert.equal(prepareDeployment(input, bound('pds-runtime')).vars.MCP_READ_DID, did);
+  for (const bad of ['*', did + ',' + did, 'did:plc:short']) {
+    assert.throws(() => prepareDeployment({ ...input, MCP_READ_DID: bad }, undefined, { preflight: true }));
+  }
+  const saved = config();
+  saved.vars.MCP_READ_DID = did;
+  const defaults = env('pds-runtime', saved);
+  assert.equal(prepareDeployment(defaults, bound('pds-runtime')).vars.MCP_READ_DID, undefined);
+  assert.equal(prepareDeployment({ ...defaults, OPERATION: 'rollback', ROLLBACK_IMAGE: remote }).vars.MCP_READ_DID, undefined);
+});

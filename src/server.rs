@@ -16,6 +16,9 @@ pub use crate::appview_override::AppviewOverride;
 #[derive(Clone)]
 pub struct Config {
     pub public_url: String,
+    /// Single-DID, identity-only MCP read pilot. No mount by default.
+    #[cfg(feature = "mcp-record-pilot")]
+    pub mcp_read_did: Option<String>,
     pub preview_oauth_client: Option<crate::oauth::client::PreviewClient>,
     /// Explicit dev-only loopback mount; None leaves contact routes absent.
     pub agent_contact_pilot: Option<crate::agent_contact_pilot::Mount>,
@@ -278,6 +281,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             public_url: "http://localhost:2583".into(),
+            #[cfg(feature = "mcp-record-pilot")]
+            mcp_read_did: None,
             agent_contact_pilot: None,
             agent_a2a: None,
             agent_owner_consent: None,
@@ -391,6 +396,17 @@ impl Default for Config {
 }
 
 pub async fn build(cfg: Config) -> anyhow::Result<Arc<xrpc::App>> {
+    #[cfg(feature = "mcp-record-pilot")]
+    if let Some(did) = &cfg.mcp_read_did {
+        anyhow::ensure!(vlatproto::syntax::valid_did(did), "invalid MCP read DID");
+        let origin = reqwest::Url::parse(&cfg.public_url)?;
+        anyhow::ensure!(
+            !cfg.dev_mode
+                && origin.scheme() == "https"
+                && origin.origin().ascii_serialization() == cfg.public_url.trim_end_matches('/'),
+            "MCP read pilot requires a production HTTPS origin"
+        );
+    }
     anyhow::ensure!(cfg.agent_dispatch.is_none() || cfg.spaces, "MCP dispatch requires Spaces");
     anyhow::ensure!(
         cfg.agent_a2a.is_none() || cfg.agent_contact_pilot.is_none(),

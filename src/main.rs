@@ -762,6 +762,10 @@ struct Args {
     /// MethodNotImplemented.
     #[arg(long, env = "VLPDS_SPACES")]
     spaces: bool,
+    /// Restrict the read-only MCP endpoint to one OAuth account DID.
+    #[cfg(feature = "mcp-record-pilot")]
+    #[arg(long, env = "VLPDS_MCP_READ_DID")]
+    mcp_read_did: Option<String>,
     /// EXP-710: mount the fixed-agent authenticated sidecar, dev mode and an
     /// exact IPv4 loopback listener only. Value is http://127.0.0.1:PORT.
     #[arg(long)]
@@ -1604,6 +1608,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         agent_dispatch: None,
         agent_discovery: None,
         agent_a2a,
+        #[cfg(feature = "mcp-record-pilot")]
+        mcp_read_did: args.mcp_read_did.clone(),
         agent_contact_pilot: args
             .agent_contact_pilot
             .as_deref()

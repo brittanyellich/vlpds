@@ -36,6 +36,14 @@ export function prepareDeployment(env, artifact, { preflight = false } = {}) {
   for (const name of ['AGENT_A2A_BRIDGE_KEY', 'AGENT_A2A_KODY_TOKEN']) {
     if (Object.hasOwn(config.vars, name)) throw new Error('Agent secrets must not be configuration vars');
   }
+  // Never inherit a previous pilot from the saved deployment configuration.
+  delete config.vars.MCP_READ_DID;
+  if (env.MCP_READ_DID) {
+    if (OPERATION !== 'deploy' || runtime !== 'pds-runtime' || !/^did:plc:[a-z2-7]{24}$/.test(env.MCP_READ_DID)) {
+      throw new Error('Single PLC DID required for read-only MCP on the ordinary deploy runtime');
+    }
+    config.vars.MCP_READ_DID = env.MCP_READ_DID;
+  }
   config.main = 'src/index.ts';
   config.vars.AGENT_A2A_ENABLED = 'false';
   // Absence preserves the existing default-off binding set; rollback removes opt-in.
@@ -49,7 +57,7 @@ export function prepareDeployment(env, artifact, { preflight = false } = {}) {
     if (!/^[a-f0-9]{40}$/.test(env.GITHUB_SHA ?? '')) throw new Error('Exact source revision required');
     if (preflight) {
       config.containers[0].images.pds = { dockerfile: '../../Dockerfile', build_context: '../..',
-        build_vars: { VLPDS_RUNTIME_STAGE: runtime, VLPDS_GIT_REV: env.GITHUB_SHA } };
+        build_vars: { ...(env.MCP_READ_DID ? { VLPDS_FEATURES: 'mcp-record-pilot' } : {}), VLPDS_RUNTIME_STAGE: runtime, VLPDS_GIT_REV: env.GITHUB_SHA } };
       return config;
     }
     validateArtifact(artifact, runtime, env.GITHUB_SHA);

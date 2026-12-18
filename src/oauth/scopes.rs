@@ -970,6 +970,11 @@ impl ScopeSet {
         }
     }
 
+    #[cfg(feature = "mcp-record-pilot")]
+    pub(crate) fn identity_only(&self) -> bool {
+        self.raw.len() == 1 && self.has("atproto")
+    }
+
     pub fn has(&self, scope: &str) -> bool {
         self.raw.iter().any(|s| s == scope)
     }

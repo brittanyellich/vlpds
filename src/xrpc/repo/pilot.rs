@@ -1,4 +1,4 @@
-//! Development-only, stateless MCP subset for the owner's public repository.
+//! Stateless public record MCP. Only the local development mode supports writes.
 use super::*;
 
 fn error(id: &J, code: i32, message: &str) -> Response {
@@ -20,7 +20,7 @@ pub(in crate::xrpc) async fn metadata(
     State(app): AppState,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Response {
-    if !peer.ip().is_loopback() {
+    if app.config.mcp_read_did.is_none() && !peer.ip().is_loopback() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let issuer = app.public_url.trim_end_matches('/');
@@ -35,7 +35,8 @@ pub(in crate::xrpc) async fn handle(
     headers: HeaderMap,
     axum::Json(req): axum::Json<J>,
 ) -> Response {
-    if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
+    let allowed = app.config.mcp_read_did.as_deref();
+    if (allowed.is_none() && !peer.ip().is_loopback()) || headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let resource = format!("{}/.well-known/oauth-protected-resource/mcp", app.public_url.trim_end_matches('/'));
@@ -51,7 +52,11 @@ pub(in crate::xrpc) async fn handle(
                 .into_response()
         }
     };
-    let Credentials::OAuth { did, .. } = &creds else { return StatusCode::FORBIDDEN.into_response() };
+    let Credentials::OAuth { did, scopes, .. } = &creds else { return StatusCode::FORBIDDEN.into_response() };
+    if allowed.is_some_and(|expected| expected != did || !scopes.identity_only()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let read_only = allowed.is_some() || !app.config.dev_mode;
     let id = &req["id"];
     if req["jsonrpc"] != "2.0" || !req["method"].is_string() {
         return error(&J::Null, -32600, "Invalid request");
@@ -66,6 +71,7 @@ pub(in crate::xrpc) async fn handle(
         "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},
             "serverInfo":{"name":"vlpds-record-pilot","version":env!("CARGO_PKG_VERSION")}}),
         "ping" => json!({}),
+        "tools/list" if read_only => json!({"tools":[tool("get_record","Read your own public record.",false)]}),
         "tools/list" => json!({"tools":[tool("get_record","Read your own public record.",false),
             tool("create_record","Create a public record in your repository. Reuse the same key on retry.",true)]}),
         "tools/call" => {
@@ -81,7 +87,7 @@ pub(in crate::xrpc) async fn handle(
             let count = a.as_object().map_or(0, |o| o.len());
             let output = match params["name"].as_str() {
                 Some("create_record")
-                    if count == 3 && a["record"].is_object() && a["record"]["$type"] == collection =>
+                    if !read_only && count == 3 && a["record"].is_object() && a["record"]["$type"] == collection =>
                 {
                     if creds.need_repo(collection, "create").is_err() {
                         let challenge = format!(
@@ -122,4 +128,55 @@ pub(in crate::xrpc) async fn handle(
         _ => return error(id, -32601, "Method not found"),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DID: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+
+    async fn request(app: &Arc<App>, did: &str, scope: &str, method: &str, params: J) -> (StatusCode, J) {
+        let creds = Credentials::OAuth {
+            did: did.into(),
+            client_id: "https://client.example/metadata".into(),
+            scopes: crate::oauth::ScopeSet::new(scope),
+        };
+        let response = handle(
+            State(app.clone()),
+            Ok(Auth(creds)),
+            axum::extract::ConnectInfo("192.0.2.1:4567".parse().unwrap()),
+            HeaderMap::new(),
+            axum::Json(json!({"id":1,"jsonrpc":"2.0","method":method,"params":params})),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(J::Null))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_read_policy() {
+        let mut cfg = crate::server::Config { mcp_read_did: Some(DID.into()), ..Default::default() };
+        assert!(crate::server::build(cfg.clone()).await.is_err());
+        cfg.dev_mode = false;
+        assert!(crate::server::build(cfg.clone()).await.is_err());
+        cfg.public_url = "https://pds.example".into();
+        let app = crate::server::build(cfg).await.unwrap();
+        for (did, scope) in [
+            ("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", "atproto"),
+            (DID, "atproto transition:generic"),
+            (DID, "atproto repo:app.bsky.feed.post?action=create"),
+        ] {
+            assert_eq!(request(&app, did, scope, "tools/list", J::Null).await.0, StatusCode::FORBIDDEN);
+        }
+        let (status, list) = request(&app, DID, "atproto", "tools/list", J::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(list["result"]["tools"][0]["name"], "get_record");
+        let write = json!({"name":"create_record","arguments":{"collection":"app.bsky.feed.post","rkey":"3jzfcijpj2z2a","record":{"$type":"app.bsky.feed.post"}}});
+        let (status, refused) = request(&app, DID, "atproto", "tools/call", write).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(refused["error"]["code"], -32602);
+    }
 }

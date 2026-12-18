@@ -40,7 +40,6 @@ try {
     assert.deepEqual(signup, {
       email: 'disposable@example.com',
       password: 'synthetic agent password',
-      inviteCode: 'synthetic-invite',
     })
     operation = { operationId, handle }
     // The reservation exists, but the caller never sees its POST response.
@@ -58,14 +57,11 @@ try {
   await handleField.waitFor()
   assert.equal(await handleField.inputValue(), 'agent.example.com')
   await page.getByLabel('Agent email').fill('disposable@example.com')
-  await page.getByLabel('Agent password').fill('synthetic agent password')
-  const invite = page.getByLabel('Invite code (required)')
-  await invite.waitFor()
-  await page.getByRole('button', { name: 'Create agent', exact: true }).click()
-  assert.equal(await invite.evaluate((input) => input.validity.valueMissing), true)
-  assert.equal(posts, 0)
-  assert.deepEqual(requested, [])
-  await invite.fill('synthetic-invite')
+  const password = page.getByLabel('Agent password')
+  assert.equal(await password.getAttribute('type'), 'password')
+  assert.equal(await password.getAttribute('autocomplete'), 'new-password')
+  assert.equal(await page.getByLabel(/invite code/i).count(), 0)
+  await password.fill('synthetic agent password')
   await page.getByRole('button', { name: 'Create agent', exact: true }).click()
   await page.getByText('Signup is pending. Check status to resume.').waitFor()
   const persisted = await page.evaluate(() => ({
@@ -74,7 +70,8 @@ try {
     operation: JSON.parse(sessionStorage.getItem('vlpds.agent.provision.did:plc:alice')),
   }))
   assert.deepEqual(persisted.operation, operation)
-  for (const value of ['disposable@example.com', 'synthetic agent password', 'synthetic-invite']) {
+  for (const value of ['disposable@example.com', 'synthetic agent password']) {
+    assert.ok(!decodeURIComponent(page.url()).includes(value))
     assert.ok(!persisted.session.includes(value) && !persisted.local.includes(value))
   }
   assert.equal(await page.getByRole('button', { name: 'Retry signup' }).count(), 0)

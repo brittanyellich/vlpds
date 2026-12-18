@@ -2324,6 +2324,16 @@ async fn otto_mcp_record_consent() {
     let acct = create_account(&s, "otto").await;
     let key = DpopKey::new();
     let mut b = Browser::default();
+    let endpoint = format!("{}/mcp", s.base);
+    let meta = format!("{}/.well-known/oauth-protected-resource/mcp", s.base);
+    let probe =
+        s.http.post(&endpoint).json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).send().await.unwrap();
+    assert_eq!(probe.status(), 401);
+    assert_eq!(probe.headers()["www-authenticate"], format!("DPoP resource_metadata=\"{meta}\", scope=\"atproto\""));
+    let doc = s.get_json("/.well-known/oauth-protected-resource/mcp").await;
+    assert_eq!(doc["resource"], endpoint);
+    assert_eq!(doc["authorization_servers"], json!([s.base]));
+    assert_eq!(s.get_json("/.well-known/oauth-protected-resource").await["resource"], s.base);
     let basic = grant(&s, &mut b, &Flow::loopback("atproto", &key), &acct).await.access;
     let init = call(&s, &key, &basic, "initialize", json!({})).await;
     assert_eq!(init.status, 200, "{}", init.body);
@@ -2334,7 +2344,10 @@ async fn otto_mcp_record_consent() {
     let denied = call(&s, &key, &basic, "tools/call", write.clone()).await;
     assert_eq!(denied.status, 403, "{}", denied.body);
     let scope = "atproto repo:app.bsky.feed.post?action=create";
-    assert_eq!(denied.headers["www-authenticate"], format!("DPoP error=\"insufficient_scope\", scope=\"{scope}\""));
+    assert_eq!(
+        denied.headers["www-authenticate"],
+        format!("DPoP resource_metadata=\"{meta}\", error=\"insufficient_scope\", scope=\"{scope}\"")
+    );
     let flow = Flow::loopback(scope, &key).with("login_hint", &acct.handle);
     let ru = flow.request_uri(&s, &pkce(), "deny").await;
     let (_, _, html) = b.authorize(&s, &flow, &ru).await;
@@ -2362,4 +2375,30 @@ async fn otto_mcp_record_consent() {
     let got = call(&s, &key, &token, "tools/call", read).await.body;
     assert_eq!(got["result"]["structuredContent"]["value"]["text"], "hello world");
     assert_eq!(got["result"]["structuredContent"]["cid"], result["cid"]);
+}
+
+#[cfg(feature = "mcp-record-pilot")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires npm ci in tools/mcp-record-client"]
+async fn otto_mcp_sdk() {
+    use tokio::io::AsyncWriteExt;
+    let s = spawn().await;
+    let acct = create_account(&s, "otto").await;
+    let (key, access) = login(&s, &acct, "atproto").await;
+    let seed = json!({"repo":acct.did,"collection":"app.bsky.feed.post","rkey":"3jzfcijpj2z2a",
+        "record":{"$type":"app.bsky.feed.post","text":"SDK fixture","createdAt":"2024-01-01T00:00:00.000Z"}});
+    assert_eq!(s.bearer(&acct.jwt, "com.atproto.repo.createRecord", true, Some(seed)).await.0, 200);
+    let mut jwk = key.jwk();
+    jwk["d"] = json!(b64(key.private_bytes().as_slice()));
+    // Only disposable fixture credentials cross the anonymous pipe.
+    let mut child = tokio::process::Command::new("node")
+        .arg("tools/mcp-record-client/smoke.mjs")
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let data = json!({"base":s.base,"jwk":jwk,"access":access});
+    child.stdin.take().unwrap().write_all(data.to_string().as_bytes()).await.unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait()).await.unwrap().unwrap();
+    assert!(status.success());
 }

@@ -16,17 +16,42 @@ fn tool(name: &str, description: &str, create: bool) -> J {
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
+pub(in crate::xrpc) async fn metadata(
+    State(app): AppState,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let issuer = app.public_url.trim_end_matches('/');
+    Json(json!({"resource":format!("{issuer}/mcp"),"authorization_servers":[issuer],"scopes_supported":["atproto"]}))
+        .into_response()
+}
+
 pub(in crate::xrpc) async fn handle(
     State(app): AppState,
-    Auth(creds): Auth,
+    auth: Result<Auth, XrpcError>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     axum::Json(req): axum::Json<J>,
 ) -> Response {
-    let Credentials::OAuth { did, .. } = &creds else { return StatusCode::FORBIDDEN.into_response() };
     if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let resource = format!("{}/.well-known/oauth-protected-resource/mcp", app.public_url.trim_end_matches('/'));
+    let Auth(creds) = match auth {
+        Ok(auth) => auth,
+        Err(e) if headers.contains_key(header::AUTHORIZATION) => return e.into_response(),
+        Err(_) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, format!("DPoP resource_metadata=\"{resource}\", scope=\"atproto\""))],
+                Json(json!({"error":"invalid_token"})),
+            )
+                .into_response()
+        }
+    };
+    let Credentials::OAuth { did, .. } = &creds else { return StatusCode::FORBIDDEN.into_response() };
     let id = &req["id"];
     if req["jsonrpc"] != "2.0" || !req["method"].is_string() {
         return error(&J::Null, -32600, "Invalid request");
@@ -60,7 +85,7 @@ pub(in crate::xrpc) async fn handle(
                 {
                     if creds.need_repo(collection, "create").is_err() {
                         let challenge = format!(
-                            "DPoP error=\"insufficient_scope\", scope=\"atproto repo:{collection}?action=create\""
+                            "DPoP resource_metadata=\"{resource}\", error=\"insufficient_scope\", scope=\"atproto repo:{collection}?action=create\""
                         );
                         return (
                             StatusCode::FORBIDDEN,

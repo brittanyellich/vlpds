@@ -98,3 +98,23 @@ can list read_agent_profile immediately. The first call starts sign-in. Open the
 public profile CID on every call. Closing stdin or sending SIGTERM requests
 sign-out. A new process needs a new login. This adapter cannot read private
 documents, browse arbitrary accounts or write records.
+
+## Compare one Crate Space with the PDS
+
+Run npm run check-space with a JSON object on standard input. Supply base
+(the canonical HTTPS PDS origin), did (the PLC account being checked), space
+(the exact at:space URI from list_crates), and records (one to 32 objects
+with uri and cid from list_documents, authored by that same account).
+Keep actual identifiers out of committed files. Use a current snapshot.
+
+This separate, one-time OAuth grant includes atproto and read_self for the
+specified Space type, authority and key. It authorizes all of this account's
+own records in that Space. The client reads only the named document keys
+through com.atproto.space.getRecord using the PDS directly. It never lists
+other Spaces or requests another member's records. The identity-only MCP
+endpoint and profile bridge retain their existing restrictions.
+
+The client checks each URI, CID and document type, recomputes the DAG-CBOR
+CID, prints a count, and requests sign-out. It never saves or prints the
+document bodies. The 256 KiB response limit still applies. If a record
+changed since the snapshot, refresh the Crate listing before retrying.

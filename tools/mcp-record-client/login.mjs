@@ -75,32 +75,64 @@ export async function verify(session, base, did, publicFetch = fetch) {
   }
 }
 
+// One login attempt per host. Only a random loopback start link may leave
+// the process. Authorization URLs, callback parameters and tokens stay local.
+export function sessionReader(begin) {
+  let current
+  function start() {
+    const controller = new AbortController()
+    const attempt = { controller }
+    current = attempt
+    const { promise, resolve } = Promise.withResolvers()
+    attempt.pending = promise
+    attempt.done = Promise.resolve().then(() => begin(async read => {
+      attempt.pending = Promise.resolve({ pending: true })
+      await read()
+      attempt.read = read
+      if (!controller.signal.aborted) await once(controller.signal, 'abort')
+    }, controller.signal, link => {
+      if (!/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]{36}$/.test(link)) throw new Error('Invalid local URL')
+      resolve({ link })
+    })).catch(() => {}).finally(() => {
+      resolve(null)
+      if (current === attempt) current = undefined
+    })
+    return attempt
+  }
+  return {
+    async read() {
+      const attempt = current ?? start()
+      if (!attempt.read) return attempt.pending
+      try {
+        return await attempt.read()
+      } catch {
+        attempt.controller.abort()
+        await attempt.done
+        throw new Error('Session ended')
+      }
+    },
+    async close() {
+      const attempt = current
+      attempt?.controller.abort()
+      await attempt?.done
+    },
+  }
+}
+
 export async function login(base, did, stdio = false) {
   if (!stdio) return authorize(base, did, async read => { await read() })
-  // Start the host transport immediately. Never block initialization on consent.
-  let active
-  const local = bridge(async () => {
-    if (!active) throw new Error('Awaiting consent')
-    return active()
-  })
-  const controller = new AbortController()
-  const stopped = new Promise(resolve => {
-    local.onclose = () => { controller.abort(); resolve() }
-  })
+  const session = sessionReader((use, signal, ready) => authorize(base, did, use, signal, ready))
+  const local = bridge(session.read)
+  const stopped = new Promise(resolve => { local.onclose = resolve })
   const stop = () => { void local.close() }
   process.once('SIGTERM', stop)
   process.once('SIGINT', stop)
   process.stdin.once('end', stop)
   try {
     await local.connect(new StdioServerTransport())
-    await authorize(base, did, async read => {
-      await read()
-      active = read
-      console.error('Connected. Profile verified.')
-      await stopped
-    }, controller.signal)
+    await stopped
   } finally {
-    active = undefined
+    await session.close()
     process.off('SIGTERM', stop)
     process.off('SIGINT', stop)
     process.stdin.off('end', stop)
@@ -108,7 +140,7 @@ export async function login(base, did, stdio = false) {
   }
 }
 
-async function authorize(base, did, use, signal) {
+async function authorize(base, did, use, signal, ready) {
   const limited = boundedFetch(base, did)
   const metadata = await limited(base + '/.well-known/oauth-protected-resource/mcp', { redirect: 'error' })
   if (!metadata.ok) throw new Error('Discovery unavailable')
@@ -142,7 +174,8 @@ async function authorize(base, did, use, signal) {
         clearTimeout(timer)
         resolve(query)
       })
-      console.error('Open locally to approve identity-only access:', origin + start)
+      if (ready) ready(origin + start)
+      else console.error('Open locally to approve identity-only access:', origin + start)
     })
     server.close()
     server.closeIdleConnections()

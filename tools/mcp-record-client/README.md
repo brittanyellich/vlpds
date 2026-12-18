@@ -91,3 +91,39 @@ the original signup tab for a saved operation before trying again.
 
 This tool does not create an account, verify ownership, link identities,
 store credentials, change DNS, provision a coordinator or grant Space access.
+
+## Review Crate access offline
+
+Run `node access-tool.mjs` as a separate local stdio server in an isolated
+agent host. Give that host a private `VLPDS_CRATE_ACCESS` JSON snapshot for
+its verified actor only. Every client of that server can see the supplied
+Space addresses. Never commit snapshots or put them in shared settings.
+
+```json
+{
+  "actor": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+  "observedAt": 1797638400000,
+  "crates": [{
+    "space": "at:space/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/social.crate.experimental.documents/demo",
+    "invitation": "pending",
+    "listing": "observed",
+    "writeReported": true
+  }]
+}
+```
+
+Use the earliest observation time in Unix milliseconds. The host is responsible
+for authenticating the actor and collecting evidence. From Crate's list_crates
+copy the exact Space and write flag (null if unknown). Use only the matching
+recipient from list_members when authorized. Mark the invitation accepted,
+pending, expired or unknown. For listing use observed after a successful
+list_documents, denied for explicit refusal and unknown for missing evidence,
+timeouts or sign-in failures. Never include documents, member lists or tokens.
+
+Call `preview_crate_access` without arguments for the inventory. For a review
+supply a listed `space` and an `action` of `read`, `contribute` or `remove`.
+All three are hypothetical. No network requests, membership changes, writes
+or approvals occur. A successful listing proves neither content access nor
+write authority. Missing Spaces are outside coverage. At 15 minutes the local
+preview requests refreshed evidence. This UI threshold is independent of
+credential lifetime. Restart with a fresh snapshot to update observations.

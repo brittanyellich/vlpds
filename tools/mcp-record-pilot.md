@@ -118,3 +118,21 @@ The client checks each URI, CID and document type, recomputes the DAG-CBOR
 CID, prints a count, and requests sign-out. It never saves or prints the
 document bodies. The 256 KiB response limit still applies. If a record
 changed since the snapshot, refresh the Crate listing before retrying.
+
+### Local MCP comparison tool
+
+An isolated stdio host can start Node with the absolute path to
+space-tool.mjs and the same JSON snapshot in VLPDS_SPACE_SNAPSHOT.
+Supply the environment value at launch. Do not commit it to a host
+configuration or include document contents or credentials. The process
+removes the variable after reading it. Restart to select a new snapshot.
+
+The only tool is verify_own_documents. It takes no arguments. The first call
+returns a temporary local sign-in link. Review the requested scope and sign
+in on the same machine. Call the tool again to collect the count or a generic
+failure. Concurrent calls share a pending attempt. Once the result is
+collected, a new check requires new consent. Closing the host cancels a
+pending browser prompt. Interrupted sign-out may require manual revocation.
+
+This is a local MCP wrapper over Space XRPC. It does not enable private reads
+on the hosted /mcp endpoint or grant the caller access to document bodies.

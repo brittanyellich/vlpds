@@ -38,10 +38,13 @@ fn deny() -> XrpcError {
     XrpcError::auth("Legacy enrollment unavailable")
 }
 
+fn pinned<'a>(configured: Option<&'a Pilot>, requested: &Pilot) -> XResult<&'a Pilot> {
+    configured.filter(|p| *p == requested && p.host_spki_sha256 != [0; 32]).ok_or_else(deny)
+}
+
 async fn eligible(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<()> {
     if pilot.owner == pilot.agent
         || pilot.host_spki_sha256 == [0; 32]
-        || app.config.legacy_host_spki_sha256 != Some(pilot.host_spki_sha256)
         || !vlatproto::syntax::valid_did(&pilot.agent)
         || !vlatproto::syntax::valid_did(&pilot.owner)
         || active_owner(app, auth).await? != pilot.owner
@@ -59,6 +62,10 @@ async fn eligible(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<()> {
 }
 
 pub async fn begin(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<Request> {
+    begin_pinned(app, auth, pinned(app.config.legacy_pilot.as_ref(), pilot)?).await
+}
+
+async fn begin_pinned(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<Request> {
     eligible(app, auth, pilot).await?;
     Ok(Request {
         pilot: pilot.clone(),
@@ -101,6 +108,17 @@ pub async fn enroll(
     password: &str,
     factor: Option<&str>,
 ) -> XResult<()> {
+    enroll_pinned(app, auth, pinned(app.config.legacy_pilot.as_ref(), pilot)?, req, password, factor).await
+}
+
+async fn enroll_pinned(
+    app: &App,
+    auth: &Credentials,
+    pilot: &Pilot,
+    req: Request,
+    password: &str,
+    factor: Option<&str>,
+) -> XResult<()> {
     if &req.pilot != pilot || req.opened.elapsed() >= Duration::from_secs(300) {
         return Err(deny());
     }
@@ -135,24 +153,59 @@ mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
 
+    fn configured() -> Pilot {
+        Pilot {
+            owner: "did:web:owner.example".into(),
+            agent: "did:web:agent.example".into(),
+            host_spki_sha256: [1; 32],
+        }
+    }
+
+    #[test]
+    fn exact_tuple_required_and_disabled_by_default() {
+        let pilot = configured();
+        assert!(pinned(None, &pilot).is_err());
+        assert!(pinned(Some(&pilot), &pilot).is_ok());
+        let zero = Pilot { host_spki_sha256: [0; 32], ..pilot };
+        assert!(pinned(Some(&zero), &zero).is_err());
+    }
+
+    #[test]
+    fn refuses_owner_mismatch() {
+        let requested = Pilot { owner: "did:web:other.example".into(), ..configured() };
+        assert!(pinned(Some(&configured()), &requested).is_err());
+    }
+
+    #[test]
+    fn refuses_agent_mismatch() {
+        let requested = Pilot { agent: "did:web:other.example".into(), ..configured() };
+        assert!(pinned(Some(&configured()), &requested).is_err());
+    }
+
+    #[test]
+    fn refuses_host_mismatch() {
+        let requested = Pilot { host_spki_sha256: [2; 32], ..configured() };
+        assert!(pinned(Some(&configured()), &requested).is_err());
+    }
+
     #[tokio::test]
     async fn owner_and_host_are_bound_and_unsigned_pair_cannot_enroll() {
-        let s = TestServer::spawn_with(|c| c.legacy_host_spki_sha256 = Some([1; 32])).await;
+        let s = TestServer::spawn().await;
         crate::ratelimit::test_request(async {
             let owner = s.create_account("principal").await;
             let agent = s.create_account("subject").await;
             let auth = Credentials::Session { did: owner.did.clone() };
             let pilot = Pilot { owner: owner.did, agent: agent.did.clone(), host_spki_sha256: [1; 32] };
-            let start = || begin(&s.app, &auth, &pilot);
-            assert!(begin(&s.app, &Credentials::Session { did: agent.did.clone() }, &pilot).await.is_err());
+            let start = || begin_pinned(&s.app, &auth, &pilot);
+            assert!(begin_pinned(&s.app, &Credentials::Session { did: agent.did.clone() }, &pilot).await.is_err());
             let req = start().await.map_err(|e| e.message).unwrap();
             assert!(prove(&s.app, &req, "wrong", None).await.is_err());
             prove(&s.app, &req, &agent.password, None).await.map_err(|e| e.message).unwrap();
             let changed = Pilot { host_spki_sha256: [2; 32], ..pilot.clone() };
-            assert!(begin(&s.app, &auth, &changed).await.is_err());
+            assert!(begin(&s.app, &auth, &pilot).await.is_err());
             assert!(enroll(&s.app, &auth, &changed, req, &agent.password, None).await.is_err());
             let req = start().await.map_err(|e| e.message).unwrap();
-            assert!(enroll(&s.app, &auth, &pilot, req, &agent.password, None).await.is_err());
+            assert!(enroll_pinned(&s.app, &auth, &pilot, req, &agent.password, None).await.is_err());
             assert!(s.app.get_private(&agent.did, KEY).await.map_err(|e| e.message).unwrap().is_none());
         })
         .await;
@@ -161,14 +214,14 @@ mod tests {
 
     #[tokio::test]
     async fn commit_is_create_only_and_atomic_with_barrier() {
-        let s = TestServer::spawn_with(|c| c.legacy_host_spki_sha256 = Some([1; 32])).await;
+        let s = TestServer::spawn().await;
         let pilot = Pilot {
             owner: s.create_account("principal").await.did,
             agent: s.create_account("subject").await.did,
             host_spki_sha256: [1; 32],
         };
         let auth = Credentials::Session { did: pilot.owner.clone() };
-        let start = || begin(&s.app, &auth, &pilot);
+        let start = || begin_pinned(&s.app, &auth, &pilot);
         let save = |req| persist(&s.app, req, "commit".into(), "record".into());
         let mut expired = start().await.map_err(|e| e.message).unwrap();
         expired.opened -= Duration::from_secs(301);

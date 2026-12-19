@@ -9,6 +9,7 @@ use vlpds::agent_endorsement::{verify_pair, Outcome, TrustedSnapshot};
 use vlpds::plc::{mock::MockPlc, PlcConfig, RotationKey};
 use vlpds::xrpc::agent_binding::{observe, PairStatus};
 
+mod chat_authorize;
 mod grant_recovery;
 mod signed_dispatch;
 

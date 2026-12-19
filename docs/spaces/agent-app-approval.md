@@ -125,9 +125,10 @@ replace that cutoff safely as well as rotate the barrier incarnation.
 
 OAuth access tokens are DPoP-bound and last at most 15 minutes from
 issuance. The PDS checks the stored session and token ID on each request.
-After the browser journal drains and session deletion commits, the next
-session lookup fails without waiting for JWT expiry. If that separate
-cleanup fails or stalls, an existing token can remain usable for its
-remaining lifetime, up to 15 minutes. Retry stop to complete cleanup.
-The barrier prevents new OAuth sessions and refresh rotation. These
-bounds are independent of the Chat authority lease.
+Every DPoP resource request also checks the authoritative stop barrier.
+After stop commits, the next check denies the token even if OAuth journal
+cleanup stalls. A storage failure denies the request and preserves the
+server error so clients can retry. Retry stop to complete cleanup.
+The barrier also prevents new OAuth sessions and refresh rotation.
+These checks are independent of the Chat authority lease and cannot
+cancel an operation already authorized.

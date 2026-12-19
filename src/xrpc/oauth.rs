@@ -2440,9 +2440,13 @@ pub async fn verify_dpop(app: &App, token: &str, parts: &Parts) -> XResult<Crede
     }
     // Session cleanup runs in a separate journal. Check the authoritative
     // barrier even after the pilot is disabled and while cleanup is pending.
-    crate::agent_session_fence::login_guard(app, did)
-        .await
-        .map_err(|_| dpop_fail("invalid_token", "Token has been revoked"))?;
+    crate::agent_session_fence::login_guard(app, did).await.map_err(|err| {
+        if err.status == StatusCode::UNAUTHORIZED {
+            dpop_fail("invalid_token", "Token has been revoked")
+        } else {
+            err
+        }
+    })?;
     let scopes = ScopeSet::new(jwt.claim_str("scope").unwrap_or(""));
     if !scopes.has("atproto") {
         return Err(dpop_fail("invalid_token", "OAuth token does not have \"atproto\" scope"));

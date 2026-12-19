@@ -43,7 +43,7 @@ pub async fn purge_stops(app: &App, agent: &str, now: u64, cursor: Option<Cursor
     purge(app, agent, now, History::Stops, cursor).await
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum History {
     Stops,
     Receipts,
@@ -159,6 +159,60 @@ async fn scan_partition(app: &App, agent: &str, now: u64, kind: History, cursor:
     Ok(batch)
 }
 
+// The partition owner alone scans. Keep one page per namespace per tick,
+// and restart on local ownership changes or errors. No customer data in alerts.
+struct Sweep {
+    cursors: [(History, Option<Cursor>); 5],
+}
+
+impl Sweep {
+    fn new() -> Self {
+        use History::*;
+        Self { cursors: [Stops, Receipts, Spent, Grants, Proofs].map(|kind| (kind, None)) }
+    }
+
+    async fn tick(&mut self, app: &App, now: u64, alert: impl Fn(History, usize)) {
+        let Some(pilot) = &app.config.legacy_pilot else { return };
+        for (kind, cursor) in &mut self.cursors {
+            let did = if *kind == History::Proofs { &pilot.owner } else { &pilot.agent };
+            if app.remote_owner(did).is_some() {
+                *cursor = None;
+                continue;
+            }
+            match purge(app, &pilot.agent, now, *kind, cursor.take()).await {
+                Ok(batch) => {
+                    if batch.skipped_invalid != 0 {
+                        alert(*kind, batch.skipped_invalid);
+                    }
+                    *cursor = batch.next;
+                }
+                Err(_) => tracing::error!(?kind, "agent history purge failed"),
+            }
+        }
+    }
+}
+
+pub(crate) fn start(app: &std::sync::Arc<App>) {
+    if app.config.legacy_pilot.is_none() {
+        return;
+    }
+    let weak = std::sync::Arc::downgrade(app);
+    tokio::spawn(async move {
+        let mut sweep = Sweep::new();
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let Some(app) = weak.upgrade() else { break };
+            sweep
+                .tick(&app, super::server::now_secs(), |kind, skipped_invalid| {
+                    tracing::error!(?kind, skipped_invalid, "agent history purge skipped invalid rows");
+                })
+                .await;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,7 +250,15 @@ mod tests {
         for did in [agent, owner] {
             s.app.private_cas(did, vec![], vec![Op::put(&key, Some(Bytes::from_static(b"42")))]).await.map_err(err)?;
         }
-        assert_eq!(purge(&s.app, agent, 42, History::Proofs, None).await.map_err(err)?.removed, 1);
+        let bad = format!("{}bad", History::Spent.prefix());
+        s.app
+            .private_cas(agent, vec![], vec![Op::put(&bad, Some(Bytes::from_static(b"invalid")))])
+            .await
+            .map_err(err)?;
+        let alerts = std::cell::RefCell::new(Vec::new());
+        Sweep::new().tick(&s.app, 42, |kind, count| alerts.borrow_mut().push((kind, count))).await;
+        assert_eq!(alerts.into_inner(), vec![(History::Spent, 1)]);
+        assert!(s.app.get_private(agent, &bad).await.map_err(err)?.is_some());
         assert!(s.app.get_private(owner, &key).await.map_err(err)?.is_none());
         assert!(s.app.get_private(agent, &key).await.map_err(err)?.is_some());
         crate::server::shutdown(&s.app).await;

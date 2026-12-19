@@ -770,3 +770,22 @@ async fn lexicon_authority_override_is_dev_only_and_resolves_declarations() {
     let want = format!("space:{ty}?authority={}&collection=com.c6ovr.thread&manage=create", acct.did);
     assert!(t.scope.split(' ').any(|x| x == want), "{}", t.scope);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_agent_dpop_cannot_list_spaces_before_session_cleanup() {
+    use vlpds::{agent_session_fence, xrpc::authn::Credentials};
+    let s = spawn().await;
+    let owner = s.create_account("stopowner").await;
+    let scope = "space:chat.atagents.roomSpace?authority=*&action=read";
+    let agent = SpaceClient::new(&s, "stoppedagent", scope).await;
+    let other = SpaceClient::new(&s, "controlagent", scope).await;
+    let method = "com.atproto.space.listSpaces";
+    let filter = &[("spaceType", "chat.atagents.roomSpace")];
+    agent_session_fence::initialize(&s.app, &owner.did, &agent.did).await.map_err(|e| e.message).unwrap();
+    agent.get(method, filter).await.ok();
+    let auth = Credentials::Session { did: owner.did };
+    // Intentionally omit OAuth cleanup. Use the same grant with fresh proofs.
+    agent_session_fence::stop(&s.app, &auth, &agent.did).await.map_err(|e| e.message).unwrap();
+    agent.get(method, filter).await.err(401, "invalid_token");
+    other.get(method, filter).await.ok();
+}

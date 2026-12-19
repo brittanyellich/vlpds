@@ -41,6 +41,7 @@ fn deny() -> XrpcError {
 async fn eligible(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<()> {
     if pilot.owner == pilot.agent
         || pilot.host_spki_sha256 == [0; 32]
+        || app.config.legacy_host_spki_sha256 != Some(pilot.host_spki_sha256)
         || !vlatproto::syntax::valid_did(&pilot.agent)
         || !vlatproto::syntax::valid_did(&pilot.owner)
         || active_owner(app, auth).await? != pilot.owner
@@ -70,6 +71,11 @@ pub async fn begin(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<Requ
 
 async fn prove(app: &App, req: &Request, password: &str, factor: Option<&str>) -> XResult<()> {
     let agent = &req.pilot.agent;
+    crate::ratelimit::check_with_ip(
+        &[&crate::ratelimit::CREATE_SESSION_DAY, &crate::ratelimit::CREATE_SESSION_5MIN],
+        agent,
+        1,
+    )?;
     crate::ratelimit::check(&[&crate::ratelimit::SIGN_IN_ACCOUNT], agent, 1)?;
     let account = internal::account_anywhere(app, agent).await?;
     // Fail closed for accounts requiring the interactive OAuth/passkey path.
@@ -131,27 +137,31 @@ mod tests {
 
     #[tokio::test]
     async fn owner_and_host_are_bound_and_unsigned_pair_cannot_enroll() {
-        let s = TestServer::spawn().await;
-        let owner = s.create_account("principal").await;
-        let agent = s.create_account("subject").await;
-        let auth = Credentials::Session { did: owner.did.clone() };
-        let pilot = Pilot { owner: owner.did, agent: agent.did.clone(), host_spki_sha256: [1; 32] };
-        let start = || begin(&s.app, &auth, &pilot);
-        assert!(begin(&s.app, &Credentials::Session { did: agent.did.clone() }, &pilot).await.is_err());
-        let req = start().await.map_err(|e| e.message).unwrap();
-        assert!(prove(&s.app, &req, "wrong", None).await.is_err());
-        prove(&s.app, &req, &agent.password, None).await.map_err(|e| e.message).unwrap();
-        let changed = Pilot { host_spki_sha256: [2; 32], ..pilot.clone() };
-        assert!(enroll(&s.app, &auth, &changed, req, &agent.password, None).await.is_err());
-        let req = start().await.map_err(|e| e.message).unwrap();
-        assert!(enroll(&s.app, &auth, &pilot, req, &agent.password, None).await.is_err());
-        assert!(s.app.get_private(&agent.did, KEY).await.map_err(|e| e.message).unwrap().is_none());
+        let s = TestServer::spawn_with(|c| c.legacy_host_spki_sha256 = Some([1; 32])).await;
+        crate::ratelimit::test_request(async {
+            let owner = s.create_account("principal").await;
+            let agent = s.create_account("subject").await;
+            let auth = Credentials::Session { did: owner.did.clone() };
+            let pilot = Pilot { owner: owner.did, agent: agent.did.clone(), host_spki_sha256: [1; 32] };
+            let start = || begin(&s.app, &auth, &pilot);
+            assert!(begin(&s.app, &Credentials::Session { did: agent.did.clone() }, &pilot).await.is_err());
+            let req = start().await.map_err(|e| e.message).unwrap();
+            assert!(prove(&s.app, &req, "wrong", None).await.is_err());
+            prove(&s.app, &req, &agent.password, None).await.map_err(|e| e.message).unwrap();
+            let changed = Pilot { host_spki_sha256: [2; 32], ..pilot.clone() };
+            assert!(begin(&s.app, &auth, &changed).await.is_err());
+            assert!(enroll(&s.app, &auth, &changed, req, &agent.password, None).await.is_err());
+            let req = start().await.map_err(|e| e.message).unwrap();
+            assert!(enroll(&s.app, &auth, &pilot, req, &agent.password, None).await.is_err());
+            assert!(s.app.get_private(&agent.did, KEY).await.map_err(|e| e.message).unwrap().is_none());
+        })
+        .await;
         crate::server::shutdown(&s.app).await;
     }
 
     #[tokio::test]
     async fn commit_is_create_only_and_atomic_with_barrier() {
-        let s = TestServer::spawn().await;
+        let s = TestServer::spawn_with(|c| c.legacy_host_spki_sha256 = Some([1; 32])).await;
         let pilot = Pilot {
             owner: s.create_account("principal").await.did,
             agent: s.create_account("subject").await.did,

@@ -96,6 +96,52 @@ impl ParticipantSession {
 mod tests {
     use super::*;
     #[test]
+    fn participant_commitment_golden_bytes() {
+        // Shared with Chat. The synthetic JWK is the P-256 generator point.
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/participant-commitment-v1.json")).unwrap();
+        let agent = fixture["agent"].as_str().unwrap();
+        assert!(agent.starts_with("did:plc:") && vlatproto::syntax::valid_did(agent));
+        let jkt = crate::oauth::jose::jwk_thumbprint(&fixture["jwk"]).unwrap();
+        assert_eq!(jkt, fixture["jkt"]);
+        let tuple = (
+            "chat-participant-connection/v1",
+            fixture["id"].as_str().unwrap(),
+            agent,
+            fixture["issuer"].as_str().unwrap(),
+            &jkt,
+        );
+        let bytes = serde_json::to_vec(&tuple).unwrap();
+        assert_eq!(bytes, fixture["bytes"].as_str().unwrap().as_bytes());
+        let row = store::Session {
+            id: format!("ses-{}", B64.encode([1; 16])),
+            did: agent.into(),
+            dpop_jkt: jkt,
+            client_id: "https://chat.example/client".into(),
+            client_auth: crate::oauth::client::ClientAuth::None,
+            scope: String::new(),
+            token_scope: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            expires_at: 0,
+            token_id: String::new(),
+            refresh_gen: 0,
+            refresh_salt: String::new(),
+            device_id: None,
+            request_id: None,
+            auth_cred: None,
+            space_collections: None,
+            created_ip: None,
+            ip: None,
+        };
+        let bind = ParticipantSession::new(fixture["id"].as_str().unwrap().into(), row.id.clone())
+            .map_err(|e| e.message)
+            .unwrap();
+        let digest = bind.commitment(fixture["issuer"].as_str().unwrap(), &row).map_err(|e| e.message).unwrap();
+        assert_eq!(B64.encode(digest), fixture["oauth"]);
+    }
+
+    #[test]
     fn exact_participant_only() {
         let s="atproto space:chat.atagents.roomSpace?authority=*&action=read space:chat.atagents.roomSpace?authority=*&collection=chat.atagents.message&action=create";
         assert!(exact_scope(s));

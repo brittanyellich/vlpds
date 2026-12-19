@@ -108,15 +108,18 @@ impl Controller {
         Ok((vec![guard, Cond::eq(agent_legacy::KEY, Some(raw))], inc))
     }
 
-    async fn store(&self, app: &App, mut guards: Vec<Cond>, old: Option<Bytes>, review: &Review) -> XResult<()> {
-        guards.push(Cond::eq(SLOT, old));
+    async fn store(
+        &self,
+        app: &App,
+        mut guards: Vec<Cond>,
+        old: Bytes,
+        review: &Review,
+        host: (Cond, Op),
+    ) -> XResult<()> {
+        guards.push(Cond::eq(SLOT, Some(old)));
         guards.push(server::auth_epoch_cond(&review.terms.agent_epoch));
-        let mut ops = vec![Op::put(SLOT, Some(encode(review)?))];
-        if review.decision.is_some() {
-            let (guard, consume) = self.host.consume_chat(app, review.terms.digest()?).await?;
-            guards.push(guard);
-            ops.push(consume);
-        }
+        guards.push(host.0);
+        let ops = vec![Op::put(SLOT, Some(encode(review)?)), host.1];
         if server::auth_epoch(app, &self.pilot.owner).await? != review.terms.owner_epoch
             || !review.terms.current()
             || !app.private_cas(&self.pilot.agent, guards, ops).await?.applied
@@ -201,13 +204,11 @@ impl Controller {
     }
 
     pub async fn verify_host(&self, app: &App, signature: &[u8]) -> XResult<()> {
-        let (mut review, raw, mut guards) = self.load(app).await?;
+        let (mut review, raw, guards) = self.load(app).await?;
         let digest = review.terms.digest()?;
-        let proof = self.host.verify(app, Purpose::ChatParticipant, digest, signature).await?;
-        let (_, guard) = proof.into_guard(&self.host, Purpose::ChatParticipant, digest)?;
-        guards.push(guard);
+        let (_, guard, op) = self.host.prepare_verify(app, Purpose::ChatParticipant, digest, signature).await?;
         review.ready = true;
-        self.store(app, guards, Some(raw), &review).await
+        self.store(app, guards, raw, &review, (guard, op)).await
     }
 
     async fn browser(&self, app: &App, owner: &Credentials, headers: &HeaderMap, review: &Review) -> XResult<String> {
@@ -258,7 +259,23 @@ impl Controller {
             self.consume_owner(app, &review.terms).await?;
         }
         review.decision = Some(form.approve);
-        self.store(app, guards, Some(raw), &review).await
+        self.finish(app, owner, headers, review, raw, guards).await
+    }
+
+    async fn finish(
+        &self,
+        app: &App,
+        owner: &Credentials,
+        headers: &HeaderMap,
+        review: Review,
+        raw: Bytes,
+        guards: Vec<Cond>,
+    ) -> XResult<()> {
+        let host = self.host.consume_chat(app, review.terms.digest()?).await?;
+        // Device sign-out removes membership without changing the account epoch.
+        // Revalidate after the owner CAS. Device and agent stores are independent.
+        self.browser(app, owner, headers, &review).await?;
+        self.store(app, guards, raw, &review, host).await
     }
 }
 
@@ -415,9 +432,16 @@ mod tests {
         let (mut next, raw, guards) = c.load(app).await.map_err(|e| e.message).unwrap();
         c.consume_owner(app, &next.terms).await.map_err(|e| e.message).unwrap();
         assert!(c.consume_owner(app, &next.terms).await.is_err());
+        next.decision = Some(true);
+        let mut signed_out = device.clone();
+        signed_out.accounts.clear();
+        assert!(store::put_device(app, &signed_out).await.is_ok());
+        assert!(c.finish(app, &owner, &headers, next, raw.clone(), guards).await.is_err());
+        assert!(store::put_device(app, &device).await.is_ok());
+        let (mut next, raw, guards) = c.load(app).await.map_err(|e| e.message).unwrap();
         app.private_cas(&pilot.owner, vec![], vec![server::new_auth_epoch_op()]).await.map_err(|e| e.message).unwrap();
         next.decision = Some(true);
-        assert!(c.store(app, guards, Some(raw.clone()), &next).await.is_err());
+        assert!(c.finish(app, &owner, &headers, next, raw.clone(), guards).await.is_err());
         assert_eq!(app.get_private(&pilot.agent, SLOT).await.map_err(|e| e.message).unwrap(), Some(raw));
         crate::agent_session_fence::stop(app, &owner, &pilot.agent).await.map_err(|e| e.message).unwrap();
         assert!(c.page(app, &owner, &headers).await.is_err());

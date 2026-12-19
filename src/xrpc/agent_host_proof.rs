@@ -194,6 +194,20 @@ impl HostPolicy {
         commitment: [u8; 32],
         signature: &[u8],
     ) -> XResult<VerifiedHost> {
+        let (proof, guard, op) = self.prepare_verify(app, purpose, commitment, signature).await?;
+        if !app.private_cas(&self.agent, vec![guard], vec![op]).await?.applied {
+            return Err(deny());
+        }
+        Ok(proof)
+    }
+
+    pub(super) async fn prepare_verify(
+        &self,
+        app: &App,
+        purpose: Purpose,
+        commitment: [u8; 32],
+        signature: &[u8],
+    ) -> XResult<(VerifiedHost, Cond, Op)> {
         let prior = app.get_private(&self.agent, SLOT).await?.ok_or_else(deny)?;
         let mut slot: Slot = serde_json::from_slice(&prior).map_err(|_| deny())?;
         let t = &slot.terms;
@@ -213,14 +227,11 @@ impl HostPolicy {
         UnparsedPublicKey::new(&ED25519, self.key).verify(&encode(t)?, signature).map_err(|_| deny())?;
         slot.verified = true;
         let next = encode(&slot)?;
-        if !app
-            .private_cas(&self.agent, vec![Cond::eq(SLOT, Some(prior))], vec![Op::put(SLOT, Some(next.clone()))])
-            .await?
-            .applied
-        {
-            return Err(deny());
-        }
-        Ok(VerifiedHost { spki: spki(&self.key), slot: next })
+        Ok((
+            VerifiedHost { spki: spki(&self.key), slot: next.clone() },
+            Cond::eq(SLOT, Some(prior)),
+            Op::put(SLOT, Some(next)),
+        ))
     }
 }
 

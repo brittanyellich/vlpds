@@ -21,7 +21,7 @@ test('reject a different subject, issuer, audience, expired or wider grant befor
   }
 })
 
-function fixture(names) {
+function fixture(names, isError = false) {
   const calls = []
   return {
     calls,
@@ -39,7 +39,7 @@ function fixture(names) {
         assert.equal(method, 'tools/call')
         assert.equal(params.name, 'get_record')
         assert.deepEqual(params.arguments, { collection: 'app.bsky.actor.profile', rkey: 'self' })
-        result = { content: [], structuredContent: record }
+        result = { content: [], structuredContent: record, isError }
       }
       return Response.json({ jsonrpc: '2.0', id, result })
     },
@@ -176,9 +176,12 @@ test('profile outages preserve approval but each retry validates again and a den
         reads++
         const client = fixture(['get_record'])
         if (reads === 2) client.fetchHandler = async () => new Response('private', { status: 503 })
+        if (reads === 3) return verify(client, base, did, boundedFetch(base, did, async () => {
+          throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } })
+        }))
         return verify(client, base, did, async () => {
           if (reads === 1) return new Response(null, { status: 429 })
-          if (reads === 4) return new Response(null, { status: 403 })
+          if (reads === 5) return new Response(null, { status: 403 })
           return Response.json(record)
         })
       })
@@ -187,6 +190,7 @@ test('profile outages preserve approval but each retry validates again and a den
   try {
     assert.deepEqual(await session.read(), { link: localLink })
     await new Promise(resolve => setImmediate(resolve))
+    await assert.rejects(session.read(), /Profile unavailable/)
     await assert.rejects(session.read(), /Profile unavailable/)
     assert.deepEqual(await session.read(), record)
     assert.equal(attempts, 1)
@@ -208,4 +212,21 @@ test('large transient read errors preserve status without consuming the page', a
     }
     await assert.rejects(limited(base + '/oauth/token'), /too large/)
   }
+})
+
+test('public transport exception excludes token requests and TLS errors', async () => {
+  for (const [path, code] of [['/oauth/token', 'ECONNRESET'], ['/xrpc/com.atproto.repo.getRecord', 'CERT_HAS_EXPIRED']]) {
+    const failure = new TypeError('fetch failed', { cause: { code } })
+    const send = boundedFetch(base, did, async () => { throw failure })
+    await assert.rejects(send(base + path), error => error === failure)
+  }
+})
+
+test('a denied tool result wins before a public outage can mask it', async () => {
+  let called = false
+  await assert.rejects(verify(fixture(['get_record'], true), base, did, async () => {
+    called = true
+    return new Response(null, { status: 503 })
+  }), /Profile mismatch/)
+  assert.equal(called, false)
 })

@@ -284,11 +284,24 @@ impl Controller {
         self.store(app, guards, raw, &review, host).await?;
         if review.proposed == Some(true) {
             Self::seal(app, &id, snapshot, &review).await?;
+            self.complete_owner(app, &review.terms).await?;
         }
         Ok(())
     }
 
-    // Only this device-partition CAS commits approval, serialized against
+    // Only a completed owner proof plus the matching device seal and agent
+    // proposal may be redeemed. Never issue from any individual partition.
+    async fn complete_owner(&self, app: &App, t: &Terms) -> XResult<()> {
+        let name = format!("agent-access/v1/used/{}", hex::encode(t.digest()?));
+        let guards = vec![server::auth_epoch_cond(&t.owner_epoch), Cond::eq(&name, Some(encode(&t.expires)?))];
+        let ops = vec![Op::put(name, Some(encode(&("completed", t.expires))?))];
+        if !t.current() || !app.private_cas(&self.pilot.owner, guards, ops).await?.applied {
+            return Err(deny());
+        }
+        Ok(())
+    }
+
+    // The device-partition CAS records browser consent, serialized against
     // account sign-out. An interrupted or losing proposal cannot issue.
     // Pickup must present the device-bound receipt and recheck both epochs
     // and the stop barrier. A single seal per device bounds pending state.
@@ -465,6 +478,7 @@ mod tests {
         assert!(store::put_device(app, &device).await.is_ok());
         let (mut next, raw, guards) = c.load(app).await.map_err(|e| e.message).unwrap();
         app.private_cas(&pilot.owner, vec![], vec![server::new_auth_epoch_op()]).await.map_err(|e| e.message).unwrap();
+        assert!(c.complete_owner(app, &next.terms).await.is_err());
         next.proposed = Some(true);
         assert!(c.finish(app, &owner, &headers, next, raw.clone(), guards).await.is_err());
         assert_eq!(app.get_private(&pilot.agent, SLOT).await.map_err(|e| e.message).unwrap(), Some(raw));

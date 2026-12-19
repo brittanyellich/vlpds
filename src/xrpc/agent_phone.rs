@@ -373,6 +373,44 @@ fn render(t: &Terms, csrf: &str) -> String {
 }
 
 #[cfg(test)]
+#[test]
+fn chat_approval_golden_bytes() -> Result<(), String> {
+    // Shared with the Chat host verifier. Preserve the exact signed bytes.
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/chat-approval-v1.json")).unwrap();
+    let spki = URL_SAFE_NO_PAD.decode(fixture["spki"].as_str().unwrap()).unwrap();
+    let pin = Sha256::digest(spki).into();
+    let pilot = Pilot {
+        owner: format!("did:plc:{}", "a".repeat(24)),
+        agent: format!("did:plc:{}", "b".repeat(24)),
+        host_spki_sha256: pin,
+    };
+    let terms = Terms {
+        pilot,
+        client: "https://chat.example/client".into(),
+        resource: "https://chat.example/mcp".into(),
+        redirect: "https://chat.example/callback".into(),
+        policy: POLICY.into(),
+        id: [1; 32],
+        pickup: [2; 32],
+        oauth_request: [3; 32],
+        incarnation: [4; 32],
+        owner_epoch: "owner-epoch".into(),
+        agent_epoch: "agent-epoch".into(),
+        created: 1_700_000_000,
+        expires: 1_700_000_300,
+    };
+    let err = |e: XrpcError| e.message;
+    let digest = terms.digest().map_err(err)?;
+    let challenge = super::agent_host_proof::chat_fixture(&terms.pilot.owner, &terms.pilot.agent, pin, digest);
+    assert_eq!(encode(&terms).map_err(err)?.as_ref(), fixture["terms"].as_str().unwrap().as_bytes());
+    assert_eq!(challenge.as_ref(), fixture["challenge"].as_str().unwrap().as_bytes());
+    assert_eq!(hex::encode(digest), fixture["digest"]);
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;

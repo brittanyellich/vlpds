@@ -5,7 +5,7 @@ use super::*;
 use crate::xrpc::agent_chat::write_ordering::OwnerJournal;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParticipantSession {
     connection: String,
@@ -49,7 +49,7 @@ impl ParticipantSession {
         }
         Ok(store::session_key(&self.sid))
     }
-    fn commitment(&self, issuer: &str, row: &store::Session) -> XResult<[u8; 32]> {
+    pub(super) fn commitment(&self, issuer: &str, row: &store::Session) -> XResult<[u8; 32]> {
         if row.id != self.sid || !canonical(&row.dpop_jkt, "", 32) {
             return Err(deny());
         }
@@ -66,7 +66,7 @@ impl ParticipantSession {
         let key = self.key()?;
         let agent = &c.pilot.agent;
         let row = store::get_session_raw(app, agent, &self.sid).await.map_err(|_| deny())?;
-        let Some((s, raw)) = row else { return if disconnect { Ok(Cond::eq(key, None)) } else { Err(deny()) } };
+        let (s, raw) = row.ok_or_else(deny)?;
         if &s.did != agent
             || s.client_id != c.client
             || self.commitment(&c.issuer, &s)? != expected
@@ -88,7 +88,9 @@ impl ParticipantSession {
     pub async fn disconnect_ops(&self, app: &App, c: &Controller, expected: [u8; 32]) -> XResult<([Cond; 2], Op)> {
         let key = self.key()?;
         let guard = self.read(app, c, expected, true).await?;
-        Ok(([guard, Cond::eq(OwnerJournal::browser_journal_key(&key), None)], Op::put(key, None)))
+        let Cond::Eq { val: Some(raw), .. } = &guard else { return Err(deny()) };
+        let journal = OwnerJournal::closed_browser_guard(app, &c.pilot.agent, &key, raw).await?;
+        Ok(([guard, journal], Op::put(key, None)))
     }
 }
 
@@ -232,6 +234,14 @@ mod tests {
         .await
         .map_err(err)?;
         assert!(bind.guard(app, &c, independent).await.is_err());
+        let missing = ParticipantSession::new(bind.connection.clone(), random_id("ses-", 16)).map_err(err)?;
+        assert!(missing.disconnect_ops(app, &c, digest).await.is_err());
+        assert!(control.disconnect_ops(app, &c, digest).await.is_err());
+        assert!(app.get_private(did, "test/tombstone").await.map_err(err)?.is_none());
+        bind.guard(app, &c, digest).await.map_err(err)?;
+        OwnerJournal::closed_browser_guard(app, did, &name, &encode(&row).map_err(err)?).await.map_err(err)?;
+        OwnerJournal::close_browser_enrollment(app, did, &name).await.map_err(err)?;
+        assert!(app.get_private(did, &OwnerJournal::browser_journal_key(&name)).await.map_err(err)?.is_some());
         let (guards, op) = bind.disconnect_ops(app, &c, digest).await.map_err(err)?;
         row.refresh_gen += 1;
         app.private_cas(did, vec![], vec![Op::put(&name, Some(encode(&row).map_err(err)?))]).await.map_err(err)?;

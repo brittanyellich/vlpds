@@ -20,6 +20,9 @@ pub(super) fn dedicated_key(host: &[u8; 32], receipts: &[u8; 32]) -> XResult<()>
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Family {
+    // Old unbound rows are readable only to retire them. Never infer a session by DID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    participant: Option<ParticipantSession>,
     #[serde(default)]
     withheld: bool,
     terms: Terms,
@@ -65,7 +68,7 @@ pub struct ChatAuthorization {
 impl Family {
     fn authorization(&self, id: u128, now: u64) -> XResult<ChatAuthorization> {
         let end = self.deadline(now)?.min(self.active.checked_add(ACCESS).ok_or_else(deny)?);
-        if self.withheld || now >= end || self.terms.oauth_request == [0; 32] {
+        if self.participant.is_none() || self.withheld || now >= end || self.terms.oauth_request == [0; 32] {
             return Err(deny());
         }
         Ok(ChatAuthorization {
@@ -98,24 +101,49 @@ impl Family {
 
 impl Controller {
     pub(super) async fn disconnect(&self, app: &App, id: u128) -> XResult<()> {
+        self.disconnect_if(app, id, None).await
+    }
+
+    async fn disconnect_if(&self, app: &App, id: u128, cleanup: Option<&Family>) -> XResult<()> {
         let agent = &self.pilot.agent;
-        let (guard, inc) = review_barrier(app, agent, &self.pilot.owner).await?;
         let raw = app.get_private(agent, &path(id)).await?.ok_or_else(deny)?;
-        let row: Family = serde_json::from_slice(&raw).map_err(|_| deny())?;
-        if row.terms.pilot != self.pilot
-            || row.terms.incarnation != inc
-            || row.terms.client != self.client
-            || row.terms.resource != self.resource
-        {
+        let mut row: Family = serde_json::from_slice(&raw).map_err(|_| deny())?;
+        let mut guards = Vec::new();
+        if let Some(expected) = cleanup {
+            // Internal rollback only. Stop or owner change must not block
+            // deletion of this exact adopted row. No client-supplied selector.
+            let mut candidate: Family = serde_json::from_slice(&raw).map_err(|_| deny())?;
+            candidate.withheld = expected.withheld;
+            if encode(&candidate)? != encode(expected)? {
+                return Err(deny());
+            }
+        } else {
+            let (guard, inc) = review_barrier(app, agent, &self.pilot.owner).await?;
+            if row.terms.incarnation != inc {
+                return Err(deny());
+            }
+            guards.push(guard);
+        }
+        if row.terms.pilot != self.pilot || row.terms.client != self.client || row.terms.resource != self.resource {
             return Err(deny());
         }
         let marker = fence::key(id);
         let prior = app.get_private(agent, &marker).await?.ok_or_else(deny)?;
-        if prior.is_empty() {
-            return Ok(());
+        // Replay may have fenced the family without deleting its OAuth session.
+        let already_fenced = prior.is_empty();
+        guards.extend([Cond::eq(&marker, Some(prior)), Cond::eq(path(id), Some(raw))]);
+        let mut ops = vec![Op::put(marker, Some(Bytes::new()))];
+        if let Some(participant) = row.participant.take() {
+            let (session, delete) = participant.disconnect_ops(app, self, row.terms.oauth_request).await?;
+            guards.extend(session);
+            ops.push(delete);
+            // A completed transaction retires the mapping. A retry never
+            // needs to treat an absent, unverified session as a successful delete.
+            ops.push(Op::put(path(id), Some(encode(&row)?)));
         }
-        let guards = vec![guard, Cond::eq(&marker, Some(prior))];
-        let ops = vec![Op::put(marker, Some(Bytes::new())), controls::event(agent, Outcome::Disconnected)?];
+        if !already_fenced {
+            ops.push(controls::event(agent, Outcome::Disconnected)?);
+        }
         if !app.private_cas(agent, guards, ops).await?.applied {
             return Err(deny());
         }
@@ -156,7 +184,7 @@ impl Controller {
         app: &App,
         device: &str,
         pickup_secret: [u8; 32],
-        oauth_request: [u8; 32],
+        participant: ParticipantSession,
     ) -> XResult<ChatTokens> {
         let agent = &self.pilot.agent;
         let raw = app.get_private(agent, SLOT).await?.ok_or_else(deny)?;
@@ -165,7 +193,6 @@ impl Controller {
         if !review.ready
             || review.proposed != Some(true)
             || !t.current()
-            || t.oauth_request != oauth_request
             || pickup_secret == [0; 32]
             || Sha256::digest(pickup_secret)[..] != t.pickup
             || !store::valid_device_id(device)
@@ -173,7 +200,7 @@ impl Controller {
             return Err(deny());
         }
         let guards = self.authority(app, t).await?;
-        self.consume(app, device, raw, review, guards).await
+        self.consume(app, device, raw, review, guards, participant).await
     }
 
     async fn consume(
@@ -183,8 +210,10 @@ impl Controller {
         raw: Bytes,
         review: Review,
         mut guards: Vec<Cond>,
+        participant: ParticipantSession,
     ) -> XResult<ChatTokens> {
         let t = &review.terms;
+        guards.push(participant.guard(app, self, t.oauth_request).await?);
         let name = format!("agent-access/v1/used/{}", hex::encode(t.digest()?));
         let owner = &self.pilot.owner;
         let agent = &self.pilot.agent;
@@ -226,6 +255,7 @@ impl Controller {
         }
         let id = rand::random();
         let mut row = Family {
+            participant: Some(participant),
             withheld: true,
             terms: review.terms,
             issued: now,
@@ -248,17 +278,20 @@ impl Controller {
     // A crash before release leaves an unusable row for bounded cleanup.
     // Never overwrite a concurrent disconnect or a newer rotation.
     async fn release(&self, app: &App, id: u128, mut row: Family, outcome: Outcome) -> XResult<()> {
-        let agent = &self.pilot.agent;
-        let expected = Cond::eq(path(id), Some(encode(&row)?));
-        if let Err(error) = Self::confirm_owner(app, &row.terms).await {
-            app.private_cas(
-                agent,
-                vec![expected],
-                vec![Op::put(path(id), None), Op::put(fence::key(id), Some(Bytes::new()))],
-            )
-            .await?;
-            return Err(error);
+        let result = self.try_release(app, id, &mut row, outcome).await;
+        if result.is_err() {
+            // The withheld CAS already adopted this exact session. A failed
+            // owner check on either side of release must retire it as well.
+            // Never clean up a successor rotation.
+            self.disconnect_if(app, id, Some(&row)).await?;
         }
+        result
+    }
+
+    async fn try_release(&self, app: &App, id: u128, row: &mut Family, outcome: Outcome) -> XResult<()> {
+        let agent = &self.pilot.agent;
+        let expected = Cond::eq(path(id), Some(encode(row)?));
+        Self::confirm_owner(app, &row.terms).await?;
         let (barrier, inc) = review_barrier(app, agent, &self.pilot.owner).await?;
         if inc != row.terms.incarnation || !row.withheld {
             return Err(deny());
@@ -266,12 +299,13 @@ impl Controller {
         let marker = fence::begin(app, agent).await?.prior;
         let guards = vec![
             expected,
+            row.participant.as_ref().ok_or_else(deny)?.guard(app, self, row.terms.oauth_request).await?,
             barrier,
             server::auth_epoch_cond(&row.terms.agent_epoch),
             Cond::eq(fence::key(id), Some(marker)),
         ];
         row.withheld = false;
-        let ops = vec![Op::put(path(id), Some(encode(&row)?)), controls::event(agent, outcome)?];
+        let ops = vec![Op::put(path(id), Some(encode(row)?)), controls::event(agent, outcome)?];
         if !app.private_cas(agent, guards, ops).await?.applied {
             return Err(deny());
         }
@@ -286,6 +320,7 @@ impl Controller {
             return Err(deny());
         }
         let mut guards = self.authority(app, &row.terms).await?;
+        guards.push(row.participant.as_ref().ok_or_else(deny)?.guard(app, self, row.terms.oauth_request).await?);
         let marker = fence::begin(app, agent).await?.prior;
         guards.extend([Cond::eq(path(id), Some(raw)), Cond::eq(fence::key(id), Some(marker))]);
         Ok((row, guards))
@@ -379,6 +414,14 @@ mod tests {
             assert!(participant(action));
         }
         let mut row = Family {
+            participant: Some(
+                ParticipantSession::new(
+                    crate::oauth::util::random_id("iris:", 32),
+                    crate::oauth::util::random_id("ses-", 16),
+                )
+                .map_err(|e| e.message)
+                .unwrap(),
+            ),
             withheld: false,
             terms: terms(),
             issued: 1,
@@ -393,6 +436,10 @@ mod tests {
         row.withheld = false;
         let first = row.rotate(1, 1).map_err(|e| e.message).unwrap();
         assert_eq!(first.expires_at, 3601);
+        let mut legacy = serde_json::to_value(&row).unwrap();
+        legacy.as_object_mut().unwrap().remove("participant");
+        assert_eq!(expired_grant(&row.terms.pilot.agent, &serde_json::to_vec(&legacy).unwrap(), MAX + 1), Some(true));
+        assert!(serde_json::from_value::<Family>(legacy).unwrap().authorization(1, 1).is_err());
         let facts = row.authorization(1, 1).map_err(|e| e.message).unwrap();
         assert_eq!(
             serde_json::to_value(facts).unwrap(),
@@ -442,6 +489,39 @@ mod tests {
         t.incarnation = review_barrier(app, &agent, &owner).await.map_err(err)?.1;
         t.owner_epoch = server::auth_epoch(app, &owner).await.map_err(err)?;
         t.agent_epoch = server::auth_epoch(app, &agent).await.map_err(err)?;
+        use crate::oauth::{
+            client::ClientAuth,
+            util::{now_secs, random_id},
+        };
+        let did = agent.as_str();
+        let scope="atproto space:chat.atagents.roomSpace?authority=*&action=read space:chat.atagents.roomSpace?authority=*&collection=chat.atagents.message&action=create";
+        let row = store::Session {
+            id: random_id("ses-", 16),
+            did: did.into(),
+            client_id: c.client.clone(),
+            client_auth: ClientAuth::None,
+            dpop_jkt: B64.encode([8; 32]),
+            scope: scope.into(),
+            token_scope: scope.into(),
+            created_at: now_secs(),
+            updated_at: now_secs(),
+            expires_at: now_secs() + 600,
+            token_id: "first".into(),
+            refresh_gen: 1,
+            refresh_salt: "test".into(),
+            device_id: None,
+            request_id: None,
+            auth_cred: None,
+            space_collections: None,
+            created_ip: None,
+            ip: None,
+        };
+
+        let participant = ParticipantSession::new(random_id("iris:", 32), row.id.clone()).map_err(err)?;
+        t.oauth_request = participant.commitment(&c.issuer, &row).map_err(err)?;
+        app.private_cas(did, vec![], vec![Op::put(store::session_key(&row.id), Some(encode(&row).map_err(err)?))])
+            .await
+            .map_err(err)?;
         let review = Review { terms: t, ready: true, proposed: Some(true) };
         let raw = encode(&review).map_err(err)?;
         app.private_cas(&agent, vec![], vec![Op::put(SLOT, Some(raw.clone()))]).await.map_err(err)?;
@@ -453,6 +533,7 @@ mod tests {
                 raw.clone(),
                 serde_json::from_slice(&raw).unwrap(),
                 vec![guard, server::auth_epoch_cond(&review.terms.agent_epoch)],
+                participant.clone(),
             )
             .await
         };
@@ -480,6 +561,24 @@ mod tests {
         fence::check(app, &agent, tokens.family).await.map_err(err)?;
         assert!(attempt().await.is_err());
         assert!(app.get_private(&agent, SLOT).await.map_err(err)?.is_none());
+        let issued = app.get_private(&agent, &path(tokens.family)).await.map_err(err)?.unwrap();
+        // Even a damaged stored SID cannot turn absence into a successful revoke.
+        let mut wrong: serde_json::Value = serde_json::from_slice(&issued).unwrap();
+        wrong["participant"]["sid"] = random_id("ses-", 16).into();
+        app.private_cas(did, vec![], vec![Op::put(path(tokens.family), Some(encode(&wrong).map_err(err)?))])
+            .await
+            .map_err(err)?;
+        assert!(c.disconnect(app, tokens.family).await.is_err());
+        fence::check(app, did, tokens.family).await.map_err(err)?;
+        assert!(app.get_private(did, &store::session_key(&row.id)).await.map_err(err)?.is_some());
+        app.private_cas(did, vec![], vec![Op::put(path(tokens.family), Some(issued.clone()))]).await.map_err(err)?;
+        crate::xrpc::agent_chat::write_ordering::OwnerJournal::close_browser_enrollment(
+            app,
+            did,
+            &store::session_key(&row.id),
+        )
+        .await
+        .map_err(err)?;
         let before = review_barrier(app, &agent, &owner).await.map_err(err)?.1;
         c.disconnect(app, tokens.family).await.map_err(err)?;
         c.disconnect(app, tokens.family).await.map_err(err)?;
@@ -494,6 +593,30 @@ mod tests {
         assert_eq!(app.get_private(&agent, &fence::key(tokens.family)).await.map_err(err)?, Some(Bytes::new()));
         app.private_cas(&owner, vec![], vec![server::new_auth_epoch_op()]).await.map_err(err)?;
         assert!(Controller::confirm_owner(app, &review.terms).await.is_err());
+        let mut pending: Family = serde_json::from_slice(&issued).unwrap();
+        pending.withheld = true;
+        let id = rand::random();
+        let mut unrelated = row.clone();
+        unrelated.id = random_id("ses-", 16);
+        unrelated.dpop_jkt = B64.encode([9; 32]);
+        app.private_cas(
+            did,
+            vec![],
+            vec![
+                Op::put(store::session_key(&unrelated.id), Some(encode(&unrelated).map_err(err)?)),
+                Op::put(store::session_key(&row.id), Some(encode(&row).map_err(err)?)),
+                Op::put(path(id), Some(encode(&pending).map_err(err)?)),
+                Op::put(fence::key(id), Some(fence::begin(app, did).await.map_err(err)?.prior)),
+            ],
+        )
+        .await
+        .map_err(err)?;
+        // Owner proof and active barrier are both gone at release.
+        fence::stop(app, &Credentials::Session { did: owner.clone() }, did).await.map_err(err)?;
+        assert!(c.release(app, id, pending, Outcome::Issued).await.is_err());
+        assert!(app.get_private(did, &store::session_key(&row.id)).await.map_err(err)?.is_none());
+        assert!(app.get_private(did, &store::session_key(&unrelated.id)).await.map_err(err)?.is_some());
+        assert!(fence::check(app, did, id).await.is_err());
         crate::server::shutdown(app).await;
         Ok(())
     }

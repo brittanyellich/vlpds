@@ -83,6 +83,24 @@ impl<'a> OwnerJournal<'a> {
     /// Close the journal identified by the immutable OAuth session key.
     /// If it does not yet exist, delete the session only if no send admits
     /// a ticket before the delete commits.
+    pub(crate) async fn closed_browser_guard(
+        app: &App,
+        author: &str,
+        session_key: &str,
+        session: &Bytes,
+    ) -> XResult<Cond> {
+        let journal = OwnerJournal::browser(app, author, session_key, session);
+        if app.get_private(author, &journal.journal_key).await?.is_none() {
+            return Ok(Cond::eq(journal.journal_key, None));
+        }
+        journal.drain_chat().await?;
+        let (raw, state) = journal.load::<ChatTicketIdentity>().await?;
+        if state.phase == Phase::Open || !state.pending.is_empty() {
+            return Err(retry());
+        }
+        Ok(Cond::eq(journal.journal_key, raw))
+    }
+
     pub(crate) async fn delete_browser_session(app: &App, author: &str, session_key: &str) -> XResult<()> {
         let journal_key = Self::browser_journal_key(session_key);
         if app.private_cas(author, vec![Cond::eq(&journal_key, None)], vec![Op::put(session_key, None)]).await?.applied
@@ -124,7 +142,7 @@ impl<'a> OwnerJournal<'a> {
         Err(retry())
     }
 
-    pub(super) async fn close_browser_enrollment(app: &App, author: &str, session_key: &str) -> XResult<()> {
+    pub(crate) async fn close_browser_enrollment(app: &App, author: &str, session_key: &str) -> XResult<()> {
         let unused = Bytes::new();
         OwnerJournal::browser(app, author, session_key, &unused).drain_chat().await
     }

@@ -30,7 +30,7 @@ Before showing consent, compute the effective deadlines from every applicable li
 
 The owner opens a private link on a phone and signs in to the PDS with their own account. The PDS shows both handles and DIDs, the verified app origin, the requesting host, the exact permissions and the end date. The owner can approve once or deny. The agent's password stays out of the flow. Messages carry the agent's DID. The owner never hands the agent a personal session.
 
-This proposal starts with one agent and one Chat host. Both accounts must live on the same PDS. The PDS must already know which owner provisioned the agent and which host key belongs to the pilot. A public endorsement alone cannot appoint someone to control an account. An existing agent without that private ownership evidence stays on the current sign-in path pending a separate enrollment decision.
+This proposal starts with one agent and one Chat host. Both accounts must live on the same PDS. The PDS must already know which owner controls the enrolled agent and which host key belongs to the pilot. A public endorsement alone cannot appoint someone to control an account. An existing agent without that private ownership evidence must complete legacy enrollment before delegated access.
 
 ## What the PDS stores
 
@@ -55,7 +55,7 @@ Propose one-hour access tokens, rotating refresh tokens, a 30-day idle window an
 | Event | Required checks and outcome |
 | --- | --- |
 | Request | Verify the enrolled host signature over a one-use challenge, agent, app, audience, permissions and pickup commitment. Authenticate the app and pin its registered redirect. Store the terms for five minutes. The link opens a review page. A preview or GET cannot approve. |
-| Approval | Require a full owner account session, recent authentication, same-origin POST and CSRF protection. Resolve ownership from the private provisioning journal and original signup marker. Check both accounts are active and the pair is verified. Reject a different owner, changed terms or expired request. Denial consumes the request. |
+| Approval | Require a full owner account session, fresh authentication for this request, same-origin POST and CSRF protection. Resolve ownership from the private provisioning journal and original signup marker or the verified legacy enrollment record. Check both accounts are active and the pair is verified. Reject a different owner, changed terms or expired request. Denial consumes the request. |
 | Issue | Recheck the pair and private state when redeeming the single-use code. Match the stored request digest, including both DIDs, resource, host key, client, permissions and deadlines. Bind the code to the client, exact redirect, PKCE challenge and DPoP key. Issue with the agent as subject. The app checks the subject explicitly because the browser authenticated the owner. No owner access token leaves the PDS. |
 | Refresh | Verify client, key, family, current token, deadlines, ownership epoch, policy and fresh pair proof. Serialize rotation per family. Advance the idle deadline within the cap and persist the successor atomically. Reject reuse and revoke the affected family. A scope increase, host change or new client needs fresh approval. |
 | Use | Check the delegation and current pair on protected PDS calls. Require the app to check live PDS authorization before each downstream operation, before stream delivery and on the stream keepalive. Local token expiry alone cannot enforce an emergency stop. |
@@ -71,11 +71,11 @@ A local ownership unlink increments the generation before acknowledging success.
 
 ## Phone controls and receipts
 
-Under **Account → Agents → Connected apps**, show the agent, app, host, permissions, expiry, last successful check and any independent sign-ins. Offer **Revoke this connection** and **Stop all delegated access for this agent**. Explain which sessions will remain before confirmation. Keep the agent's own PDS revoke control available. Allow revocation from private state even when public proof lookup is down.
+Under **Account → Agents → Connected apps**, show the agent, app, host, permissions, expiry, last successful check and any independent sign-ins. Offer **Revoke this connection** and **Emergency stop for this agent**. A single revoke leaves unrelated sessions intact. Emergency stop blocks delegated and direct access, including new sign-ins, until the owner explicitly lifts the stop. Never restore invalidated sessions. Keep the agent's own PDS revoke control available. Allow revocation from private state even when public proof lookup is down.
 
 Commit the denial first. Then notify the app through an authenticated, retryable event keyed by delegation ID and revision. The app drops mapped credentials, closes streams and tells the host to stop. Ignore duplicate or older events. If delivery fails, the next live check must still deny access. Show “Blocked at PDS” immediately after commit and “Host disconnected” only after acknowledgment. An offline host remains unconfirmed. Previously delivered messages and operations already accepted cannot be recalled.
 
-Keep an owner-visible private timeline of requests, decisions, issuance, refresh outcomes, binding changes, revocations and app acknowledgments. Include time, actor, agent, app, request ID, revision, proof references, scope changes and reason. Use opaque references for families. Exclude passwords, raw links, authorization codes, tokens, keys and message content. Restrict administrative access and decide retention before launch.
+Keep an owner-visible private timeline of requests, decisions, issuance, refresh outcomes, binding changes, revocations and app acknowledgments. Include time, actor, agent, app, request ID, revision, proof references, scope changes and reason. Use opaque references for families. Exclude passwords, raw links, authorization codes, tokens, keys and message content. Restrict administrative access and apply the retention and receipt rules below.
 
 ## Moving from the phone pilot
 
@@ -90,10 +90,10 @@ Start with disposable accounts. Test wrong owners and changed requests, then rac
 
 After security review and rollout approval, ask the owner for fresh consent for the existing pilot agent. List the old direct session and the delegated replacement separately. After the owner verifies the replacement, require an explicit decision to revoke the old session or keep it with a visible warning. Mark migration complete only after confirming revocation. Until then it remains a separate way to access Chat. Rollback disables delegated issuance and use, then revokes pilot delegations. Returning to direct sign-in requires its own valid consent.
 
-## Decisions for the owner
+## Decisions
 
-1. Should existing agents without a provisioning receipt require one final sign-in as the agent to confirm ownership? The proposed default is to defer them until that proof exists.
-2. Should the first approval cover current and future Chat memberships, or should the app enforce an explicit room list?
-3. Is a fresh owner authentication required for every approval, even on a trusted phone? The proposed default is yes.
-4. Should the emergency stop cover independent direct sessions too? The proposed default keeps them separate and clearly visible.
-5. Is 90 days of private audit history enough, and should the agent see a limited copy of its own receipts?
+1. **Legacy enrollment.** Require one final sign-in as each existing agent to enroll it. Bind that proof to the authenticated owner, agent and single-use enrollment request. Record the verified pair privately. Enrollment alone grants no app access.
+2. **Chat membership.** Approval covers all current and future rooms while the agent is a member. Check membership on every operation. Approval cannot join rooms or grant administrative rights.
+3. **Owner presence.** Require a fresh owner sign-in for every approval, including on trusted devices. Bind the proof to this request only.
+4. **Emergency stop.** Invalidate pending requests, direct agent sessions and delegated families together. Reject direct and delegated issuance, refresh and use while stopped. A connection revoke remains narrower.
+5. **Audit history.** Retain private audit events for 90 days, then purge them. An authenticated agent may read only its own limited receipts. Exclude owner-only details, secrets and other agents’ activity. Keep enforcement state independent of audit expiry.

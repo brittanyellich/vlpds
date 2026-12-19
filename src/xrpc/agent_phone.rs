@@ -399,6 +399,8 @@ fn chat_approval_golden_bytes() -> Result<(), String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/fixtures/chat-approval-v1.json")).unwrap();
+    // Synthetic public bytes only. Recreate with Node generateKeyPairSync("ed25519")
+    // .publicKey.export({type:"spki",format:"der"}).toString("base64url") and refresh both fixtures.
     let spki = URL_SAFE_NO_PAD.decode(fixture["spki"].as_str().unwrap()).unwrap();
     let pin = Sha256::digest(spki).into();
     let pilot = Pilot {

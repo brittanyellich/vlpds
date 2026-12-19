@@ -1605,6 +1605,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         public_url: args.public_url.clone(),
         preview_oauth_client,
         agent_owner_consent,
+        legacy_host_spki_sha256: None,
         agent_dispatch: None,
         agent_discovery: None,
         agent_a2a,

@@ -3,6 +3,7 @@
 use super::*;
 use crate::agent_app_receipts::Outcome;
 use crate::agent_session_fence as fence;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 
 const DAY: u64 = 86400;
 const MAX: u64 = 90 * DAY;
@@ -48,7 +49,34 @@ pub(crate) fn expired_grant(agent: &str, raw: &[u8], now: u64) -> Option<bool> {
     Some(now - row.issued >= MAX || now - row.active >= IDLE || (row.withheld && now - row.active >= 300))
 }
 
+/// Private transport response. Every field comes from the authorized row.
+/// Never cache or issue this as a token. Compare against the stored approval
+/// before opening the encrypted participant connection. Time is Unix ms.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAuthorization {
+    did: String,
+    family: String,
+    digest: String,
+    oauth: String,
+    expires_at: u64,
+}
+
 impl Family {
+    fn authorization(&self, id: u128, now: u64) -> XResult<ChatAuthorization> {
+        let end = self.deadline(now)?.min(self.active.checked_add(ACCESS).ok_or_else(deny)?);
+        if self.withheld || now >= end || self.terms.oauth_request == [0; 32] {
+            return Err(deny());
+        }
+        Ok(ChatAuthorization {
+            did: self.terms.pilot.agent.clone(),
+            family: format!("{id:032x}"),
+            digest: B64.encode(self.terms.digest()?),
+            oauth: B64.encode(self.terms.oauth_request),
+            expires_at: end.checked_mul(1000).ok_or_else(deny)?,
+        })
+    }
+
     fn deadline(&self, now: u64) -> XResult<u64> {
         let end = self.issued.checked_add(MAX).ok_or_else(deny)?;
         let idle = self.active.checked_add(IDLE).ok_or_else(deny)?;
@@ -290,7 +318,7 @@ impl Controller {
     }
 
     /// Room membership remains a separate mandatory check in Chat.
-    pub async fn authorize(&self, app: &App, id: u128, token: &str, action: &str) -> XResult<()> {
+    pub async fn authorize(&self, app: &App, id: u128, token: &str, action: &str) -> XResult<ChatAuthorization> {
         if !participant(action) {
             return Err(deny());
         }
@@ -303,7 +331,8 @@ impl Controller {
         {
             return Err(deny());
         }
-        Self::confirm_owner(app, &row.terms).await
+        Self::confirm_owner(app, &row.terms).await?;
+        row.authorization(id, server::now_secs())
     }
 }
 fn participant(action: &str) -> bool {
@@ -364,6 +393,18 @@ mod tests {
         row.withheld = false;
         let first = row.rotate(1, 1).map_err(|e| e.message).unwrap();
         assert_eq!(first.expires_at, 3601);
+        let facts = row.authorization(1, 1).map_err(|e| e.message).unwrap();
+        assert_eq!(
+            serde_json::to_value(facts).unwrap(),
+            serde_json::json!({
+                "did":row.terms.pilot.agent,"family":format!("{:032x}",1),"expiresAt":3601000,
+                "digest":B64.encode(row.terms.digest().map_err(|e|e.message).unwrap()),"oauth":B64.encode([4;32])
+            })
+        );
+        assert!(row.authorization(1, 3601).is_err());
+        row.withheld = true;
+        assert!(row.authorization(1, 1).is_err());
+        row.withheld = false;
         assert!(row.rotate(1, 1 + IDLE).is_err());
         for day in [29, 58, 87] {
             let next = row.rotate(1, 1 + day * DAY).map_err(|e| e.message).unwrap();
@@ -371,6 +412,7 @@ mod tests {
             assert_ne!(first.access, next.access);
         }
         assert_eq!(row.rotate(1, MAX).map_err(|e| e.message).unwrap().expires_at, MAX + 1);
+        assert_eq!(row.authorization(1, MAX).map_err(|e| e.message).unwrap().expires_at, (MAX + 1) * 1000);
         assert!(row.rotate(1, MAX + 1).is_err());
     }
 

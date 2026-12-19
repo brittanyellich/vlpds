@@ -2347,6 +2347,7 @@ pub(crate) async fn preview_identity(
     let did = jwt.claim_str("sub")?;
     let sid = jwt.claim_str("sid")?;
     let jkt = jose::jwk_thumbprint(&jose::key_to_jwk(key.verifying_key())).ok()?;
+    crate::agent_session_fence::login_guard(app, did).await.ok()?;
     let session = store::get_session(app, did, sid).await.ok()??;
     (jwt.claim_str("iss") == Some(app.public_url.as_str())
         && jwt.claim_str("aud") == Some(app.jwt.service_did.as_str())
@@ -2437,6 +2438,15 @@ pub async fn verify_dpop(app: &App, token: &str, parts: &Parts) -> XResult<Crede
         Some(s) if s.token_id == jti && s.client_id == client_id => {}
         _ => return Err(dpop_fail("invalid_token", "Token has been revoked")),
     }
+    // Session cleanup runs in a separate journal. Check the authoritative
+    // barrier even after the pilot is disabled and while cleanup is pending.
+    crate::agent_session_fence::login_guard(app, did).await.map_err(|err| {
+        if err.status == StatusCode::UNAUTHORIZED {
+            dpop_fail("invalid_token", "Token has been revoked")
+        } else {
+            err
+        }
+    })?;
     let scopes = ScopeSet::new(jwt.claim_str("scope").unwrap_or(""));
     if !scopes.has("atproto") {
         return Err(dpop_fail("invalid_token", "OAuth token does not have \"atproto\" scope"));

@@ -165,3 +165,47 @@ test('renew the running profile session before validating the grant, never widen
   await assert.rejects(read(), /Unexpected grant/)
   assert.equal(session.calls.length, before)
 })
+
+test('profile outages preserve approval but each retry validates again and a denial ends it', async () => {
+  let attempts = 0, reads = 0, signedOut = 0
+  const session = sessionReader(async (use, signal, ready) => {
+    attempts++
+    ready(localLink)
+    try {
+      await use(() => {
+        reads++
+        const client = fixture(['get_record'])
+        if (reads === 2) client.fetchHandler = async () => new Response('private', { status: 503 })
+        return verify(client, base, did, async () => {
+          if (reads === 1) return new Response(null, { status: 429 })
+          if (reads === 4) return new Response(null, { status: 403 })
+          return Response.json(record)
+        })
+      })
+    } finally { signedOut++ }
+  })
+  try {
+    assert.deepEqual(await session.read(), { link: localLink })
+    await new Promise(resolve => setImmediate(resolve))
+    await assert.rejects(session.read(), /Profile unavailable/)
+    assert.deepEqual(await session.read(), record)
+    assert.equal(attempts, 1)
+    assert.equal(signedOut, 0)
+    await assert.rejects(session.read(), /Session ended/)
+    assert.equal(signedOut, 1)
+    assert.deepEqual(await session.read(), { link: localLink })
+    assert.equal(attempts, 2)
+  } finally { await session.close() }
+})
+
+test('large transient read errors preserve status without consuming the page', async () => {
+  for (const status of [429, 503]) {
+    const limited = boundedFetch(base, did, async () => new Response('x'.repeat(262145), { status }))
+    for (const path of ['/mcp', '/xrpc/com.atproto.repo.getRecord']) {
+      const response = await limited(base + path)
+      assert.equal(response.status, status)
+      assert.equal(response.body, null)
+    }
+    await assert.rejects(limited(base + '/oauth/token'), /too large/)
+  }
+})

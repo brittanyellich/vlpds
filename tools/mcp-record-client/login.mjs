@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { NodeOAuthClient, buildAtprotoLoopbackClientMetadata, requestLocalLock } from '@atproto/oauth-client-node'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { bridge } from './bridge.mjs'
 import { createServer } from 'node:http'
@@ -24,6 +24,12 @@ export function boundedFetch(base, did, send = fetch) {
     if (url.origin !== base && !plc) throw new Error('Unexpected OAuth destination')
     const response = await send(request)
     if (!response.body) return response
+    // Error pages can exceed the record limit. Only the status is useful here.
+    if (url.origin === base && transient(response.status) &&
+        (url.pathname === '/mcp' || url.pathname === '/xrpc/com.atproto.repo.getRecord')) {
+      void response.body.cancel().catch(() => {})
+      return new Response(null, { status: response.status, headers: response.headers })
+    }
     const chunks = []
     let size = 0
     for await (const chunk of response.body) {
@@ -42,6 +48,9 @@ export function loopback(callback, fetch, requested = scope) {
     stateStore: store(), sessionStore: store(), requestLock: requestLocalLock,
   })
 }
+
+class TemporaryProfileFailure extends Error {}
+const transient = status => status === 429 || (status >= 500 && status < 600)
 
 export async function verify(session, base, did, publicFetch = fetch) {
   const token = await session.getTokenInfo('auto')
@@ -63,6 +72,7 @@ export async function verify(session, base, did, publicFetch = fetch) {
     const url = new URL('/xrpc/com.atproto.repo.getRecord', base)
     url.search = new URLSearchParams({ repo: did, ...args })
     const response = await publicFetch(url, { redirect: 'error' })
+    if (transient(response.status)) throw new TemporaryProfileFailure('Profile unavailable')
     if (!response.ok) throw new Error('Profile unavailable')
     const { uri, cid, value } = await response.json()
     if (result.isError || !cid || uri !== `at://${did}/app.bsky.actor.profile/self` ||
@@ -70,6 +80,10 @@ export async function verify(session, base, did, publicFetch = fetch) {
         !value || !isDeepStrictEqual(result.structuredContent.value, value))
       throw new Error('Profile mismatch')
     return result.structuredContent
+  } catch (error) {
+    if (error instanceof StreamableHTTPError && transient(error.code))
+      throw new TemporaryProfileFailure('Profile unavailable')
+    throw error
   } finally {
     await client.close()
   }
@@ -87,7 +101,10 @@ export function sessionReader(begin) {
     attempt.pending = promise
     attempt.done = Promise.resolve().then(() => begin(async read => {
       attempt.pending = Promise.resolve({ pending: true })
-      await read()
+      // No automatic retries or cached results. The next call verifies from scratch.
+      try { await read() } catch (error) {
+        if (!(error instanceof TemporaryProfileFailure)) throw error
+      }
       attempt.read = read
       if (!controller.signal.aborted) await once(controller.signal, 'abort')
     }, controller.signal, link => {
@@ -105,7 +122,8 @@ export function sessionReader(begin) {
       if (!attempt.read) return attempt.pending
       try {
         return await attempt.read()
-      } catch {
+      } catch (error) {
+        if (error instanceof TemporaryProfileFailure) throw error
         attempt.controller.abort()
         await attempt.done
         throw new Error('Session ended')
@@ -148,7 +166,7 @@ async function authorize(base, did, use, signal, ready) {
   if (doc.resource !== base + '/mcp' || doc.authorization_servers?.length !== 1 || doc.authorization_servers[0] !== base)
     throw new Error('Unexpected resource')
   await withGrant(base, did, scope, limited, session => use(() => verify(session, base, did, limited)), signal, ready)
-  console.error('Profile URI and CID matched. Local session cleared and revocation requested.')
+  if (!ready) console.error('Profile URI and CID matched. Local session cleared and revocation requested.')
 }
 
 export async function withGrant(base, did, requested, limited, use, signal, ready) {

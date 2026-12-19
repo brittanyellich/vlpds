@@ -26,6 +26,8 @@ pub struct Config {
     pub agent_a2a: Option<crate::agent_a2a::NativeA2a>,
     /// Explicit server-owned owner-consent mount; None keeps the method unsupported.
     pub agent_owner_consent: Option<crate::agent_enrollment::OwnerConsentTransport>,
+    /// Operator-approved owner, agent and Ed25519 SPKI digest. Absent disables legacy enrollment.
+    pub legacy_pilot: Option<crate::xrpc::agent_legacy::Pilot>,
     /// Optional signed MCP transport. Requires an embedding tool handler.
     pub agent_dispatch: Option<crate::xrpc::agent_dispatch_route::Mount>,
     /// Explicit fixed-pilot public discovery mount; None leaves the method unsupported.
@@ -286,6 +288,7 @@ impl Default for Config {
             agent_contact_pilot: None,
             agent_a2a: None,
             agent_owner_consent: None,
+            legacy_pilot: None,
             preview_oauth_client: None,
             agent_dispatch: None,
             agent_discovery: None,

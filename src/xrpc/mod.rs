@@ -12,6 +12,7 @@ pub mod agent_dispatch_auth;
 pub mod agent_dispatch_route;
 pub mod agent_grant_recovery;
 pub mod agent_history;
+pub mod agent_legacy;
 pub mod agent_provisioning;
 mod appview_override;
 pub mod authn;

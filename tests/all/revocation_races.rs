@@ -280,21 +280,68 @@ async fn totp_codes_and_failures_are_counted_once_across_nodes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agent_stop_blocks_legacy_refresh_without_session_cleanup() {
-    use vlpds::{agent_session_fence, xrpc::authn::Credentials};
+    use vlpds::{agent_session_fence, xrpc::cas::Op};
     let (a, b) = cluster("rr-agent-stop").await;
     let acct = a.create_account("stopagent").await;
     let did = a.create_account("stopowner").await.did;
     agent_session_fence::initialize(&a.app, &did, &acct.did).await.map_err(|e| e.message).unwrap();
-    let owner = Credentials::Session { did };
+
     let mut gate = Gate::new(&acct.did, "legacy_refresh");
     let auth = acct.refresh_auth();
     let (response, ()) = tokio::join!(b.xrpc.post_empty("com.atproto.server.refreshSession", &auth), async {
         gate.reached().await;
-        // Deliberately leave the refresh row in place.
-        agent_session_fence::stop(&a.app, &owner, &acct.did).await.map_err(|e| e.message).unwrap();
+        // Simulate a barrier-only stop from an earlier build. Keep both
+        // the session and the revocation cache untouched to isolate the guard.
+        let key = "agent-access/v1/barrier";
+        let bytes = a.app.get_private(&acct.did, key).await.map_err(|e| e.message).unwrap().unwrap();
+        let mut row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        row["stopped"] = json!(true);
+        a.app
+            .private_cas(&acct.did, vec![], vec![Op::put(key, Some(row.to_string().into()))])
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
         gate.release();
     });
     response.err_status(401);
     b.xrpc.post_empty("com.atproto.server.refreshSession", &auth).await.err_status(401);
     assert_eq!(legacy_sessions(&a, &acct.did).await, 1);
+    let owner = vlpds::xrpc::authn::Credentials::Session { did };
+    agent_session_fence::stop(&a.app, &owner, &acct.did).await.map_err(|e| e.message).unwrap();
+    assert_eq!(legacy_sessions(&a, &acct.did).await, 0);
+    a.get_session(&acct.auth()).await.err(400, "ExpiredToken");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stop_revokes_legacy_access_without_followup_cleanup() {
+    use vlpds::{
+        agent_session_fence,
+        xrpc::{auth_epoch, authn::Credentials, cas::Op, TRUST_PREFIX},
+    };
+    let (a, b) = cluster("rr-stop-atomic").await;
+    let acct = a.create_account("atomicagent").await;
+    let did = a.create_account("atomicowner").await.did;
+    let agent = &acct.did;
+    let err = |e: vlatproto::xrpc::XrpcError| e.message;
+    agent_session_fence::initialize(&a.app, &did, agent).await.map_err(err).unwrap();
+    let owner = Credentials::Session { did };
+    let trust = format!("{TRUST_PREFIX}fixture");
+    a.app.private_cas(agent, vec![], vec![Op::put(&trust, Some("fixture".into()))]).await.map_err(err).unwrap();
+    let before = auth_epoch(&a.app, agent).await.map_err(err).unwrap();
+    a.get_session(&acct.auth()).await.ok();
+    let mut gate = Gate::new(agent, "legacy_refresh");
+    let auth = acct.refresh_auth();
+    let (response, ()) = tokio::join!(b.xrpc.post_empty("com.atproto.server.refreshSession", &auth), async {
+        gate.reached().await;
+        agent_session_fence::stop(&a.app, &owner, agent).await.map_err(err).unwrap();
+        gate.release();
+    });
+    response.err(400, "ExpiredToken");
+    a.get_session(&acct.auth()).await.err(400, "ExpiredToken");
+    assert_eq!(legacy_sessions(&a, agent).await, 0);
+    assert!(a.app.get_private(agent, &trust).await.map_err(err).unwrap().is_none());
+    let after = auth_epoch(&a.app, agent).await.map_err(err).unwrap();
+    assert_ne!(before, after);
+    agent_session_fence::stop(&a.app, &owner, agent).await.map_err(err).unwrap();
+    assert_eq!(after, auth_epoch(&a.app, agent).await.map_err(err).unwrap());
 }

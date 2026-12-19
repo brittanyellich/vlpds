@@ -106,17 +106,28 @@ The private store checks conditions for one routing DID per write. Enrollment ca
 
 Before routing, run a positive two-account test against the signed pair. Compare session, consent and grant records before and after enrollment and assert that none were issued. Check that an invalid host signature, a replay, a switched account and a stale credential epoch each fail without issuing access. Repeat with a restart between challenge and signature verification.
 
-### Legacy access tokens after emergency stop
+### Access tokens after emergency stop
 
-The stop barrier blocks new legacy sessions and refresh rotation, including
-rotation already in flight when the stop commits. Existing access JWTs use
-the separate revoke-all cutoff. Successful cleanup invalidates the local
-revocation cache on change. Other nodes normally reload within 10 seconds.
-A missed local invalidation can take 60 seconds. During an owner outage a
-verifier can use a cached view up to 300 seconds old, then fails closed.
+A committed stop writes the agent barrier, legacy revoke-all cutoff, new
+credential epoch and audit event together. The same transaction deletes
+legacy refresh sessions and trusted-browser records. A failed transaction
+is not a stop. Retry it. A successful stop does not rely on later cleanup
+to revoke legacy tokens.
 
-If the revoke-all write fails, the barrier alone does not invalidate a
-previously issued bearer JWT. It can remain usable for the rest of its
-two-hour lifetime, including the expiry second. Retry emergency stop to
-finish cleanup. These bounds apply to legacy PDS tokens, independently of
-the shorter Chat authority lease.
+Legacy access JWTs normally last two hours. After stop, the owning node
+invalidates its revocation cache on change. Other nodes normally reload
+within 10 seconds. A missed local invalidation can take 60 seconds. During
+an owner outage a verifier may use a view up to 300 seconds old, then
+fails closed. These are cache ages, not guarantees that an operation
+already accepted will be canceled. The terminal cutoff covers all family
+timestamps, including a login racing the write. Any future resume must
+replace that cutoff safely as well as rotate the barrier incarnation.
+
+OAuth access tokens are DPoP-bound and last at most 15 minutes from
+issuance. The PDS checks the stored session and token ID on each request.
+After the browser journal drains and session deletion commits, the next
+session lookup fails without waiting for JWT expiry. If that separate
+cleanup fails or stalls, an existing token can remain usable for its
+remaining lifetime, up to 15 minutes. Retry stop to complete cleanup.
+The barrier prevents new OAuth sessions and refresh rotation. These
+bounds are independent of the Chat authority lease.

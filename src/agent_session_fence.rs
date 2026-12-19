@@ -21,6 +21,9 @@ struct Row {
     agent: String,
     incarnation: [u8; 32],
     stopped: bool,
+    // Preserve active barrier bytes and upgrade earlier barrier-only stops once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_revoked: bool,
 }
 
 fn denied() -> XrpcError {
@@ -61,7 +64,13 @@ pub(crate) fn initial_barrier(owner: &str, agent: &str) -> XResult<(Cond, Op)> {
     if !vlatproto::syntax::valid_did(owner) || !vlatproto::syntax::valid_did(agent) || owner == agent {
         return Err(denied());
     }
-    let row = Row { owner: owner.into(), agent: agent.into(), incarnation: rand::random(), stopped: false };
+    let row = Row {
+        owner: owner.into(),
+        agent: agent.into(),
+        incarnation: rand::random(),
+        stopped: false,
+        legacy_revoked: false,
+    };
     Ok((Cond::eq(KEY, None), Op::put(KEY, Some(encode(&row)?))))
 }
 
@@ -80,19 +89,26 @@ pub async fn stop(app: &App, credentials: &Credentials, agent: &str) -> XResult<
         if &row.owner != did {
             return Err(denied());
         }
-        if row.stopped {
+        if row.stopped && row.legacy_revoked {
             return Ok(());
         }
+        let mut changes = Vec::new();
+        if !row.stopped {
+            let event = format!("agent-access/v1/stops/{:032x}", rand::random::<u128>());
+            let at =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| denied())?.as_secs();
+            let audit =
+                crate::xrpc::agent_history::Stop { owner: did.clone(), agent: agent.into(), at, action: "stop".into() };
+            changes.push(Op::put(event, Some(Bytes::from(serde_json::to_vec(&audit).map_err(XrpcError::from_err)?))));
+        }
         row.stopped = true;
-        let event = format!("agent-access/v1/stops/{:032x}", rand::random::<u128>());
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| denied())?.as_secs();
-        let audit =
-            crate::xrpc::agent_history::Stop { owner: did.clone(), agent: agent.into(), at, action: "stop".into() };
-        let changes = vec![
-            Op::put(KEY, Some(encode(&row)?)),
-            Op::put(event, Some(Bytes::from(serde_json::to_vec(&audit).map_err(XrpcError::from_err)?))),
-        ];
+        row.legacy_revoked = true;
+        changes.push(Op::put(KEY, Some(encode(&row)?)));
+        // A login may commit between sampling the clock and this CAS.
+        // A terminal stop covers every family, including that racing login.
+        changes.extend(crate::xrpc::server::revoke_all_ops(u64::MAX));
         if app.private_cas(agent, vec![Cond::eq(KEY, Some(prior))], changes).await?.applied {
+            app.changes.account(agent);
             return Ok(());
         }
         tokio::task::yield_now().await;
@@ -158,7 +174,13 @@ mod tests {
     fn invalid_owner_is_not_an_enrollment() {
         let agent = "did:web:agent.example";
         for owner in [agent, "invalid"] {
-            let row = Row { agent: agent.into(), owner: owner.into(), incarnation: [1; 32], stopped: false };
+            let row = Row {
+                agent: agent.into(),
+                owner: owner.into(),
+                incarnation: [1; 32],
+                stopped: false,
+                legacy_revoked: false,
+            };
             assert!(decode(agent, &encode(&row).map_err(|e| e.message).unwrap()).is_err());
         }
     }

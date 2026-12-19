@@ -2,7 +2,7 @@
 use super::*;
 
 struct PeerListener {
-    socket: tokio::net::UnixListener,
+    socket: ProofSocket,
     uid: u32,
 }
 impl axum::serve::Listener for PeerListener {
@@ -10,7 +10,7 @@ impl axum::serve::Listener for PeerListener {
     type Addr = tokio::net::unix::SocketAddr;
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            match self.socket.accept().await {
+            match self.socket.listener.accept().await {
                 Ok((stream, addr)) if stream.peer_cred().is_ok_and(|cred| cred.uid() == self.uid) => {
                     return (stream, addr)
                 }
@@ -20,7 +20,7 @@ impl axum::serve::Listener for PeerListener {
         }
     }
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.socket.local_addr()
+        self.socket.listener.local_addr()
     }
 }
 impl Controller {
@@ -58,7 +58,7 @@ impl Controller {
     pub async fn serve_authenticated_proof(
         self: Arc<Self>,
         app: Arc<App>,
-        socket: tokio::net::UnixListener,
+        socket: ProofSocket,
         uid: u32,
     ) -> std::io::Result<()> {
         if app.config.legacy_pilot.as_ref() != Some(&self.pilot)
@@ -128,7 +128,8 @@ mod tests {
         .await;
         let app = &server.app;
         let uid = tokio::net::UnixStream::pair().unwrap().0.peer_cred().unwrap().uid();
-        let path = std::env::temp_dir().join(format!("proof-{:016x}", rand::random::<u64>()));
+        let dir = super::socket::test_dir();
+        let path = dir.join("proof.sock");
         let root = "http://localhost/private/chat";
         let make = || {
             Arc::new(
@@ -144,13 +145,7 @@ mod tests {
                 .unwrap(),
             )
         };
-        let spawn = |peer| {
-            tokio::spawn(make().serve_authenticated_proof(
-                app.clone(),
-                tokio::net::UnixListener::bind(&path).unwrap(),
-                peer,
-            ))
-        };
+        let spawn = |peer, socket| tokio::spawn(make().serve_authenticated_proof(app.clone(), socket, peer));
         let http = reqwest::Client::builder()
             .unix_socket(path.clone())
             .no_proxy()
@@ -159,12 +154,11 @@ mod tests {
             .build()
             .unwrap();
         let post = |op: &str| http.post(format!("{root}/{op}")).json(&serde_json::json!({}));
-        let denied = spawn(uid.wrapping_add(1));
+        let denied = spawn(uid.wrapping_add(1), ProofSocket::bind(&path).await.unwrap());
         assert!(post("prove").send().await.is_err());
         denied.abort();
         let _ = denied.await;
-        std::fs::remove_file(&path).unwrap();
-        let task = spawn(uid);
+        let task = spawn(uid, ProofSocket::bind(&path).await.unwrap());
         assert_eq!(http.get(format!("{root}/prove")).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(post("unknown").send().await.unwrap().status(), StatusCode::NOT_FOUND);
         for op in ["start", "prove"] {
@@ -179,15 +173,14 @@ mod tests {
         }
         task.abort();
         let _ = task.await;
-        std::fs::remove_file(&path).unwrap();
-        let restarted = spawn(uid);
+        let restarted = spawn(uid, ProofSocket::bind(&path).await.unwrap());
         for op in ["start", "prove"] {
             assert_eq!(post(op).send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
         }
         assert!(make().charge(app, uid.wrapping_add(1), true).await.unwrap_or(false));
         restarted.abort();
         let _ = restarted.await;
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         crate::server::shutdown(app).await;
     }
 }

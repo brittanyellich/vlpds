@@ -46,10 +46,11 @@ impl PrivateProof {
     }
 }
 
+#[cfg(test)]
 impl Controller {
     /// Never merge these endpoints into the public router. Use only on an
     /// isolated host behind the authenticated local transport.
-    pub async fn serve_private(
+    pub(super) async fn serve_private(
         self: Arc<Self>,
         app: Arc<App>,
         listener: tokio::net::TcpListener,
@@ -125,3 +126,8 @@ async fn prove(
 
 #[cfg(unix)]
 mod ingress;
+
+#[cfg(unix)]
+mod socket;
+#[cfg(unix)]
+pub use socket::ProofSocket;

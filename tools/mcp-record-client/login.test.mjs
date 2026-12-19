@@ -141,3 +141,27 @@ test('host shutdown cancels pending approval', async () => {
   assert.deepEqual(await session.read(), {link:localLink})
   await session.close()
 })
+
+test('renew the running profile session before validating the grant, never widen it', async () => {
+  const session = fixture(['get_record'])
+  let current = grant
+  let expired = false
+  let renewals = 0
+  session.getTokenInfo = async mode => {
+    if (expired && mode === 'auto') {
+      renewals++
+      expired = false
+    }
+    return { ...current, expired }
+  }
+  const read = () => verify(session, base, did, async () => Response.json(record))
+  await read()
+  expired = true
+  await read()
+  assert.equal(renewals, 1)
+  const before = session.calls.length
+  expired = true
+  current = { ...grant, scope: 'atproto transition:generic' }
+  await assert.rejects(read(), /Unexpected grant/)
+  assert.equal(session.calls.length, before)
+})

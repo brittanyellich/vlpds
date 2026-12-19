@@ -44,7 +44,7 @@ export function loopback(callback, fetch, requested = scope) {
 }
 
 export async function verify(session, base, did, publicFetch = fetch) {
-  const token = await session.getTokenInfo(false)
+  const token = await session.getTokenInfo('auto')
   if (token.expired || token.sub !== did || token.scope !== scope || token.iss !== base || ![base, base + "/"].includes(token.aud))
     throw new Error('Unexpected grant')
   const endpoint = new URL('/mcp', base)

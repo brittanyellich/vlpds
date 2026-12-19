@@ -27,13 +27,72 @@ fn bytes<const N: usize>(s: &str) -> XResult<[u8; N]> {
     B64.decode(s).map_err(|_| deny())?.try_into().map_err(|_| deny())
 }
 
+/// Operator-supplied configuration only. Keep the listener absent by default.
+/// The receipt pin is an independently reviewed literal SHA-256 SPKI digest.
+/// The process connecting to this socket must enforce authenticated ingress.
+pub struct PrivateProof {
+    pub host_key: [u8; 32],
+    pub receipt_pin_hex: String,
+    pub client: String,
+    pub resource: String,
+    pub redirect: String,
+}
+
+impl PrivateProof {
+    pub fn controller(self, app: &App) -> XResult<Controller> {
+        let mut pin = [0; 32];
+        hex::decode_to_slice(self.receipt_pin_hex, &mut pin).map_err(|_| deny())?;
+        Controller::new(app, self.host_key, pin, self.client, self.resource, self.redirect)
+    }
+}
+
 impl Controller {
-    pub fn proof_routes(self: Arc<Self>) -> Router<Arc<App>> {
+    /// Never merge these endpoints into the public router. Use only on an
+    /// isolated host behind the authenticated local transport.
+    pub async fn serve_private(
+        self: Arc<Self>,
+        app: Arc<App>,
+        listener: tokio::net::TcpListener,
+    ) -> std::io::Result<()> {
+        if !listener.local_addr()?.ip().is_loopback() || app.config.legacy_pilot.as_ref() != Some(&self.pilot) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private listener required"));
+        }
+        axum::serve(listener, self.proof_routes().with_state(app)).await
+    }
+    fn proof_routes(self: Arc<Self>) -> Router<Arc<App>> {
+        // One pilot per listener. Charge before parsing, independent of
+        // forwarding headers, request fields and signature validity.
+        let attempts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<std::time::Instant>::new()));
+        let private =
+            axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let attempts = attempts.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    if request.uri().path() == "/private/chat/prove" {
+                        let Ok(mut q) = attempts.lock() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+                        while q.front().is_some_and(|at| at.elapsed().as_secs() >= 60) {
+                            q.pop_front();
+                        }
+                        if q.len() >= 12 {
+                            return StatusCode::TOO_MANY_REQUESTS.into_response();
+                        }
+                        q.push_back(std::time::Instant::now());
+                    }
+                    if ["forwarded", "x-forwarded-host", "x-forwarded-proto"]
+                        .iter()
+                        .any(|h| request.headers().contains_key(*h))
+                    {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    next.run(request).await
+                }
+            });
         Router::new()
             .route("/private/chat/start", post(start))
             .route("/private/chat/prove", post(prove))
             .layer(DefaultBodyLimit::max(1024))
             .layer(Extension(self))
+            .layer(private)
     }
 }
 

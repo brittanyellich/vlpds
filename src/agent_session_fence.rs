@@ -1,0 +1,170 @@
+//! Private storage barrier for enrolled accounts. No routes are mounted.
+//! This supplements the policy generation: even recreating an enrollment at
+//! the same generation cannot reproduce its random incarnation. Never rebuild
+//! a missing barrier on login. Call only after private enrollment verification.
+//! All rows below live in the agent partition. A family marker is necessary
+//! but never sufficient for access: normal grant and session checks still apply.
+use crate::xrpc::{
+    authn::Credentials,
+    cas::{Cond, Op},
+    App, XResult,
+};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use vlatproto::xrpc::XrpcError;
+
+const KEY: &str = "agent-access/v1/barrier";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    owner: String,
+    agent: String,
+    incarnation: [u8; 32],
+    stopped: bool,
+}
+
+fn denied() -> XrpcError {
+    XrpcError::auth("Agent access unavailable")
+}
+
+fn encode(row: &Row) -> XResult<Bytes> {
+    serde_json::to_vec(row).map(Bytes::from).map_err(XrpcError::from_err)
+}
+
+async fn read(app: &App, agent: &str) -> XResult<(Bytes, Row)> {
+    let raw = app.get_private(agent, KEY).await?.ok_or_else(denied)?;
+    let row: Row = serde_json::from_slice(&raw).map_err(|_| denied())?;
+    if row.agent != agent || !vlatproto::syntax::valid_did(&row.owner) || row.owner == agent {
+        return Err(denied());
+    }
+    Ok((raw, row))
+}
+
+/// Trusted provisioning only. Existing barriers, including stops, are immutable here.
+pub async fn initialize(app: &App, owner: &str, agent: &str) -> XResult<()> {
+    if !vlatproto::syntax::valid_did(owner) || !vlatproto::syntax::valid_did(agent) || owner == agent {
+        return Err(denied());
+    }
+    let row = Row { owner: owner.into(), agent: agent.into(), incarnation: rand::random(), stopped: false };
+    let result = app.private_cas(agent, vec![Cond::eq(KEY, None)], vec![Op::put(KEY, Some(encode(&row)?))]).await?;
+    result.applied.then_some(()).ok_or_else(denied)
+}
+
+/// Never accept a client generation. Re-read ownership after every conflict.
+/// The caller authenticates a current full owner session and checks CSRF.
+pub async fn stop(app: &App, credentials: &Credentials, agent: &str) -> XResult<()> {
+    let Credentials::Session { did } = credentials else { return Err(denied()) };
+    loop {
+        let (prior, mut row) = read(app, agent).await?;
+        if &row.owner != did {
+            return Err(denied());
+        }
+        if row.stopped {
+            return Ok(());
+        }
+        row.stopped = true;
+        let event = format!("agent-access/v1/stops/{:032x}", rand::random::<u128>());
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| denied())?.as_secs();
+        let audit = serde_json::json!({"owner":did,"agent":agent,"at":at,"action":"stop"});
+        let changes = vec![Op::put(KEY, Some(encode(&row)?)), Op::put(event, Some(Bytes::from(audit.to_string())))];
+        if app.private_cas(agent, vec![Cond::eq(KEY, Some(prior))], changes).await?.applied {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Server-only snapshot captured at login start. Consume once at issuance.
+pub struct Pending {
+    agent: String,
+    prior: Bytes,
+}
+
+pub async fn begin(app: &App, agent: &str) -> XResult<Pending> {
+    let (prior, row) = read(app, agent).await?;
+    if row.stopped {
+        return Err(denied());
+    }
+    Ok(Pending { agent: agent.into(), prior })
+}
+
+fn key(family: u128) -> String {
+    format!("agent-access/v1/families/{family:032x}")
+}
+
+/// Use a unique server-generated family identifier. A revoked marker remains
+/// a tombstone, so a delayed issue cannot overwrite a connection revoke.
+pub async fn issue(app: &App, pending: Pending, family: u128) -> XResult<()> {
+    let name = key(family);
+    let conditions = vec![Cond::eq(KEY, Some(pending.prior.clone())), Cond::eq(&name, None)];
+    let result = app.private_cas(&pending.agent, conditions, vec![Op::put(name, Some(pending.prior))]).await?;
+    result.applied.then_some(()).ok_or_else(denied)
+}
+
+/// Only after authorization for this specific connection.
+pub async fn revoke_connection(app: &App, agent: &str, family: u128) -> XResult<()> {
+    app.private_cas(agent, vec![], vec![Op::put(key(family), Some(Bytes::new()))]).await?;
+    Ok(())
+}
+
+pub async fn check(app: &App, agent: &str, family: u128) -> XResult<()> {
+    let (prior, row) = read(app, agent).await?;
+    if row.stopped {
+        return Err(denied());
+    }
+    let conditions = vec![Cond::eq(KEY, Some(prior.clone())), Cond::eq(key(family), Some(prior))];
+    app.private_cas(agent, conditions, vec![]).await?.applied.then_some(()).ok_or_else(denied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_mounted_fixture::common::TestServer;
+
+    #[tokio::test]
+    async fn stop_between_begin_and_issue_is_final_and_idempotent() {
+        let s = TestServer::spawn().await;
+        let a = &s.create_account("guarded").await.did;
+        let owner = s.create_account("principal").await.did;
+        let auth = Credentials::Session { did: owner.clone() };
+        initialize(&s.app, &owner, a).await.map_err(|e| e.message).unwrap();
+        let pending = begin(&s.app, a).await.map_err(|e| e.message).unwrap();
+        issue(&s.app, begin(&s.app, a).await.map_err(|e| e.message).unwrap(), 1).await.map_err(|e| e.message).unwrap();
+        assert!(stop(&s.app, &Credentials::Session { did: a.clone() }, a).await.is_err());
+        let (first, second) = tokio::join!(stop(&s.app, &auth, a), stop(&s.app, &auth, a));
+        first.map_err(|e| e.message).unwrap();
+        second.map_err(|e| e.message).unwrap();
+        assert!(issue(&s.app, pending, 2).await.is_err());
+        assert!(check(&s.app, a, 1).await.is_err());
+        assert!(begin(&s.app, a).await.is_err());
+        assert!(initialize(&s.app, &owner, a).await.is_err());
+        crate::server::shutdown(&s.app).await;
+    }
+
+    #[tokio::test]
+    async fn revoke_preserves_generation_but_recreation_invalidates_every_family() {
+        let s = TestServer::spawn().await;
+        let a = &s.create_account("subject").await.did;
+        let owner = s.create_account("principal").await.did;
+        initialize(&s.app, &owner, a).await.map_err(|e| e.message).unwrap();
+        let pending = begin(&s.app, a).await.map_err(|e| e.message).unwrap();
+        for id in [1, 2] {
+            issue(&s.app, begin(&s.app, a).await.map_err(|e| e.message).unwrap(), id)
+                .await
+                .map_err(|e| e.message)
+                .unwrap();
+        }
+        let generation = s.app.get_private(a, KEY).await.map_err(|e| e.message).unwrap();
+        revoke_connection(&s.app, a, 1).await.map_err(|e| e.message).unwrap();
+        assert_eq!(generation, s.app.get_private(a, KEY).await.map_err(|e| e.message).unwrap());
+        assert!(check(&s.app, a, 1).await.is_err());
+        assert!(issue(&s.app, begin(&s.app, a).await.map_err(|e| e.message).unwrap(), 1).await.is_err());
+        check(&s.app, a, 2).await.map_err(|e| e.message).unwrap();
+        s.app.private_cas(a, vec![], vec![Op::put(KEY, None)]).await.map_err(|e| e.message).unwrap();
+        assert!(begin(&s.app, a).await.is_err());
+        initialize(&s.app, &owner, a).await.map_err(|e| e.message).unwrap();
+        assert!(check(&s.app, a, 2).await.is_err());
+        assert!(issue(&s.app, pending, 3).await.is_err());
+        crate::server::shutdown(&s.app).await;
+    }
+}

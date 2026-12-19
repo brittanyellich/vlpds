@@ -18,6 +18,7 @@ pub mod agent_endorsement;
 pub mod agent_endorsement_fetch;
 pub mod agent_enrollment;
 pub mod agent_profile_bridge;
+pub mod agent_session_fence;
 pub mod appview_override;
 pub mod asn;
 pub mod auth;

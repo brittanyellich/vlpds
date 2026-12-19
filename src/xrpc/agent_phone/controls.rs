@@ -99,11 +99,8 @@ impl Controller {
             Control::Stop => {
                 let agent = &self.pilot.agent;
                 fence::stop(app, owner, agent).await?;
-                // Always retry both cleanups, even after a partial failure.
-                let legacy = server::revoke_all_sessions(app, agent).await;
-                let oauth = store::revoke_all_sessions(app, agent).await;
-                legacy?;
-                oauth.map_err(|_| deny())?;
+                // OAuth must drain browser journals. Retry even on a repeated stop.
+                store::revoke_all_sessions(app, agent).await.map_err(|_| deny())?;
                 Ok(())
             }
             Control::Disconnect(id) => self.disconnect(app, id).await,

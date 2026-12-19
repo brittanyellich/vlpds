@@ -1136,10 +1136,18 @@ async fn revoke_families(app: &App, did: &str, families: &[String]) -> XResult<(
 /// racing it either rotated first (its rows are deleted here) or finds its
 /// row gone, and a login racing it fails ([`auth_epoch`]).
 pub(super) async fn revoke_all_sessions(app: &App, did: &str) -> XResult<()> {
+    let ops = revoke_all_ops(vlatproto::tid::now_micros());
+    app.private_cas(did, Vec::new(), ops).await?;
+    app.changes.account(did);
+    Ok(())
+}
+
+/// Include these in the same account transaction as a terminal stop.
+/// Invalidate the account cache only after the transaction commits.
+pub(crate) fn revoke_all_ops(before: u64) -> Vec<super::cas::Op> {
     use super::cas::Op;
-    let before = vlatproto::tid::now_micros();
     let exp = now_secs() + REVOKE_ALL_TTL;
-    let ops = vec![
+    vec![
         Op::put(
             format!("{REVOKED_ALL}{before:016x}"),
             Some(Bytes::from(to_json_bytes(&json!({"before": before, "exp": exp})))),
@@ -1147,10 +1155,7 @@ pub(super) async fn revoke_all_sessions(app: &App, did: &str) -> XResult<()> {
         new_auth_epoch_op(),
         Op::DeletePrefix { prefix: "sess/".into() },
         Op::DeletePrefix { prefix: super::signin::TRUST.into() },
-    ];
-    app.private_cas(did, Vec::new(), ops).await?;
-    app.changes.account(did);
-    Ok(())
+    ]
 }
 
 /// For the private-row GC: Some(expired) for a revocation row, None for any

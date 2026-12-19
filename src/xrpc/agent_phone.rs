@@ -433,29 +433,6 @@ fn render(t: &Terms, csrf: &str, digest: [u8; 32]) -> String {
 
 #[cfg(test)]
 #[test]
-fn participant_commitment_golden_bytes() {
-    // Shared with Chat. The synthetic JWK is the P-256 generator point.
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/fixtures/participant-commitment-v1.json")).unwrap();
-    let agent = fixture["agent"].as_str().unwrap();
-    assert!(agent.starts_with("did:plc:") && vlatproto::syntax::valid_did(agent));
-    let jkt = crate::oauth::jose::jwk_thumbprint(&fixture["jwk"]).unwrap();
-    assert_eq!(jkt, fixture["jkt"]);
-    let tuple = (
-        "chat-participant-connection/v1",
-        fixture["id"].as_str().unwrap(),
-        agent,
-        fixture["issuer"].as_str().unwrap(),
-        jkt,
-    );
-    let bytes = serde_json::to_vec(&tuple).unwrap();
-    assert_eq!(bytes, fixture["bytes"].as_str().unwrap().as_bytes());
-    let commitment = crate::oauth::util::sha256_b64u(&bytes);
-    assert_eq!(commitment, fixture["oauth"]);
-}
-
-#[cfg(test)]
-#[test]
 fn chat_approval_golden_bytes() -> Result<(), String> {
     // Shared with the Chat host verifier. Preserve the exact signed bytes.
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};

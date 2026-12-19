@@ -160,6 +160,8 @@ try {
   await setupPage.getByText('Single-agent setup draft · 0 of 1 agent approvals received').waitFor()
   await setupPage.getByText('Two-agent setup draft · 0 of 2 agent approvals received').waitFor()
 
+  // Drain background listRooms forwards before closing disposes their fetch responses.
+  await consent.unrouteAll({ behavior: 'wait' })
   await consent.close()
 
   const admitted = await signIn(human)
@@ -223,8 +225,12 @@ try {
   await messages.getByText(authors[2], { exact: true }).waitFor({ state: 'hidden' })
   console.log('human-message-visible')
   assert.equal((await lines.next()).value, 'agent-reply-stored')
-  const reloadedHistory = admitted.waitForResponse((response) =>
-    new URL(response.url()).pathname === '/xrpc/vlpds.groupChat.getHistory')
+  // An in-flight poll belongs to the old document. Only the fresh thread
+  // requests a full snapshot with an explicitly empty checkpoint.
+  const reloadedHistory = admitted.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return url.pathname === '/xrpc/vlpds.groupChat.getHistory' && url.searchParams.get('resumeCursor') === ''
+  })
   await admitted.reload()
   const response = await reloadedHistory
   const historyPayload = await response.json()

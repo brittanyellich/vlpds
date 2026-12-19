@@ -43,6 +43,7 @@ try {
   await page.getByRole('list', { name: 'Messages' }).getByText(message, { exact: true }).waitFor()
   await page.reload()
   await page.getByRole('list', { name: 'Messages' }).getByText(message, { exact: true }).waitFor()
+  await context.unrouteAll({ behavior: 'wait' })
 } finally {
   await browser.close()
 }

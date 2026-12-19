@@ -1,0 +1,177 @@
+//! Owner-controlled enrollment for existing local accounts. No route mounted.
+//! Only a trusted operator configuration supplies the pilot pair and approved
+//! SHA-256 of the host's Ed25519 SPKI. The controller must display all three,
+//! bind the opaque request to the owner's session and enforce same-origin
+//! confirmation. Enrollment never issues a session, consent or app grant.
+use super::{
+    agent_binding::{observe, PairStatus},
+    agent_provisioning::{active_owner, ACCOUNT_MARKER},
+    authn::Credentials,
+    cas::{Cond, Op},
+    email2fa, internal, passkeys, server, signin, App, XResult,
+};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+use vlatproto::xrpc::XrpcError;
+
+const KEY: &str = "agent-access/v1/legacy-owner";
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pilot {
+    pub owner: String,
+    pub agent: String,
+    pub host_spki_sha256: [u8; 32],
+}
+
+/// Never deserialize a request from a form. Losing it requires starting over.
+pub struct Request {
+    pilot: Pilot,
+    opened: Instant,
+    owner_epoch: String,
+    agent_epoch: String,
+    id: [u8; 16],
+}
+
+fn deny() -> XrpcError {
+    XrpcError::auth("Legacy enrollment unavailable")
+}
+
+async fn eligible(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<()> {
+    if pilot.owner == pilot.agent
+        || pilot.host_spki_sha256 == [0; 32]
+        || !vlatproto::syntax::valid_did(&pilot.agent)
+        || !vlatproto::syntax::valid_did(&pilot.owner)
+        || active_owner(app, auth).await? != pilot.owner
+    {
+        return Err(deny());
+    }
+    let account = internal::account_anywhere(app, &pilot.agent).await?;
+    if account.status.is_some()
+        || account.extra.contains_key(ACCOUNT_MARKER)
+        || app.get_private(&pilot.agent, KEY).await?.is_some()
+    {
+        return Err(deny());
+    }
+    Ok(())
+}
+
+pub async fn begin(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<Request> {
+    eligible(app, auth, pilot).await?;
+    Ok(Request {
+        pilot: pilot.clone(),
+        opened: Instant::now(),
+        id: rand::random(),
+        owner_epoch: server::auth_epoch(app, &pilot.owner).await?,
+        agent_epoch: server::auth_epoch(app, &pilot.agent).await?,
+    })
+}
+
+async fn prove(app: &App, req: &Request, password: &str, factor: Option<&str>) -> XResult<()> {
+    let agent = &req.pilot.agent;
+    crate::ratelimit::check(&[&crate::ratelimit::SIGN_IN_ACCOUNT], agent, 1)?;
+    let account = internal::account_anywhere(app, agent).await?;
+    // Fail closed for accounts requiring the interactive OAuth/passkey path.
+    if account.status.is_some()
+        || signin::prefs(app, agent).await?.oauth_only
+        || passkeys::has_any(app, agent).await?
+        || !server::verify_password(&account, password).await?
+        || server::epoch_for_login(app, &account).await?.as_ref() != Some(&req.agent_epoch)
+    {
+        return Err(deny());
+    }
+    email2fa::check_second_factor(app, &account, factor, false, false).await?;
+    Ok(())
+}
+
+/// Consume the request even on failure. Neither an existing agent session
+/// nor a public endorsement substitutes for fresh account authentication.
+pub async fn enroll(
+    app: &App,
+    auth: &Credentials,
+    pilot: &Pilot,
+    req: Request,
+    password: &str,
+    factor: Option<&str>,
+) -> XResult<()> {
+    if &req.pilot != pilot || req.opened.elapsed() >= Duration::from_secs(300) {
+        return Err(deny());
+    }
+    eligible(app, auth, pilot).await?;
+    prove(app, &req, password, factor).await?;
+    let PairStatus::Verified { commit, record } = observe(app, &pilot.agent, &pilot.owner).await.status else {
+        return Err(deny());
+    };
+    eligible(app, auth, pilot).await?;
+    if server::auth_epoch(app, &pilot.owner).await? != req.owner_epoch {
+        return Err(deny());
+    }
+    persist(app, req, commit.to_string(), record.to_string()).await
+}
+
+async fn persist(app: &App, req: Request, commit: String, record: String) -> XResult<()> {
+    let p = &req.pilot;
+    let (guard, barrier) = crate::agent_session_fence::initial_barrier(&p.owner, &p.agent)?;
+    let receipt = serde_json::json!({"pilot":p,"request":hex::encode(req.id),"commit":commit,"endorsement":record});
+    let conditions = vec![guard, Cond::eq(KEY, None), server::auth_epoch_cond(&req.agent_epoch)];
+    let changes = vec![barrier, Op::put(KEY, Some(Bytes::from(receipt.to_string())))];
+    if req.opened.elapsed() >= Duration::from_secs(300)
+        || !app.private_cas(&p.agent, conditions, changes).await?.applied
+    {
+        return Err(deny());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_mounted_fixture::common::TestServer;
+
+    #[tokio::test]
+    async fn owner_and_host_are_bound_and_unsigned_pair_cannot_enroll() {
+        let s = TestServer::spawn().await;
+        let owner = s.create_account("principal").await;
+        let agent = s.create_account("subject").await;
+        let auth = Credentials::Session { did: owner.did.clone() };
+        let pilot = Pilot { owner: owner.did, agent: agent.did.clone(), host_spki_sha256: [1; 32] };
+        let start = || begin(&s.app, &auth, &pilot);
+        assert!(begin(&s.app, &Credentials::Session { did: agent.did.clone() }, &pilot).await.is_err());
+        let req = start().await.map_err(|e| e.message).unwrap();
+        assert!(prove(&s.app, &req, "wrong", None).await.is_err());
+        prove(&s.app, &req, &agent.password, None).await.map_err(|e| e.message).unwrap();
+        let changed = Pilot { host_spki_sha256: [2; 32], ..pilot.clone() };
+        assert!(enroll(&s.app, &auth, &changed, req, &agent.password, None).await.is_err());
+        let req = start().await.map_err(|e| e.message).unwrap();
+        assert!(enroll(&s.app, &auth, &pilot, req, &agent.password, None).await.is_err());
+        assert!(s.app.get_private(&agent.did, KEY).await.map_err(|e| e.message).unwrap().is_none());
+        crate::server::shutdown(&s.app).await;
+    }
+
+    #[tokio::test]
+    async fn commit_is_create_only_and_atomic_with_barrier() {
+        let s = TestServer::spawn().await;
+        let pilot = Pilot {
+            owner: s.create_account("principal").await.did,
+            agent: s.create_account("subject").await.did,
+            host_spki_sha256: [1; 32],
+        };
+        let auth = Credentials::Session { did: pilot.owner.clone() };
+        let start = || begin(&s.app, &auth, &pilot);
+        let save = |req| persist(&s.app, req, "commit".into(), "record".into());
+        let mut expired = start().await.map_err(|e| e.message).unwrap();
+        expired.opened -= Duration::from_secs(301);
+        assert!(save(expired).await.is_err());
+        let first = start().await.map_err(|e| e.message).unwrap();
+        let second = start().await.map_err(|e| e.message).unwrap();
+        let (a, b) = tokio::join!(save(first), save(second));
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(start().await.is_err());
+        assert!(crate::agent_session_fence::begin(&s.app, &pilot.agent).await.is_ok());
+        let raw = s.app.get_private(&pilot.agent, KEY).await.map_err(|e| e.message).unwrap().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["pilot"], serde_json::to_value(&pilot).unwrap());
+        crate::server::shutdown(&s.app).await;
+    }
+}

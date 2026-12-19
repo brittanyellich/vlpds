@@ -41,12 +41,17 @@ async fn read(app: &App, agent: &str) -> XResult<(Bytes, Row)> {
 }
 
 /// Trusted provisioning only. Existing barriers, including stops, are immutable here.
-pub async fn initialize(app: &App, owner: &str, agent: &str) -> XResult<()> {
+pub(crate) fn initial_barrier(owner: &str, agent: &str) -> XResult<(Cond, Op)> {
     if !vlatproto::syntax::valid_did(owner) || !vlatproto::syntax::valid_did(agent) || owner == agent {
         return Err(denied());
     }
     let row = Row { owner: owner.into(), agent: agent.into(), incarnation: rand::random(), stopped: false };
-    let result = app.private_cas(agent, vec![Cond::eq(KEY, None)], vec![Op::put(KEY, Some(encode(&row)?))]).await?;
+    Ok((Cond::eq(KEY, None), Op::put(KEY, Some(encode(&row)?))))
+}
+
+pub async fn initialize(app: &App, owner: &str, agent: &str) -> XResult<()> {
+    let (condition, change) = initial_barrier(owner, agent)?;
+    let result = app.private_cas(agent, vec![condition], vec![change]).await?;
     result.applied.then_some(()).ok_or_else(denied)
 }
 

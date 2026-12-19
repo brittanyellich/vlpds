@@ -699,6 +699,7 @@ pub async fn build(cfg: Config) -> anyhow::Result<Arc<xrpc::App>> {
 }
 
 pub fn spawn_reporters(app: &Arc<xrpc::App>) {
+    xrpc::agent_history::start(app);
     stats::spawn_reporter(Duration::from_secs(5));
     let parts = app.partitions.clone();
     tokio::spawn(async move {

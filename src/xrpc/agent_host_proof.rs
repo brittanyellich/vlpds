@@ -236,6 +236,25 @@ impl HostPolicy {
 }
 
 #[cfg(test)]
+pub(super) fn chat_fixture(owner: &str, agent: &str, pin: [u8; 32], commitment: [u8; 32]) -> Bytes {
+    let created = 1_700_000_000;
+    encode(&Terms {
+        domain: DOMAIN.into(),
+        issuer: "https://pds.example".into(),
+        owner: owner.into(),
+        agent: agent.into(),
+        pin,
+        purpose: Purpose::ChatParticipant,
+        nonce: [5; 32],
+        commitment,
+        created,
+        expires: created + TTL,
+    })
+    .map_err(|e| e.message)
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;

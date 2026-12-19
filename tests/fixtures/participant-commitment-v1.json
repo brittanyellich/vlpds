@@ -1,0 +1,14 @@
+{
+  "id": "iris:roPXb_3kFyGbajUtjHDsf_pkIsVaURWVj7ebHD20h5U",
+  "agent": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+  "issuer": "https://pds.example",
+  "jwk": {
+    "crv": "P-256",
+    "kty": "EC",
+    "x": "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
+    "y": "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"
+  },
+  "jkt": "xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M",
+  "bytes": "[\"chat-participant-connection/v1\",\"iris:roPXb_3kFyGbajUtjHDsf_pkIsVaURWVj7ebHD20h5U\",\"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa\",\"https://pds.example\",\"xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M\"]",
+  "oauth": "kOM_Re1jodlKDXJJWBsqhZbrWN6OFFM3hLWk_gbNizE"
+}

@@ -376,7 +376,9 @@ pub struct Decision<'a> {
     pub csrf: &'a str,
     pub approve: bool,
 }
-/// Construct for one form submission only. No Debug, serialization or storage.
+/// Construct for one form submission only. Never derive Debug, trace the form,
+/// serialize it or persist it. The account bucket is shared with normal sign-in.
+/// Passkey and oauth_only owners are denied pending a compatible verifier.
 pub struct PasswordApproval<'a> {
     pub digest: &'a str,
     pub password: &'a str,

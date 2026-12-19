@@ -28,6 +28,7 @@ use bytes::Bytes;
 pub use grants::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub use transport::PrivateProof;
 use vlatproto::xrpc::XrpcError;
 
 const SLOT: &str = "agent-access/v1/chat-review";
@@ -491,6 +492,7 @@ mod tests {
             host_spki_sha256: pin,
         };
         let s = TestServer::spawn_lone(|c| {
+            c.public_url = "https://pds.example".into();
             c.rate_limits_enabled = true;
             c.legacy_pilot = Some(pilot.clone());
             c.shards = 1;
@@ -515,16 +517,16 @@ mod tests {
         }
         let owner = Credentials::Session { did: pilot.owner.clone() };
         let other = Credentials::Session { did: pilot.agent.clone() };
-        let controller = Controller {
-            host: HostPolicy::new(&pilot.owner, &pilot.agent, "https://pds.example", key, pin)
-                .map_err(|e| e.message)
-                .unwrap(),
-            issuer: "https://pds.example".into(),
-            pilot: pilot.clone(),
+        let config = |receipt_pin_hex| PrivateProof {
+            host_key: key,
+            receipt_pin_hex,
             client: "https://chat.example/client".into(),
-            redirect: "https://chat.example/return".into(),
             resource: "https://chat.example".into(),
+            redirect: "https://chat.example/return".into(),
         };
+        assert!(config("invalid".into()).controller(app).is_err());
+        assert!(config(hex::encode(pin)).controller(app).is_err());
+        let controller = config(hex::encode([9; 32])).controller(app).map_err(|e| e.message).unwrap();
         let controller = std::sync::Arc::new(controller);
         let c = &controller;
         assert!(c.start(app, &owner, [1; 32], [2; 32]).await.is_err());
@@ -544,8 +546,7 @@ mod tests {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root = format!("http://{}/private/chat", listener.local_addr().unwrap());
-        let routes = controller.clone().proof_routes().with_state(app.clone());
-        let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let task = tokio::spawn(controller.clone().serve_private(app.clone(), listener));
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let start = || {
             http.post(format!("{root}/start"))
@@ -569,6 +570,16 @@ mod tests {
                 .send()
         };
         let sig = host.sign(challenge);
+        for header in ["x-forwarded-host", "x-forwarded-proto"] {
+            let result = http
+                .post(format!("{root}/prove"))
+                .header(header, "spoof")
+                .json(&serde_json::json!({"digest":digest,"signature":B64.encode(sig.as_ref())}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+        }
         assert!(!prove(&digest, &key).await.unwrap().status().is_success());
         assert!(!prove(&digest, &[0; 64]).await.unwrap().status().is_success());
         assert!(!prove(&B64.encode([0; 32]), sig.as_ref()).await.unwrap().status().is_success());
@@ -579,6 +590,10 @@ mod tests {
         assert!(c.verify_host(app, &key).await.is_err());
         assert_eq!(prove(&digest, sig.as_ref()).await.unwrap().status(), StatusCode::NO_CONTENT);
         assert!(!prove(&digest, sig.as_ref()).await.unwrap().status().is_success());
+        for _ in 0..5 {
+            assert_ne!(prove(&digest, &key).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert_eq!(prove(&digest, &key).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
         task.abort();
         assert!(c.page(app, &other, &headers).await.is_err());
         assert!(c.page(app, &owner, &headers).await.is_err());

@@ -56,6 +56,15 @@ impl Family {
 }
 
 impl Controller {
+    // The owner epoch is non-repeating. Bracket the agent CAS with owner
+    // checks so a rotation during the write prevents release of its result.
+    async fn confirm_owner(app: &App, t: &Terms) -> XResult<()> {
+        if !app.private_cas(&t.pilot.owner, vec![server::auth_epoch_cond(&t.owner_epoch)], vec![]).await?.applied {
+            return Err(deny());
+        }
+        Ok(())
+    }
+
     async fn authority(&self, app: &App, t: &Terms) -> XResult<Vec<Cond>> {
         let p = &self.pilot;
         if t.pilot != *p
@@ -121,9 +130,17 @@ impl Controller {
         {
             return Err(deny());
         }
+        let (browser, snapshot) = store::get_device_raw(app, device).await.map_err(|_| deny())?.ok_or_else(deny)?;
+        if browser.id != device || !oauth::device_accounts(app, &browser).await.iter().any(|(did, _)| did == owner) {
+            return Err(deny());
+        }
         // Burn both proofs before issuing. Partial failure requires a fresh review.
         if !app
-            .private_cas(&partition, vec![Cond::eq(seal, Some(raw.clone()))], vec![Op::put(seal, None)])
+            .private_cas(
+                &partition,
+                vec![Cond::eq(seal, Some(raw.clone())), Cond::eq("oauth/dev", Some(snapshot))],
+                vec![Op::put(seal, None)],
+            )
             .await?
             .applied
             || !app
@@ -152,6 +169,7 @@ impl Controller {
         if !app.private_cas(agent, guards, ops).await?.applied {
             return Err(deny());
         }
+        Self::confirm_owner(app, &row.terms).await?;
         Ok(tokens)
     }
 
@@ -186,6 +204,7 @@ impl Controller {
             }
             return Err(deny());
         }
+        Self::confirm_owner(app, &row.terms).await?;
         Ok(tokens)
     }
 
@@ -203,7 +222,7 @@ impl Controller {
         {
             return Err(deny());
         }
-        Ok(())
+        Self::confirm_owner(app, &row.terms).await
     }
 }
 fn participant(action: &str) -> bool {
@@ -267,6 +286,7 @@ mod tests {
         let s = TestServer::spawn().await;
         let app = &s.app;
         let mut t = terms();
+        t.pilot.owner = s.create_account("principal").await.did;
         let owner = t.pilot.owner.clone();
         let agent = t.pilot.agent.clone();
         let key = [7; 32];
@@ -308,12 +328,25 @@ mod tests {
         app.private_cas("oauth:dev:dev-test", vec![], vec![Op::put("agent-access/v1/chat-seal", Some(raw.clone()))])
             .await
             .map_err(err)?;
+        let mut device = store::Device { id: "dev-test".into(), ..Default::default() };
+        assert!(store::put_device(app, &device).await.is_ok());
+        assert!(attempt().await.is_err(), "a seal alone cannot survive device sign-out");
+        device.accounts.push(store::DeviceAccount {
+            did: owner.clone(),
+            authenticated_at: crate::oauth::util::now_secs(),
+            auth_epoch: review.terms.owner_epoch.clone(),
+            auth_cred: None,
+            app_handoff_until: 0,
+        });
+        assert!(store::put_device(app, &device).await.is_ok());
         let (a, b) = tokio::join!(attempt(), attempt());
         assert_ne!(a.is_ok(), b.is_ok());
         let tokens = a.or(b).map_err(err)?;
         fence::check(app, &agent, tokens.family).await.map_err(err)?;
         assert!(attempt().await.is_err());
         assert!(app.get_private(&agent, SLOT).await.map_err(err)?.is_none());
+        app.private_cas(&owner, vec![], vec![server::new_auth_epoch_op()]).await.map_err(err)?;
+        assert!(Controller::confirm_owner(app, &review.terms).await.is_err());
         crate::server::shutdown(app).await;
         Ok(())
     }

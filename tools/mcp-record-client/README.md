@@ -127,3 +127,18 @@ or approvals occur. A successful listing proves neither content access nor
 write authority. Missing Spaces are outside coverage. At 15 minutes the local
 preview requests refreshed evidence. This UI threshold is independent of
 credential lifetime. Restart with a fresh snapshot to update observations.
+
+## Profile bridge session lifetime
+
+The running profile bridge lets the OAuth SDK renew an expiring access token
+before it checks the grant. Each read still checks the DID, issuer, audience
+and exact identity scope. Keep the stdio host alive between calls. On shutdown
+the bridge requests sign-out and loses its in-memory DPoP key. Disposable
+Space comparisons still sign out after each check.
+
+For a persistent deployment, keep a single session owner per agent and client.
+Pieter’s atagent already serializes refresh and retains rotated credentials.
+Do not share its refresh token between processes or copy it into an MCP tool.
+The public loopback client is subject to the PDS public-client session limit.
+A separately registered confidential broker needs its own consent, durable
+encrypted storage and revocation handling before it can offer longer sessions.

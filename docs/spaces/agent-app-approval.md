@@ -97,3 +97,11 @@ After security review and rollout approval, ask the owner for fresh consent for 
 3. **Owner presence.** Require a fresh owner sign-in for every approval, including on trusted devices. Bind the proof to this request only.
 4. **Emergency stop.** Invalidate pending requests, direct agent sessions and delegated families together. Reject direct and delegated issuance, refresh and use while stopped. A connection revoke remains narrower.
 5. **Audit history.** Retain private audit events for 90 days, then purge them. An authenticated agent may read only its own limited receipts. Exclude owner-only details, secrets and other agents’ activity. Keep enforcement state independent of audit expiry.
+
+## Host proof and enrollment checks
+
+The owner starts a five-minute challenge. Only the authenticated controller selects the registered pair, host key and PDS issuer. The host signs the exact challenge bytes after comparing the intended operation and request digest with its own local intent. A matching public key alone cannot answer the challenge. Separate enrollment and Chat requests by purpose. Bind the digest to immutable terms, including the exact client, redirect, resource, permissions, pickup commitment and enrollment generation. Never accept a key from a form field or header.
+
+The private store checks conditions for one routing DID per write. Enrollment can condition on the agent credential epoch, host proof slot, absent receipt and absent barrier together. It cannot atomically check the owner's epoch in that write. The owner can sign out after the final read and before commit. Recheck the owner epoch immediately before committing. Treat enrollment as evidence only. Require fresh owner authentication, current ownership, a live barrier and a new host challenge before app access. Never use an enrollment receipt as a grant.
+
+Before routing, run a positive two-account test against the signed pair. Compare session, consent and grant records before and after enrollment and assert that none were issued. Check that an invalid host signature, a replay, a switched account and a stale credential epoch each fail without issuing access. Repeat with a restart between challenge and signature verification.

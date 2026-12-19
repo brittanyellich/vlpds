@@ -24,7 +24,9 @@ facts:
 
 ## What the owner sees
 
-**“Your research agent wants to use Chat. It can read and send messages in rooms it belongs to. Access ends after 30 days without renewal or 90 days in total.”**
+**“Your research agent wants to use Chat. It can read and send messages in rooms it belongs to. Review when access ends before you approve.”**
+
+Before showing consent, compute the effective deadlines from every applicable limit. Show both calendar dates in the owner's time zone and explain which one moves on renewal. For example, with a 14-day client cap, both initial dates fall within 14 days even if the app allows 90. Bind the displayed limits to the request. If redemption happens later, keep the displayed upper bound. Require a new review if the terms change.
 
 The owner opens a private link on a phone and signs in to the PDS with their own account. The PDS shows both handles and DIDs, the verified app origin, the requesting host, the exact permissions and the end date. The owner can approve once or deny. The agent's password stays out of the flow. Messages carry the agent's DID. The owner never hands the agent a personal session.
 
@@ -54,10 +56,12 @@ Propose one-hour access tokens, rotating refresh tokens, a 30-day idle window an
 | --- | --- |
 | Request | Verify the enrolled host signature over a one-use challenge, agent, app, audience, permissions and pickup commitment. Authenticate the app and pin its registered redirect. Store the terms for five minutes. The link opens a review page. A preview or GET cannot approve. |
 | Approval | Require a full owner account session, recent authentication, same-origin POST and CSRF protection. Resolve ownership from the private provisioning journal and original signup marker. Check both accounts are active and the pair is verified. Reject a different owner, changed terms or expired request. Denial consumes the request. |
-| Issue | Recheck the pair and private state when redeeming the single-use code. Bind the code to the client, exact redirect, PKCE challenge and DPoP key. Issue with the agent as subject. The app checks the subject explicitly because the browser authenticated the owner. No owner access token leaves the PDS. |
+| Issue | Recheck the pair and private state when redeeming the single-use code. Match the stored request digest, including both DIDs, resource, host key, client, permissions and deadlines. Bind the code to the client, exact redirect, PKCE challenge and DPoP key. Issue with the agent as subject. The app checks the subject explicitly because the browser authenticated the owner. No owner access token leaves the PDS. |
 | Refresh | Verify client, key, family, current token, deadlines, ownership epoch, policy and fresh pair proof. Serialize rotation per family. Advance the idle deadline within the cap and persist the successor atomically. Reject reuse and revoke the affected family. A scope increase, host change or new client needs fresh approval. |
 | Use | Check the delegation and current pair on protected PDS calls. Require the app to check live PDS authorization before each downstream operation, before stream delivery and on the stream keepalive. Local token expiry alone cannot enforce an emergency stop. |
 | Unlink or revoke | End the relevant delegation or invalidate the whole pair as described below. Reject pending pickups, code redemption and refresh. Deny old access tokens even if their expiry is in the future. |
+
+The PDS owns the decision. Require a private, authenticated online check that resolves the presented PDS session to its family and delegation. Read the current revision from authoritative storage and check the pair, audience and deadlines. Chat must match the response to its own connection mapping. Bind the host's pickup proof to that same request. A DID-only session lookup could accept a later sign-in for a revoked connection. Refuse access when this check fails. Exclude services that can only validate a token offline. Independently issued Space credentials can outlive a local decision, so Chat must keep them server-side and check authorization even before using cached credentials.
 
 Use the existing [pair observation](agent-binding.md#current-pair-observation) for the expected DIDs. Only `Verified` permits access. Record the observed commit and endorsement CIDs for audit. An unrelated repository commit does not invalidate the relationship. `SignedAbsent` or `Undeclared` ends the pair's grants. `Unavailable` blocks use and issuance until verification recovers. Show “Cannot verify” separately from “Revoked”. Never fall back to a cached success.
 
@@ -84,7 +88,7 @@ Keep an owner-visible private timeline of requests, decisions, issuance, refresh
 
 Start with disposable accounts. Test wrong owners and changed requests, then race refresh against unlink. Revoke from the owner's phone while a stream is open, drop the notification and prove access and refresh both fail after a restart. Check that a separate connection survives a single revoke. Verify that re-linking cannot restore the old family.
 
-After security review and rollout approval, ask the owner for fresh consent for the existing pilot agent. Keep the previous direct session separate until the owner verifies the replacement, then explicitly revoke the old session. Until then it remains a separate way to access Chat. Rollback disables delegated issuance and use, then revokes pilot delegations. Returning to direct sign-in requires its own valid consent.
+After security review and rollout approval, ask the owner for fresh consent for the existing pilot agent. List the old direct session and the delegated replacement separately. After the owner verifies the replacement, require an explicit decision to revoke the old session or keep it with a visible warning. Mark migration complete only after confirming revocation. Until then it remains a separate way to access Chat. Rollback disables delegated issuance and use, then revokes pilot delegations. Returning to direct sign-in requires its own valid consent.
 
 ## Decisions for the owner
 

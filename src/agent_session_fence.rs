@@ -127,13 +127,13 @@ mod tests {
         let a = &s.create_account("guarded").await.did;
         let owner = s.create_account("principal").await.did;
         let auth = Credentials::Session { did: owner.clone() };
-        initialize(&s.app, &owner, a).await.unwrap();
-        let pending = begin(&s.app, a).await.unwrap();
-        issue(&s.app, begin(&s.app, a).await.unwrap(), 1).await.unwrap();
+        initialize(&s.app, &owner, a).await.map_err(|e| e.message).unwrap();
+        let pending = begin(&s.app, a).await.map_err(|e| e.message).unwrap();
+        issue(&s.app, begin(&s.app, a).await.map_err(|e| e.message).unwrap(), 1).await.map_err(|e| e.message).unwrap();
         assert!(stop(&s.app, &Credentials::Session { did: a.clone() }, a).await.is_err());
         let (first, second) = tokio::join!(stop(&s.app, &auth, a), stop(&s.app, &auth, a));
-        first.unwrap();
-        second.unwrap();
+        first.map_err(|e| e.message).unwrap();
+        second.map_err(|e| e.message).unwrap();
         assert!(issue(&s.app, pending, 2).await.is_err());
         assert!(check(&s.app, a, 1).await.is_err());
         assert!(begin(&s.app, a).await.is_err());
@@ -146,20 +146,23 @@ mod tests {
         let s = TestServer::spawn().await;
         let a = &s.create_account("subject").await.did;
         let owner = s.create_account("principal").await.did;
-        initialize(&s.app, &owner, a).await.unwrap();
-        let pending = begin(&s.app, a).await.unwrap();
+        initialize(&s.app, &owner, a).await.map_err(|e| e.message).unwrap();
+        let pending = begin(&s.app, a).await.map_err(|e| e.message).unwrap();
         for id in [1, 2] {
-            issue(&s.app, begin(&s.app, a).await.unwrap(), id).await.unwrap();
+            issue(&s.app, begin(&s.app, a).await.map_err(|e| e.message).unwrap(), id)
+                .await
+                .map_err(|e| e.message)
+                .unwrap();
         }
-        let generation = s.app.get_private(a, KEY).await.unwrap();
-        revoke_connection(&s.app, a, 1).await.unwrap();
-        assert_eq!(generation, s.app.get_private(a, KEY).await.unwrap());
+        let generation = s.app.get_private(a, KEY).await.map_err(|e| e.message).unwrap();
+        revoke_connection(&s.app, a, 1).await.map_err(|e| e.message).unwrap();
+        assert_eq!(generation, s.app.get_private(a, KEY).await.map_err(|e| e.message).unwrap());
         assert!(check(&s.app, a, 1).await.is_err());
-        assert!(issue(&s.app, begin(&s.app, a).await.unwrap(), 1).await.is_err());
-        check(&s.app, a, 2).await.unwrap();
-        s.app.private_cas(a, vec![], vec![Op::put(KEY, None)]).await.unwrap();
+        assert!(issue(&s.app, begin(&s.app, a).await.map_err(|e| e.message).unwrap(), 1).await.is_err());
+        check(&s.app, a, 2).await.map_err(|e| e.message).unwrap();
+        s.app.private_cas(a, vec![], vec![Op::put(KEY, None)]).await.map_err(|e| e.message).unwrap();
         assert!(begin(&s.app, a).await.is_err());
-        initialize(&s.app, &owner, a).await.unwrap();
+        initialize(&s.app, &owner, a).await.map_err(|e| e.message).unwrap();
         assert!(check(&s.app, a, 2).await.is_err());
         assert!(issue(&s.app, pending, 3).await.is_err());
         crate::server::shutdown(&s.app).await;

@@ -1415,6 +1415,12 @@ fn with_ctx(f: impl FnOnce(&mut Ctx) -> Result<(), XrpcError>) -> Result<(), Xrp
     })
 }
 
+/// Unit test equivalent of the disabled middleware for direct handler calls.
+#[cfg(test)]
+pub(crate) async fn test_request<F: std::future::Future>(work: F) -> F::Output {
+    UNLIMITED.scope((), work).await
+}
+
 /// Stands in for [`layer`] with rate limits off.
 pub async fn unlimited(req: Request, next: axum::middleware::Next) -> Response {
     UNLIMITED.scope((), next.run(req)).await

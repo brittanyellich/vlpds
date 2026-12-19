@@ -81,16 +81,16 @@ impl Controller {
                         (&axum::http::Method::POST, "/private/chat/start") => false,
                         _ => return next.run(request).await,
                     };
-                    match limiter.charge(&app, uid, prove).await {
-                        Ok(true) => {}
-                        Ok(false) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
-                        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                    }
                     if ["forwarded", "x-forwarded-host", "x-forwarded-proto"]
                         .iter()
                         .any(|h| request.headers().contains_key(*h))
                     {
                         return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    match limiter.charge(&app, uid, prove).await {
+                        Ok(true) => {}
+                        Ok(false) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+                        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     }
                     next.run(request).await
                 }
@@ -171,7 +171,7 @@ mod tests {
             for h in ["forwarded", "x-forwarded-host", "x-forwarded-proto"] {
                 assert_eq!(post(op).header(h, "spoof").send().await.unwrap().status(), StatusCode::BAD_REQUEST);
             }
-            for _ in 3..12 {
+            for _ in 0..12 {
                 let status = post(op).send().await.unwrap().status();
                 assert!(status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS);
             }

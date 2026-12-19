@@ -1,0 +1,416 @@
+//! Private Chat decision controller. No public mount or token issuance.
+//! An authenticated Chat adapter supplies the pickup and OAuth commitments.
+//! The browser never selects a subject, scope, host, redirect or client.
+//! Configure a dedicated approval signing key, separate from receipt TLS.n//! Issuance must recheck the owner epoch because the two DIDs commit independently.
+use super::{
+    agent_binding::{observe, PairStatus},
+    agent_host_proof::{HostPolicy, Purpose},
+    agent_legacy::{self, Pilot},
+    agent_provisioning::active_owner,
+    authn::Credentials,
+    cas::{Cond, Op},
+    internal, oauth, server, App, XResult,
+};
+use crate::oauth::store;
+use crate::{agent_session_fence::review_barrier, oauth::util::html_escape};
+use axum::{
+    http::{header, HeaderMap, StatusCode},
+    response::Response,
+};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use vlatproto::xrpc::XrpcError;
+
+const SLOT: &str = "agent-access/v1/chat-review";
+const POLICY: &str = "chat-participant-v1:list_rooms,start,history,send";
+fn deny() -> XrpcError {
+    XrpcError::auth("Chat review unavailable")
+}
+fn encode<T: Serialize>(t: &T) -> XResult<Bytes> {
+    serde_json::to_vec(t).map(Bytes::from).map_err(XrpcError::from_err)
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Terms {
+    pilot: Pilot,
+    client: String,
+    resource: String,
+    redirect: String,
+    policy: String,
+    id: [u8; 32],
+    pickup: [u8; 32],
+    oauth_request: [u8; 32],
+    incarnation: [u8; 32],
+    owner_epoch: String,
+    agent_epoch: String,
+    created: u64,
+    expires: u64,
+}
+
+impl Terms {
+    fn digest(&self) -> XResult<[u8; 32]> {
+        Ok(Sha256::digest(encode(self)?).into())
+    }
+    fn current(&self) -> bool {
+        self.expires.checked_sub(self.created) == Some(300)
+            && (self.created..self.expires).contains(&server::now_secs())
+    }
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Review {
+    terms: Terms,
+    ready: bool,
+    decision: Option<bool>,
+}
+
+/// Server configuration only. The client, resource and redirect are exact
+/// registered HTTPS values checked by the upstream confidential app adapter.
+pub struct Controller {
+    pilot: Pilot,
+    host: HostPolicy,
+    issuer: String,
+    client: String,
+    resource: String,
+    redirect: String,
+}
+
+impl Controller {
+    pub fn new(app: &App, key: [u8; 32], client: String, resource: String, redirect: String) -> XResult<Self> {
+        let pilot = app.config.legacy_pilot.clone().ok_or_else(deny)?;
+        let issuer = app.config.public_url.trim_end_matches('/').to_owned();
+        let host = HostPolicy::new(&pilot.owner, &pilot.agent, &issuer, key, pilot.host_spki_sha256)?;
+        for url in [&client, &resource, &redirect] {
+            if !reqwest::Url::parse(url).is_ok_and(|u| {
+                u.scheme() == "https" && u.username().is_empty() && u.password().is_none() && u.fragment().is_none()
+            }) {
+                return Err(deny());
+            }
+        }
+        Ok(Self { pilot, host, issuer, client, resource, redirect })
+    }
+
+    async fn binding(&self, app: &App) -> XResult<(Vec<Cond>, [u8; 32])> {
+        let p = &self.pilot;
+        if app.config.legacy_pilot.as_ref() != Some(p)
+            || internal::account_anywhere(app, &p.agent).await?.status.is_some()
+        {
+            return Err(deny());
+        }
+        let raw = app.get_private(&p.agent, agent_legacy::KEY).await?.ok_or_else(deny)?;
+        let receipt: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| deny())?;
+        if receipt["pilot"] != serde_json::to_value(p).map_err(XrpcError::from_err)? {
+            return Err(deny());
+        }
+        let (guard, inc) = review_barrier(app, &p.agent, &p.owner).await?;
+        Ok((vec![guard, Cond::eq(agent_legacy::KEY, Some(raw))], inc))
+    }
+
+    async fn store(&self, app: &App, mut guards: Vec<Cond>, old: Option<Bytes>, review: &Review) -> XResult<()> {
+        guards.push(Cond::eq(SLOT, old));
+        guards.push(server::auth_epoch_cond(&review.terms.agent_epoch));
+        let mut ops = vec![Op::put(SLOT, Some(encode(review)?))];
+        if review.decision.is_some() {
+            let (guard, consume) = self.host.consume_chat(app, review.terms.digest()?).await?;
+            guards.push(guard);
+            ops.push(consume);
+        }
+        if server::auth_epoch(app, &self.pilot.owner).await? != review.terms.owner_epoch
+            || !review.terms.current()
+            || !app.private_cas(&self.pilot.agent, guards, ops).await?.applied
+        {
+            return Err(deny());
+        }
+        Ok(())
+    }
+
+    // Consume the fresh, request-bound proof in the owner partition first.
+    // Failed second writes burn the proof. A retry requires a new review.
+    async fn consume_owner(&self, app: &App, t: &Terms) -> XResult<()> {
+        let name = format!("agent-access/v1/used/{}", hex::encode(t.digest()?));
+        let guards = vec![server::auth_epoch_cond(&t.owner_epoch), Cond::eq(&name, None)];
+        let used = Op::put(name, Some(encode(&t.expires)?));
+        if !t.current() || !app.private_cas(&self.pilot.owner, guards, vec![used]).await?.applied {
+            return Err(deny());
+        }
+        Ok(())
+    }
+
+    pub async fn start(
+        &self,
+        app: &App,
+        owner: &Credentials,
+        pickup: [u8; 32],
+        oauth_request: [u8; 32],
+    ) -> XResult<Bytes> {
+        let p = &self.pilot;
+        if active_owner(app, owner).await? != p.owner || pickup == [0; 32] || oauth_request == [0; 32] {
+            return Err(deny());
+        }
+        let (guards, incarnation) = self.binding(app).await?;
+        let prior = app.get_private(&p.agent, SLOT).await?;
+        if let Some(bytes) = &prior {
+            let old: Review = serde_json::from_slice(bytes).map_err(|_| deny())?;
+            if old.terms.expires > server::now_secs() {
+                return Err(deny());
+            }
+        }
+        let created = server::now_secs();
+        let terms = Terms {
+            pilot: p.clone(),
+            client: self.client.clone(),
+            resource: self.resource.clone(),
+            redirect: self.redirect.clone(),
+            policy: POLICY.into(),
+            id: rand::random(),
+            pickup,
+            oauth_request,
+            incarnation,
+            owner_epoch: server::auth_epoch(app, &p.owner).await?,
+            agent_epoch: server::auth_epoch(app, &p.agent).await?,
+            created,
+            expires: created + 300,
+        };
+        let challenge = self.host.start(app, owner, Purpose::ChatParticipant, terms.digest()?).await?;
+        self.store(app, guards, prior, &Review { terms, ready: false, decision: None }).await?;
+        Ok(challenge)
+    }
+
+    async fn load(&self, app: &App) -> XResult<(Review, Bytes, Vec<Cond>)> {
+        let raw = app.get_private(&self.pilot.agent, SLOT).await?.ok_or_else(deny)?;
+        let review: Review = serde_json::from_slice(&raw).map_err(|_| deny())?;
+        let t = &review.terms;
+        let (guards, inc) = self.binding(app).await?;
+        if !t.current()
+            || t.pilot != self.pilot
+            || t.incarnation != inc
+            || t.client != self.client
+            || t.redirect != self.redirect
+            || t.resource != self.resource
+            || t.policy != POLICY
+            || review.decision.is_some()
+        {
+            return Err(deny());
+        }
+        Ok((review, raw, guards))
+    }
+
+    pub async fn verify_host(&self, app: &App, signature: &[u8]) -> XResult<()> {
+        let (mut review, raw, mut guards) = self.load(app).await?;
+        let digest = review.terms.digest()?;
+        let proof = self.host.verify(app, Purpose::ChatParticipant, digest, signature).await?;
+        let (_, guard) = proof.into_guard(&self.host, Purpose::ChatParticipant, digest)?;
+        guards.push(guard);
+        review.ready = true;
+        self.store(app, guards, Some(raw), &review).await
+    }
+
+    async fn browser(&self, app: &App, owner: &Credentials, headers: &HeaderMap, review: &Review) -> XResult<String> {
+        if !review.ready || active_owner(app, owner).await? != self.pilot.owner {
+            return Err(deny());
+        }
+        let device = oauth::device_cookie_id(headers).ok_or_else(deny)?;
+        let browser = store::get_device(app, &device).await.map_err(|_| deny())?.ok_or_else(deny)?;
+        if browser.id != device
+            || !oauth::device_accounts(app, &browser).await.iter().any(|(did, _)| did == &self.pilot.owner)
+        {
+            return Err(deny());
+        }
+        Ok(oauth::device_csrf(app, &device, &format!("chat-review:{}", hex::encode(review.terms.digest()?))))
+    }
+
+    /// The account middleware supplies the current full session. A raw
+    /// device cookie alone cannot select the authenticated owner.
+    pub async fn page(&self, app: &App, owner: &Credentials, headers: &HeaderMap) -> XResult<Response> {
+        let (review, _, _) = self.load(app).await?;
+        let csrf = self.browser(app, owner, headers, &review).await?;
+        Ok(oauth::html(
+            app,
+            StatusCode::OK,
+            crate::oauth::ui::page(&oauth::brand(app), "Review Chat access", &render(&review.terms, &csrf)),
+            &[],
+            None,
+        ))
+    }
+
+    /// Invoke only for a same-origin form POST in the rate-limited account router.
+    pub async fn decide(&self, app: &App, owner: &Credentials, headers: &HeaderMap, form: Decision<'_>) -> XResult<()> {
+        if headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some(self.issuer.as_str())
+            || headers.get("sec-fetch-site").is_some_and(|h| h != "same-origin")
+        {
+            return Err(deny());
+        }
+        let (mut review, raw, guards) = self.load(app).await?;
+        if self.browser(app, owner, headers, &review).await? != form.csrf {
+            return Err(deny());
+        }
+        let p = &self.pilot;
+        if form.approve {
+            agent_legacy::fresh_account(app, &p.owner, &review.terms.owner_epoch, form.password, form.factor).await?;
+            if !matches!(observe(app, &p.agent, &p.owner).await.status, PairStatus::Verified { .. }) {
+                return Err(deny());
+            }
+            self.consume_owner(app, &review.terms).await?;
+        }
+        review.decision = Some(form.approve);
+        self.store(app, guards, Some(raw), &review).await
+    }
+}
+
+pub struct Decision<'a> {
+    pub csrf: &'a str,
+    pub approve: bool,
+    pub password: &'a str,
+    pub factor: Option<&'a str>,
+}
+fn render(t: &Terms, csrf: &str) -> String {
+    format!(
+        r#"<p>Signed in as <strong>{}</strong></p><h1>Allow Chat access?</h1>
+<p><strong>{}</strong> can list, read and send messages in all current and future rooms it belongs to. It cannot join or administer rooms.</p>
+<p>Access lasts up to 90 days and expires after 30 idle days. You can revoke it sooner.</p>
+<details class="raw"><summary>Check app and host</summary><p>Client: {}</p><p>Service: {}</p><p>Return address: {}</p><p>Host key SHA-256: <code>{}</code></p></details>
+<form method="post"><input type="hidden" name="csrf" value="{csrf}">
+<label>Sign in again with your password<input required type="password" name="password" autocomplete="current-password"></label>
+<label>Second factor if enabled<input name="factor" autocomplete="one-time-code"></label>
+<button type="submit" class="primary" name="decision" value="approve">Approve Chat access</button></form>
+<form method="post"><input type="hidden" name="csrf" value="{csrf}"><button name="decision" value="deny">Deny request</button></form>"#,
+        html_escape(&t.pilot.owner),
+        html_escape(&t.pilot.agent),
+        html_escape(&t.client),
+        html_escape(&t.resource),
+        html_escape(&t.redirect),
+        hex::encode(t.pilot.host_spki_sha256),
+        csrf = html_escape(csrf)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_mounted_fixture::common::TestServer;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[tokio::test]
+    async fn signed_phone_review_denies_cross_site_wrong_owner_and_replay() {
+        let host = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let key: [u8; 32] = host.public_key().as_ref().try_into().unwrap();
+        let pin = Sha256::digest(
+            [&[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00][..], &key].concat(),
+        )
+        .into();
+        let pilot = Pilot {
+            owner: "did:web:owner.example".into(),
+            agent: "did:web:agent.example".into(),
+            host_spki_sha256: pin,
+        };
+        let s = TestServer::spawn_lone(|c| {
+            c.legacy_pilot = Some(pilot.clone());
+            c.shards = 1;
+            c.workers = 1;
+        })
+        .await;
+        let app = &s.app;
+        for did in [&pilot.owner, &pilot.agent] {
+            let account = crate::state::Account {
+                did: did.clone(),
+                handle: did[8..].into(),
+                password_hash: crate::state::hash_password("test-only").await,
+                ..Default::default()
+            };
+            app.partition(did)
+                .map_err(|e| e.message)
+                .unwrap()
+                .db
+                .put(crate::state::account_key(did), serde_json::to_vec(&account).unwrap())
+                .await
+                .unwrap();
+        }
+        let owner = Credentials::Session { did: pilot.owner.clone() };
+        let other = Credentials::Session { did: pilot.agent.clone() };
+        let controller = Controller {
+            host: HostPolicy::new(&pilot.owner, &pilot.agent, "https://pds.example", key, pin)
+                .map_err(|e| e.message)
+                .unwrap(),
+            issuer: "https://pds.example".into(),
+            pilot: pilot.clone(),
+            client: "https://chat.example/client".into(),
+            redirect: "https://chat.example/return".into(),
+            resource: "https://chat.example".into(),
+        };
+        let c = &controller;
+        assert!(c.start(app, &owner, [1; 32], [2; 32]).await.is_err());
+        crate::agent_session_fence::initialize(app, &pilot.owner, &pilot.agent).await.map_err(|e| e.message).unwrap();
+        let receipt = encode(&serde_json::json!({"pilot":pilot})).map_err(|e| e.message).unwrap();
+        app.private_cas(&pilot.agent, vec![], vec![Op::put(agent_legacy::KEY, Some(receipt))])
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+        let challenge = c.start(app, &owner, [1; 32], [2; 32]).await.map_err(|e| e.message).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "vlpds-device=dev-example".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://pds.example".parse().unwrap());
+        assert!(c.page(app, &owner, &headers).await.is_err());
+        assert!(c.verify_host(app, &key).await.is_err());
+        c.verify_host(app, host.sign(&challenge).as_ref()).await.map_err(|e| e.message).unwrap();
+        assert!(c.page(app, &other, &headers).await.is_err());
+        assert!(c.page(app, &owner, &headers).await.is_err());
+        let device = store::Device {
+            id: "dev-example".into(),
+            accounts: vec![store::DeviceAccount {
+                did: pilot.owner.clone(),
+                authenticated_at: crate::oauth::util::now_secs(),
+                auth_epoch: server::auth_epoch(app, &pilot.owner).await.map_err(|e| e.message).unwrap(),
+                auth_cred: None,
+                app_handoff_until: 0,
+            }],
+            ..Default::default()
+        };
+        assert!(store::put_device(app, &device).await.is_ok());
+        let page = c.page(app, &owner, &headers).await.map_err(|e| e.message).unwrap();
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(page.headers()[header::X_FRAME_OPTIONS], "DENY");
+        let html = String::from_utf8(axum::body::to_bytes(page.into_body(), 32768).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("current and future rooms"));
+        let csrf = html.split("name=\"csrf\" value=\"").nth(1).unwrap().split('"').next().unwrap();
+        let deny_form = || Decision { csrf, approve: false, password: "", factor: None };
+        let mut foreign = headers.clone();
+        foreign.insert(header::ORIGIN, "https://other.example".parse().unwrap());
+        assert!(c.decide(app, &owner, &foreign, deny_form()).await.is_err());
+        assert!(c.decide(app, &owner, &headers, Decision { csrf: "invalid", ..deny_form() }).await.is_err());
+        crate::ratelimit::test_request(async {
+            for password in ["wrong", "test-only"] {
+                assert!(c
+                    .decide(app, &owner, &headers, Decision { approve: true, password, ..deny_form() })
+                    .await
+                    .is_err());
+            }
+        })
+        .await;
+        let (a, b) =
+            tokio::join!(c.decide(app, &owner, &headers, deny_form()), c.decide(app, &owner, &headers, deny_form()));
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(c.page(app, &owner, &headers).await.is_err());
+        assert!(c.decide(app, &owner, &headers, deny_form()).await.is_err());
+        assert!(app
+            .get_private(&pilot.agent, "agent-access/v1/host-request")
+            .await
+            .map_err(|e| e.message)
+            .unwrap()
+            .is_none());
+        app.private_cas(&pilot.agent, vec![], vec![Op::put(SLOT, None)]).await.map_err(|e| e.message).unwrap();
+        let challenge = c.start(app, &owner, [3; 32], [4; 32]).await.map_err(|e| e.message).unwrap();
+        c.verify_host(app, host.sign(&challenge).as_ref()).await.map_err(|e| e.message).unwrap();
+        let (mut next, raw, guards) = c.load(app).await.map_err(|e| e.message).unwrap();
+        c.consume_owner(app, &next.terms).await.map_err(|e| e.message).unwrap();
+        assert!(c.consume_owner(app, &next.terms).await.is_err());
+        app.private_cas(&pilot.owner, vec![], vec![server::new_auth_epoch_op()]).await.map_err(|e| e.message).unwrap();
+        next.decision = Some(true);
+        assert!(c.store(app, guards, Some(raw.clone()), &next).await.is_err());
+        assert_eq!(app.get_private(&pilot.agent, SLOT).await.map_err(|e| e.message).unwrap(), Some(raw));
+        crate::agent_session_fence::stop(app, &owner, &pilot.agent).await.map_err(|e| e.message).unwrap();
+        assert!(c.page(app, &owner, &headers).await.is_err());
+        crate::server::shutdown(app).await;
+    }
+}

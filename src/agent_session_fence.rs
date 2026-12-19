@@ -79,6 +79,14 @@ pub async fn stop(app: &App, credentials: &Credentials, agent: &str) -> XResult<
     }
 }
 
+pub(crate) async fn review_barrier(app: &App, agent: &str, owner: &str) -> XResult<(Cond, [u8; 32])> {
+    let (raw, row) = read(app, agent).await?;
+    if row.owner != owner || row.stopped {
+        return Err(denied());
+    }
+    Ok((Cond::eq(KEY, Some(raw)), row.incarnation))
+}
+
 /// Server-only snapshot captured at login start. Consume once at issuance.
 pub struct Pending {
     agent: String,

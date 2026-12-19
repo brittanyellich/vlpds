@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use vlatproto::xrpc::XrpcError;
 
 const SLOT: &str = "agent-access/v1/host-request";
+pub(super) fn consume_slot() -> Op {
+    Op::put(SLOT, None)
+}
 const TTL: u64 = 300;
 const DOMAIN: &str = "agent-host-proof/v1";
 const PREFIX: &[u8] = &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
@@ -127,6 +130,11 @@ impl HostPolicy {
         {
             return Err(deny());
         }
+        let barrier = if purpose == Purpose::ChatParticipant {
+            Some(crate::agent_session_fence::review_barrier(app, &self.agent, &self.owner).await?.0)
+        } else {
+            None
+        };
         let prior = app.get_private(&self.agent, SLOT).await?;
         let created = now_secs();
         if let Some(raw) = &prior {
@@ -149,14 +157,22 @@ impl HostPolicy {
         };
         let challenge = encode(&terms)?;
         let slot = encode(&Slot { terms, verified: false })?;
-        if !app.private_cas(&self.agent, vec![Cond::eq(SLOT, prior)], vec![Op::put(SLOT, Some(slot))]).await?.applied {
+        let mut guards = vec![Cond::eq(SLOT, prior)];
+        guards.extend(barrier);
+        if !app.private_cas(&self.agent, guards, vec![Op::put(SLOT, Some(slot))]).await?.applied {
             return Err(deny());
         }
         Ok(challenge)
     }
 
-    /// Verify the exact bytes issued by start. Load all signed terms from
-    /// the private slot; never accept a key, identity or challenge on faith.
+    /// Recheck the verified slot in the decision transaction.
+    pub(super) async fn consume_chat(&self, app: &App, commitment: [u8; 32]) -> XResult<(Cond, Op)> {
+        let raw = app.get_private(&self.agent, SLOT).await?.ok_or_else(deny)?;
+        let proof = VerifiedHost { spki: spki(&self.key), slot: raw };
+        let (_, guard) = proof.into_guard(self, Purpose::ChatParticipant, commitment)?;
+        Ok((guard, consume_slot()))
+    }
+
     pub async fn verify(
         &self,
         app: &App,

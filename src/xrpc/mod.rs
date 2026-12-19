@@ -14,6 +14,7 @@ pub mod agent_grant_recovery;
 pub mod agent_history;
 pub mod agent_host_proof;
 pub mod agent_legacy;
+pub mod agent_phone;
 pub mod agent_provisioning;
 mod appview_override;
 pub mod authn;

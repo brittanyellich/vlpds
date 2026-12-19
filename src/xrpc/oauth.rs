@@ -736,11 +736,17 @@ fn redirect_source(redirect_uri: &str) -> Option<String> {
 /// The theme the pages render with (crate::theme). A page and its CSP each
 /// read it: a save landing between the two only leaves that one response
 /// unthemed (its stylesheet's hash isn't the CSP's).
-fn brand(app: &App) -> ui::Brand {
+pub(super) fn brand(app: &App) -> ui::Brand {
     app.theme.current().brand.clone()
 }
 
-fn html(app: &App, status: StatusCode, body: String, form_action: &[String], set_cookie: Option<&Device>) -> Response {
+pub(super) fn html(
+    app: &App,
+    status: StatusCode,
+    body: String,
+    form_action: &[String],
+    set_cookie: Option<&Device>,
+) -> Response {
     let mut r = (status, body).into_response();
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));

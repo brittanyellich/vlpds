@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use vlatproto::xrpc::XrpcError;
 
 const SLOT: &str = "agent-access/v1/host-request";
+pub(super) fn consume_slot() -> Op {
+    Op::put(SLOT, None)
+}
 const TTL: u64 = 300;
 const DOMAIN: &str = "agent-host-proof/v1";
 const PREFIX: &[u8] = &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
@@ -121,12 +124,30 @@ impl HostPolicy {
     /// generation. Keep those immutable bytes for phone review. Never sign
     /// data selected by an unauthenticated caller.
     pub async fn start(&self, app: &App, auth: &Credentials, purpose: Purpose, commitment: [u8; 32]) -> XResult<Bytes> {
+        self.start_guarded(app, auth, purpose, commitment, vec![], vec![]).await
+    }
+
+    // Commit any companion review and its guards in the same agent CAS.
+    pub(super) async fn start_guarded(
+        &self,
+        app: &App,
+        auth: &Credentials,
+        purpose: Purpose,
+        commitment: [u8; 32],
+        mut guards: Vec<Cond>,
+        mut ops: Vec<Op>,
+    ) -> XResult<Bytes> {
         if active_owner(app, auth).await? != self.owner
             || commitment == [0; 32]
             || internal::account_anywhere(app, &self.agent).await?.status.is_some()
         {
             return Err(deny());
         }
+        let barrier = if purpose == Purpose::ChatParticipant {
+            Some(crate::agent_session_fence::review_barrier(app, &self.agent, &self.owner).await?.0)
+        } else {
+            None
+        };
         let prior = app.get_private(&self.agent, SLOT).await?;
         let created = now_secs();
         if let Some(raw) = &prior {
@@ -149,14 +170,23 @@ impl HostPolicy {
         };
         let challenge = encode(&terms)?;
         let slot = encode(&Slot { terms, verified: false })?;
-        if !app.private_cas(&self.agent, vec![Cond::eq(SLOT, prior)], vec![Op::put(SLOT, Some(slot))]).await?.applied {
+        guards.push(Cond::eq(SLOT, prior));
+        guards.extend(barrier);
+        ops.push(Op::put(SLOT, Some(slot)));
+        if !app.private_cas(&self.agent, guards, ops).await?.applied {
             return Err(deny());
         }
         Ok(challenge)
     }
 
-    /// Verify the exact bytes issued by start. Load all signed terms from
-    /// the private slot; never accept a key, identity or challenge on faith.
+    /// Recheck the verified slot in the decision transaction.
+    pub(super) async fn consume_chat(&self, app: &App, commitment: [u8; 32]) -> XResult<(Cond, Op)> {
+        let raw = app.get_private(&self.agent, SLOT).await?.ok_or_else(deny)?;
+        let proof = VerifiedHost { spki: spki(&self.key), slot: raw };
+        let (_, guard) = proof.into_guard(self, Purpose::ChatParticipant, commitment)?;
+        Ok((guard, consume_slot()))
+    }
+
     pub async fn verify(
         &self,
         app: &App,
@@ -164,6 +194,20 @@ impl HostPolicy {
         commitment: [u8; 32],
         signature: &[u8],
     ) -> XResult<VerifiedHost> {
+        let (proof, guard, op) = self.prepare_verify(app, purpose, commitment, signature).await?;
+        if !app.private_cas(&self.agent, vec![guard], vec![op]).await?.applied {
+            return Err(deny());
+        }
+        Ok(proof)
+    }
+
+    pub(super) async fn prepare_verify(
+        &self,
+        app: &App,
+        purpose: Purpose,
+        commitment: [u8; 32],
+        signature: &[u8],
+    ) -> XResult<(VerifiedHost, Cond, Op)> {
         let prior = app.get_private(&self.agent, SLOT).await?.ok_or_else(deny)?;
         let mut slot: Slot = serde_json::from_slice(&prior).map_err(|_| deny())?;
         let t = &slot.terms;
@@ -183,14 +227,11 @@ impl HostPolicy {
         UnparsedPublicKey::new(&ED25519, self.key).verify(&encode(t)?, signature).map_err(|_| deny())?;
         slot.verified = true;
         let next = encode(&slot)?;
-        if !app
-            .private_cas(&self.agent, vec![Cond::eq(SLOT, Some(prior))], vec![Op::put(SLOT, Some(next.clone()))])
-            .await?
-            .applied
-        {
-            return Err(deny());
-        }
-        Ok(VerifiedHost { spki: spki(&self.key), slot: next })
+        Ok((
+            VerifiedHost { spki: spki(&self.key), slot: next.clone() },
+            Cond::eq(SLOT, Some(prior)),
+            Op::put(SLOT, Some(next)),
+        ))
     }
 }
 

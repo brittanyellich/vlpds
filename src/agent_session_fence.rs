@@ -90,7 +90,7 @@ pub(crate) async fn review_barrier(app: &App, agent: &str, owner: &str) -> XResu
 /// Server-only snapshot captured at login start. Consume once at issuance.
 pub struct Pending {
     agent: String,
-    prior: Bytes,
+    pub(crate) prior: Bytes,
 }
 
 pub async fn begin(app: &App, agent: &str) -> XResult<Pending> {
@@ -101,7 +101,7 @@ pub async fn begin(app: &App, agent: &str) -> XResult<Pending> {
     Ok(Pending { agent: agent.into(), prior })
 }
 
-fn key(family: u128) -> String {
+pub(crate) fn key(family: u128) -> String {
     format!("agent-access/v1/families/{family:032x}")
 }
 

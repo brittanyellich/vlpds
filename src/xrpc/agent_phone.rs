@@ -1,7 +1,9 @@
-//! Private Chat decision controller. No public mount or token issuance.
+//! Private Chat decision controller. No public mount.
 //! An authenticated Chat adapter supplies the pickup and OAuth commitments.
 //! The browser never selects a subject, scope, host, redirect or client.
-//! Configure a dedicated approval signing key, separate from receipt TLS.n//! Issuance must recheck the owner epoch because the two DIDs commit independently.
+//! Configure a dedicated approval signing key, separate from receipt TLS.
+//! Issuance must recheck the owner epoch because the two DIDs commit independently.
+mod grants;
 use super::{
     agent_binding::{observe, PairStatus},
     agent_host_proof::{HostPolicy, Purpose},
@@ -18,6 +20,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
+pub use grants::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vlatproto::xrpc::XrpcError;
@@ -79,8 +82,16 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new(app: &App, key: [u8; 32], client: String, resource: String, redirect: String) -> XResult<Self> {
+    pub fn new(
+        app: &App,
+        key: [u8; 32],
+        receipt_spki_sha256: [u8; 32],
+        client: String,
+        resource: String,
+        redirect: String,
+    ) -> XResult<Self> {
         let pilot = app.config.legacy_pilot.clone().ok_or_else(deny)?;
+        dedicated_key(&pilot.host_spki_sha256, &receipt_spki_sha256)?;
         let issuer = app.config.public_url.trim_end_matches('/').to_owned();
         let host = HostPolicy::new(&pilot.owner, &pilot.agent, &issuer, key, pilot.host_spki_sha256)?;
         for url in [&client, &resource, &redirect] {
@@ -241,7 +252,14 @@ impl Controller {
     }
 
     /// Invoke only for a same-origin form POST in the rate-limited account router.
-    pub async fn decide(&self, app: &App, owner: &Credentials, headers: &HeaderMap, form: Decision<'_>) -> XResult<()> {
+    pub async fn decide<A: OwnerAuthentication>(
+        &self,
+        app: &App,
+        owner: &Credentials,
+        headers: &HeaderMap,
+        form: Decision<'_>,
+        auth: &A,
+    ) -> XResult<()> {
         if headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some(self.issuer.as_str())
             || headers.get("sec-fetch-site").is_some_and(|h| h != "same-origin")
         {
@@ -253,7 +271,7 @@ impl Controller {
         }
         let p = &self.pilot;
         if form.approve {
-            agent_legacy::fresh_account(app, &p.owner, &review.terms.owner_epoch, form.password, form.factor).await?;
+            auth.verify(app, &p.owner, &review.terms.owner_epoch, review.terms.digest()?).await?;
             if !matches!(observe(app, &p.agent, &p.owner).await.status, PairStatus::Verified { .. }) {
                 return Err(deny());
             }
@@ -315,11 +333,22 @@ impl Controller {
     }
 }
 
+/// The trusted account router supplies a per-request verifier, never a client
+/// flag. Require fresh authentication for this owner, epoch and exact request.
+/// No production method is selected until the account adapter is wired.
+pub trait OwnerAuthentication {
+    fn verify(
+        &self,
+        app: &App,
+        owner: &str,
+        epoch: &str,
+        request: [u8; 32],
+    ) -> impl std::future::Future<Output = XResult<()>> + Send;
+}
+
 pub struct Decision<'a> {
     pub csrf: &'a str,
     pub approve: bool,
-    pub password: &'a str,
-    pub factor: Option<&'a str>,
 }
 fn render(t: &Terms, csrf: &str) -> String {
     format!(
@@ -328,8 +357,7 @@ fn render(t: &Terms, csrf: &str) -> String {
 <p>Access lasts up to 90 days and expires after 30 idle days. You can revoke it sooner.</p>
 <details class="raw"><summary>Check app and host</summary><p>Client: {}</p><p>Service: {}</p><p>Return address: {}</p><p>Host key SHA-256: <code>{}</code></p></details>
 <form method="post"><input type="hidden" name="csrf" value="{csrf}">
-<label>Sign in again with your password<input required type="password" name="password" autocomplete="current-password"></label>
-<label>Second factor if enabled<input name="factor" autocomplete="one-time-code"></label>
+<p>Sign in again to confirm this request.</p>
 <button type="submit" class="primary" name="decision" value="approve">Approve Chat access</button></form>
 <form method="post"><input type="hidden" name="csrf" value="{csrf}"><button name="decision" value="deny">Deny request</button></form>"#,
         html_escape(&t.pilot.owner),
@@ -347,6 +375,13 @@ mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    struct TestAuth(&'static str);
+    impl OwnerAuthentication for TestAuth {
+        async fn verify(&self, app: &App, owner: &str, epoch: &str, _: [u8; 32]) -> XResult<()> {
+            agent_legacy::fresh_account(app, owner, epoch, self.0, None).await
+        }
+    }
 
     #[tokio::test]
     async fn signed_phone_review_denies_cross_site_wrong_owner_and_replay() {
@@ -437,25 +472,30 @@ mod tests {
         let html = String::from_utf8(axum::body::to_bytes(page.into_body(), 32768).await.unwrap().to_vec()).unwrap();
         assert!(html.contains("current and future rooms"));
         let csrf = html.split("name=\"csrf\" value=\"").nth(1).unwrap().split('"').next().unwrap();
-        let deny_form = || Decision { csrf, approve: false, password: "", factor: None };
+        let deny_form = || Decision { csrf, approve: false };
         let mut foreign = headers.clone();
         foreign.insert(header::ORIGIN, "https://other.example".parse().unwrap());
-        assert!(c.decide(app, &owner, &foreign, deny_form()).await.is_err());
-        assert!(c.decide(app, &owner, &headers, Decision { csrf: "invalid", ..deny_form() }).await.is_err());
+        assert!(c.decide(app, &owner, &foreign, deny_form(), &TestAuth("")).await.is_err());
+        assert!(c
+            .decide(app, &owner, &headers, Decision { csrf: "invalid", ..deny_form() }, &TestAuth(""))
+            .await
+            .is_err());
         crate::ratelimit::test_request(async {
             for password in ["wrong", "test-only"] {
                 assert!(c
-                    .decide(app, &owner, &headers, Decision { approve: true, password, ..deny_form() })
+                    .decide(app, &owner, &headers, Decision { approve: true, ..deny_form() }, &TestAuth(password))
                     .await
                     .is_err());
             }
         })
         .await;
-        let (a, b) =
-            tokio::join!(c.decide(app, &owner, &headers, deny_form()), c.decide(app, &owner, &headers, deny_form()));
+        let (a, b) = tokio::join!(
+            c.decide(app, &owner, &headers, deny_form(), &TestAuth("")),
+            c.decide(app, &owner, &headers, deny_form(), &TestAuth(""))
+        );
         assert_ne!(a.is_ok(), b.is_ok());
         assert!(c.page(app, &owner, &headers).await.is_err());
-        assert!(c.decide(app, &owner, &headers, deny_form()).await.is_err());
+        assert!(c.decide(app, &owner, &headers, deny_form(), &TestAuth("")).await.is_err());
         assert!(app
             .get_private(&pilot.agent, "agent-access/v1/host-request")
             .await

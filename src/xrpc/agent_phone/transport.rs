@@ -122,3 +122,6 @@ async fn prove(
     c.verify_bound(&app, Some(expected), &signature).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(unix)]
+mod ingress;

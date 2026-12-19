@@ -22,7 +22,18 @@ export function boundedFetch(base, did, send = fetch) {
     const plc = url.origin === 'https://plc.directory' && request.method === 'GET' &&
       decodeURIComponent(url.pathname) === '/' + did && !request.headers.has('authorization')
     if (url.origin !== base && !plc) throw new Error('Unexpected OAuth destination')
-    const response = await send(request)
+    let response
+    try {
+      response = await send(request)
+    } catch (error) {
+      // Only a public profile GET before response headers. Never classify
+      // token exchanges, certificate failures or partial denial bodies here.
+      if (url.origin === base && request.method === 'GET' &&
+          url.pathname === '/xrpc/com.atproto.repo.getRecord' && !request.headers.has('authorization') &&
+          error instanceof TypeError && ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'].includes(error.cause?.code))
+        throw new TemporaryProfileFailure('Profile unavailable')
+      throw error
+    }
     if (!response.body) return response
     // Error pages can exceed the record limit. Only the status is useful here.
     if (url.origin === base && transient(response.status) &&
@@ -69,14 +80,15 @@ export async function verify(session, base, did, publicFetch = fetch) {
     if (tools.length !== 1 || tools[0].name !== 'get_record' || nextCursor) throw new Error('Unexpected tool surface')
     const args = { collection: 'app.bsky.actor.profile', rkey: 'self' }
     const result = await client.callTool({ name: 'get_record', arguments: args })
+    if (result.isError || result.structuredContent?.uri !== `at://${did}/app.bsky.actor.profile/self` ||
+        !result.structuredContent.cid || !result.structuredContent.value) throw new Error('Profile mismatch')
     const url = new URL('/xrpc/com.atproto.repo.getRecord', base)
     url.search = new URLSearchParams({ repo: did, ...args })
     const response = await publicFetch(url, { redirect: 'error' })
     if (transient(response.status)) throw new TemporaryProfileFailure('Profile unavailable')
     if (!response.ok) throw new Error('Profile unavailable')
     const { uri, cid, value } = await response.json()
-    if (result.isError || !cid || uri !== `at://${did}/app.bsky.actor.profile/self` ||
-        result.structuredContent?.uri !== uri || result.structuredContent.cid !== cid ||
+    if (result.structuredContent.uri !== uri || result.structuredContent.cid !== cid ||
         !value || !isDeepStrictEqual(result.structuredContent.value, value))
       throw new Error('Profile mismatch')
     return result.structuredContent

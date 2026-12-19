@@ -144,6 +144,8 @@ A separately registered confidential broker needs its own consent, durable
 encrypted storage and revocation handling before it can offer longer sessions.
 
 If MCP or the public profile comparison returns HTTP 429 or 5xx, the running
-bridge preserves the session for a later call. It does not retry automatically
+bridge preserves the session for a later call. This also covers temporary DNS
+failures, socket disconnects and connection timeouts before the public profile
+GET receives headers. It does not retry automatically
 or return a cached profile. The next call verifies the grant and record again.
 Authorization failures and mismatched records still end the session.

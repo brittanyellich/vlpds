@@ -2198,8 +2198,11 @@ async fn rotate_refresh(
             let next_st = RefreshState { exp: now + REFRESH_TTL, created_at: now, next_id: None, ip, ..st.clone() };
             ops.push(Op::put(&next_name, Some(Bytes::from(to_json_bytes(&next_st)))));
         }
+        // A stop can win before session cleanup runs. Guard both the first
+        // rotation and grace-period reuse in the same write as the session.
+        let barrier = crate::agent_session_fence::login_guard(app, did).await?;
         super::cas::pause_point("legacy_refresh", did).await;
-        let conds = vec![Cond::eq(&name, raw), Cond::eq(&next_name, next_raw)];
+        let conds = vec![Cond::eq(&name, raw), Cond::eq(&next_name, next_raw), barrier];
         if app.private_cas(did, conds, ops).await?.applied {
             return Ok((st, next));
         }

@@ -105,3 +105,18 @@ The owner starts a five-minute challenge. Only the authenticated controller sele
 The private store checks conditions for one routing DID per write. Enrollment can condition on the agent credential epoch, host proof slot, absent receipt and absent barrier together. It cannot atomically check the owner's epoch in that write. The owner can sign out after the final read and before commit. Recheck the owner epoch immediately before committing. Treat enrollment as evidence only. Require fresh owner authentication, current ownership, a live barrier and a new host challenge before app access. Never use an enrollment receipt as a grant.
 
 Before routing, run a positive two-account test against the signed pair. Compare session, consent and grant records before and after enrollment and assert that none were issued. Check that an invalid host signature, a replay, a switched account and a stale credential epoch each fail without issuing access. Repeat with a restart between challenge and signature verification.
+
+### Legacy access tokens after emergency stop
+
+The stop barrier blocks new legacy sessions and refresh rotation, including
+rotation already in flight when the stop commits. Existing access JWTs use
+the separate revoke-all cutoff. Successful cleanup invalidates the local
+revocation cache on change. Other nodes normally reload within 10 seconds.
+A missed local invalidation can take 60 seconds. During an owner outage a
+verifier can use a cached view up to 300 seconds old, then fails closed.
+
+If the revoke-all write fails, the barrier alone does not invalidate a
+previously issued bearer JWT. It can remain usable for the rest of its
+two-hour lifetime, including the expiry second. Retry emergency stop to
+finish cleanup. These bounds apply to legacy PDS tokens, independently of
+the shorter Chat authority lease.

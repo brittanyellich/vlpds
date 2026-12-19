@@ -253,10 +253,11 @@ pub enum SessionGuard {
 /// Ok(false): revoked or rotated meanwhile, nothing written.
 pub async fn put_session_if(app: &App, s: &Session, guard: SessionGuard) -> Result<bool, OAuthError> {
     let name = session_key(&s.id);
-    let conds = match guard {
+    let mut conds = match guard {
         SessionGuard::Row(b) => vec![Cond::eq(&name, Some(b))],
         SessionGuard::New { auth_epoch } => vec![Cond::eq(&name, None), crate::xrpc::auth_epoch_cond(&auth_epoch)],
     };
+    conds.push(crate::agent_session_fence::login_guard(app, &s.did).await?);
     put_if(app, &s.did, &name, Some(s), conds).await
 }
 

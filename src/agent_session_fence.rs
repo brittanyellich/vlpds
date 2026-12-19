@@ -33,11 +33,27 @@ fn encode(row: &Row) -> XResult<Bytes> {
 
 async fn read(app: &App, agent: &str) -> XResult<(Bytes, Row)> {
     let raw = app.get_private(agent, KEY).await?.ok_or_else(denied)?;
-    let row: Row = serde_json::from_slice(&raw).map_err(|_| denied())?;
+    let row = decode(agent, &raw)?;
+    Ok((raw, row))
+}
+fn decode(agent: &str, raw: &[u8]) -> XResult<Row> {
+    let row: Row = serde_json::from_slice(raw).map_err(|_| denied())?;
     if row.agent != agent || !vlatproto::syntax::valid_did(&row.owner) || row.owner == agent {
         return Err(denied());
     }
-    Ok((raw, row))
+    Ok(row)
+}
+
+/// Serialize session creation with enrollment and emergency stop. Keep this
+/// check even if an operator later removes the pilot configuration.
+pub(crate) async fn login_guard(app: &App, did: &str) -> XResult<Cond> {
+    let raw = app.get_private(did, KEY).await?;
+    if let Some(bytes) = &raw {
+        if decode(did, bytes)?.stopped {
+            return Err(denied());
+        }
+    }
+    Ok(Cond::eq(KEY, raw))
 }
 
 /// Trusted provisioning only. Existing barriers, including stops, are immutable here.
@@ -70,8 +86,12 @@ pub async fn stop(app: &App, credentials: &Credentials, agent: &str) -> XResult<
         row.stopped = true;
         let event = format!("agent-access/v1/stops/{:032x}", rand::random::<u128>());
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| denied())?.as_secs();
-        let audit = serde_json::json!({"owner":did,"agent":agent,"at":at,"action":"stop"});
-        let changes = vec![Op::put(KEY, Some(encode(&row)?)), Op::put(event, Some(Bytes::from(audit.to_string())))];
+        let audit =
+            crate::xrpc::agent_history::Stop { owner: did.clone(), agent: agent.into(), at, action: "stop".into() };
+        let changes = vec![
+            Op::put(KEY, Some(encode(&row)?)),
+            Op::put(event, Some(Bytes::from(serde_json::to_vec(&audit).map_err(XrpcError::from_err)?))),
+        ];
         if app.private_cas(agent, vec![Cond::eq(KEY, Some(prior))], changes).await?.applied {
             return Ok(());
         }
@@ -133,6 +153,15 @@ pub async fn check(app: &App, agent: &str, family: u128) -> XResult<()> {
 mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
+
+    #[test]
+    fn invalid_owner_is_not_an_enrollment() {
+        let agent = "did:web:agent.example";
+        for owner in [agent, "invalid"] {
+            let row = Row { agent: agent.into(), owner: owner.into(), incarnation: [1; 32], stopped: false };
+            assert!(decode(agent, &encode(&row).map_err(|e| e.message).unwrap()).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn stop_between_begin_and_issue_is_final_and_idempotent() {

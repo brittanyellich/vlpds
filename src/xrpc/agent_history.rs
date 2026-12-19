@@ -1,31 +1,34 @@
-//! Local partition maintenance for private stop audit rows. No route or timer.
-//! Only the audit namespace is scanned. Never delete a barrier, family marker
+//! Bounded local maintenance for audit rows and expired Chat material.
+//! Scan only explicitly selected namespaces. Never delete a barrier, family marker
 //! or tombstone, even if the associated event has aged out.
 use super::{
     cas::{Cond, Op},
     App, XResult,
 };
+use crate::agent_app_receipts::purge_due;
 use crate::state;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vlatproto::xrpc::XrpcError;
 
 const PREFIX: &str = "agent-access/v1/stops/";
 const PAGE: usize = 64;
+#[cfg(test)]
 const WINDOW: u64 = 90 * 86400;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Stop {
-    owner: String,
-    agent: String,
-    at: u64,
-    action: String,
+pub(crate) struct Stop {
+    pub(crate) owner: String,
+    pub(crate) agent: String,
+    pub(crate) at: u64,
+    pub(crate) action: String,
 }
 
 /// Opaque in-process continuation. Start over after restart or partition move.
 pub struct Cursor {
     agent: String,
     after: Vec<u8>,
+    kind: History,
 }
 
 pub struct Batch {
@@ -37,14 +40,92 @@ pub struct Batch {
 /// Use the partition owner's trusted clock. Restart at the beginning on
 /// subsequent sweeps: concurrent inserts behind the cursor wait one sweep.
 pub async fn purge_stops(app: &App, agent: &str, now: u64, cursor: Option<Cursor>) -> XResult<Batch> {
+    purge(app, agent, now, History::Stops, cursor).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum History {
+    Stops,
+    Receipts,
+    Spent,
+    Grants,
+    Proofs,
+}
+
+impl History {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Stops => PREFIX,
+            Self::Receipts => super::agent_phone::controls::EVENTS,
+            Self::Spent => "agent-access/v1/spent/",
+            Self::Grants => "agent-access/v1/chat/",
+            Self::Proofs => "agent-access/v1/used/",
+        }
+    }
+
+    fn due(self, did: &str, key: &str, value: &[u8], now: u64) -> Option<bool> {
+        let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+        match self {
+            Self::Stops if hex(key, 32) && value.len() <= 4096 => {
+                let event: Stop = serde_json::from_slice(value).ok()?;
+                (event.agent == did
+                    && event.action == "stop"
+                    && vlatproto::syntax::valid_did(&event.owner)
+                    && event.owner != did)
+                    .then(|| purge_due(event.at, now))
+            }
+            Self::Receipts if value.len() <= 4096 => {
+                let row: super::agent_phone::controls::Event = serde_json::from_slice(value).ok()?;
+                let (ts, id) = key.split_once('-')?;
+                (row.agent == did && ts == format!("{:016x}", !row.at) && hex(id, 32)).then(|| purge_due(row.at, now))
+            }
+            Self::Spent if value.len() <= 32 => {
+                let (family, hash) = key.split_once('/')?;
+                if !hex(family, 32)
+                    || hash.len() != 43
+                    || !hash.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    return None;
+                }
+                Some(purge_due(serde_json::from_slice(value).ok()?, now))
+            }
+            Self::Grants if hex(key, 32) => super::agent_phone::expired_grant(did, value, now),
+            Self::Proofs if hex(key, 64) && value.len() <= 64 => {
+                let expires = serde_json::from_slice::<u64>(value).ok().or_else(|| {
+                    let (state, expiry) = serde_json::from_slice::<(String, u64)>(value).ok()?;
+                    (state == "completed").then_some(expiry)
+                })?;
+                Some(now >= expires)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub async fn purge(app: &App, agent: &str, now: u64, kind: History, cursor: Option<Cursor>) -> XResult<Batch> {
+    let partition_did = if kind == History::Proofs {
+        let pilot = app
+            .config
+            .legacy_pilot
+            .as_ref()
+            .filter(|p| p.agent == agent && p.owner != agent)
+            .ok_or_else(|| XrpcError::bad("InvalidAgent", "Missing proof partition"))?;
+        pilot.owner.as_str()
+    } else {
+        agent
+    };
+    scan_partition(app, partition_did, now, kind, cursor).await
+}
+
+async fn scan_partition(app: &App, agent: &str, now: u64, kind: History, cursor: Option<Cursor>) -> XResult<Batch> {
     if !vlatproto::syntax::valid_did(agent) {
         return Err(XrpcError::bad("InvalidAgent", "Expected an account DID"));
     }
     let partition = app.partition(agent)?;
-    let prefix = state::private_key(agent, PREFIX);
+    let prefix = state::private_key(agent, kind.prefix());
     let hi = vlsync_store::keys::prefix_end(&prefix);
     let lo = match cursor {
-        Some(c) if c.agent == agent => c.after,
+        Some(c) if c.agent == agent && c.kind == kind => c.after,
         Some(_) => return Err(XrpcError::bad("InvalidCursor", "Wrong audit partition")),
         None => prefix.clone(),
     };
@@ -55,29 +136,21 @@ pub async fn purge_stops(app: &App, agent: &str, now: u64, cursor: Option<Cursor
         if index + 1 == PAGE {
             let mut after = kv.key.to_vec();
             after.push(0);
-            batch.next = Some(Cursor { agent: agent.into(), after });
+            batch.next = Some(Cursor { agent: agent.into(), after, kind });
         }
-        let suffix = &kv.key[prefix.len()..];
-        if suffix.len() != 32 || !suffix.iter().all(u8::is_ascii_hexdigit) || kv.value.len() > 4096 {
-            batch.skipped_invalid += 1;
-            continue;
-        }
-        let Ok(event) = serde_json::from_slice::<Stop>(&kv.value) else {
+        let Ok(suffix) = std::str::from_utf8(&kv.key[prefix.len()..]) else {
             batch.skipped_invalid += 1;
             continue;
         };
-        if event.agent != agent
-            || event.action != "stop"
-            || !vlatproto::syntax::valid_did(&event.owner)
-            || event.owner == agent
-        {
-            batch.skipped_invalid += 1;
-            continue;
+        match kind.due(agent, suffix, &kv.value, now) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => {
+                batch.skipped_invalid += 1;
+                continue;
+            }
         }
-        if now.checked_sub(event.at).is_none_or(|age| age < WINDOW) {
-            continue;
-        }
-        let name = format!("{PREFIX}{}", String::from_utf8_lossy(suffix));
+        let name = format!("{}{suffix}", kind.prefix());
         let expected = Cond::eq(&name, Some(kv.value));
         if app.private_cas(agent, vec![expected], vec![Op::put(name, None)]).await?.applied {
             batch.removed += 1;
@@ -91,6 +164,44 @@ mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
     use bytes::Bytes;
+
+    #[test]
+    fn spent_and_used_expire_only_at_their_own_boundary() {
+        let digest = crate::oauth::store::hash_secret("fixture");
+        let key = format!("{:032x}/{digest}", 1);
+        assert_eq!(History::Spent.due("a", &key, b"42", 41 + WINDOW), Some(false));
+        assert_eq!(History::Spent.due("a", &key, b"42", 42 + WINDOW), Some(true));
+        assert_eq!(History::Spent.due("a", "barrier", b"42", 42 + WINDOW), None);
+        let name = "a".repeat(64);
+        assert_eq!(History::Proofs.due("a", &name, b"42", 41), Some(false));
+        assert_eq!(History::Proofs.due("a", &name, br#"["completed",42]"#, 42), Some(true));
+    }
+
+    #[tokio::test]
+    async fn proofs_are_in_the_owner_partition() -> Result<(), String> {
+        let owner = "did:web:principal.example";
+        let agent = "did:web:agent.example";
+        let s = TestServer::spawn_lone(|c| {
+            c.shards = 1;
+            c.workers = 1;
+            c.legacy_pilot = Some(super::super::agent_legacy::Pilot {
+                owner: owner.into(),
+                agent: agent.into(),
+                host_spki_sha256: [1; 32],
+            });
+        })
+        .await;
+        let key = format!("{}{}", History::Proofs.prefix(), "a".repeat(64));
+        let err = |e: XrpcError| e.message;
+        for did in [agent, owner] {
+            s.app.private_cas(did, vec![], vec![Op::put(&key, Some(Bytes::from_static(b"42")))]).await.map_err(err)?;
+        }
+        assert_eq!(purge(&s.app, agent, 42, History::Proofs, None).await.map_err(err)?.removed, 1);
+        assert!(s.app.get_private(owner, &key).await.map_err(err)?.is_none());
+        assert!(s.app.get_private(agent, &key).await.map_err(err)?.is_some());
+        crate::server::shutdown(&s.app).await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn bounded_retryable_and_isolated() {

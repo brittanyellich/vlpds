@@ -7,7 +7,7 @@ use serde::Serialize;
 
 const RETENTION: u64 = 90 * 24 * 60 * 60;
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Outcome {
     Requested,
@@ -80,6 +80,11 @@ mod tests {
             Credentials::Admin { operator: None },
             Credentials::Takendown { did: did.clone() },
             Credentials::UserServiceAuth { did: did.clone() },
+            Credentials::OAuth {
+                did: did.clone(),
+                client_id: "https://chat.example".into(),
+                scopes: crate::oauth::ScopeSet::new("atproto"),
+            },
             Credentials::AppPassword { did, privileged: true, scopes: None },
         ] {
             assert!(agent_receipt(&credentials, &event(), 100).is_none());

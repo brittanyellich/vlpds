@@ -247,7 +247,11 @@ impl Controller {
         Ok(oauth::html(
             app,
             StatusCode::OK,
-            crate::oauth::ui::page(&oauth::brand(app), "Review Chat access", &render(&review.terms, &csrf)),
+            crate::oauth::ui::page(
+                &oauth::brand(app),
+                "Review Chat access",
+                &render(&review.terms, &csrf, review.terms.digest()?),
+            ),
             &[],
             None,
         ))
@@ -337,7 +341,7 @@ impl Controller {
 
 /// The trusted account router supplies a per-request verifier, never a client
 /// flag. Require fresh authentication for this owner, epoch and exact request.
-/// No production method is selected until the account adapter is wired.
+/// Password verification is selected by the account adapter, never by a form field.
 pub trait OwnerAuthentication {
     fn verify(
         &self,
@@ -352,14 +356,44 @@ pub struct Decision<'a> {
     pub csrf: &'a str,
     pub approve: bool,
 }
-fn render(t: &Terms, csrf: &str) -> String {
+/// Construct for one form submission only. No Debug, serialization or storage.
+pub struct PasswordApproval<'a> {
+    pub digest: &'a str,
+    pub password: &'a str,
+    pub factor: Option<&'a str>,
+}
+
+impl OwnerAuthentication for PasswordApproval<'_> {
+    async fn verify(&self, app: &App, owner: &str, epoch: &str, request: [u8; 32]) -> XResult<()> {
+        if self.digest != hex::encode(request) || self.password.is_empty() {
+            return Err(deny());
+        }
+        // A bypassed router must not turn the review into a password oracle.
+        let limit = &crate::ratelimit::SIGN_IN_ACCOUNT;
+        let policy = app.ratelimit.policy();
+        let spec = policy.builtin(limit);
+        if !app.ratelimit.enabled_by_flag
+            || !policy.enabled
+            || !spec.enabled
+            || policy.limit_for_key(spec, owner).is_none()
+        {
+            return Err(deny());
+        }
+        app.ratelimit.consume_unbypassable(&[limit], owner, "agent:chat-approval", false)?;
+        agent_legacy::fresh_account(app, owner, epoch, self.password, self.factor.filter(|s| !s.is_empty())).await
+    }
+}
+
+fn render(t: &Terms, csrf: &str, digest: [u8; 32]) -> String {
     format!(
         r#"<p>Signed in as <strong>{}</strong></p><h1>Allow Chat access?</h1>
 <p><strong>{}</strong> can list, read and send messages in all current and future rooms it belongs to. It cannot join or administer rooms.</p>
 <p>Access lasts up to 90 days and expires after 30 idle days. You can revoke it sooner.</p>
 <details class="raw"><summary>Check app and host</summary><p>Client: {}</p><p>Service: {}</p><p>Return address: {}</p><p>Host key SHA-256: <code>{}</code></p></details>
 <form method="post"><input type="hidden" name="csrf" value="{csrf}">
-<p>Sign in again to confirm this request.</p>
+<input type="hidden" name="digest" value="{}">
+<label>Confirm your account password <input type="password" name="password" autocomplete="current-password" required></label>
+<label>Email code if required <input name="factor" autocomplete="one-time-code"></label>
 <button type="submit" class="primary" name="decision" value="approve">Approve Chat access</button></form>
 <form method="post"><input type="hidden" name="csrf" value="{csrf}"><button name="decision" value="deny">Deny request</button></form>"#,
         html_escape(&t.pilot.owner),
@@ -368,6 +402,7 @@ fn render(t: &Terms, csrf: &str) -> String {
         html_escape(&t.resource),
         html_escape(&t.redirect),
         hex::encode(t.pilot.host_spki_sha256),
+        hex::encode(digest),
         csrf = html_escape(csrf)
     )
 }
@@ -416,13 +451,6 @@ mod tests {
     use crate::agent_mounted_fixture::common::TestServer;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    struct TestAuth(&'static str);
-    impl OwnerAuthentication for TestAuth {
-        async fn verify(&self, app: &App, owner: &str, epoch: &str, _: [u8; 32]) -> XResult<()> {
-            agent_legacy::fresh_account(app, owner, epoch, self.0, None).await
-        }
-    }
-
     #[tokio::test]
     async fn signed_phone_review_denies_cross_site_wrong_owner_and_replay() {
         let host = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
@@ -437,6 +465,7 @@ mod tests {
             host_spki_sha256: pin,
         };
         let s = TestServer::spawn_lone(|c| {
+            c.rate_limits_enabled = true;
             c.legacy_pilot = Some(pilot.clone());
             c.shards = 1;
             c.workers = 1;
@@ -512,30 +541,39 @@ mod tests {
         let html = String::from_utf8(axum::body::to_bytes(page.into_body(), 32768).await.unwrap().to_vec()).unwrap();
         assert!(html.contains("current and future rooms"));
         let csrf = html.split("name=\"csrf\" value=\"").nth(1).unwrap().split('"').next().unwrap();
+        let digest = html.split("name=\"digest\" value=\"").nth(1).unwrap().split('"').next().unwrap();
+        let auth = |password| PasswordApproval { digest, password, factor: None };
+        let expected: [u8; 32] = hex::decode(digest).unwrap().try_into().unwrap();
+        let epoch = server::auth_epoch(app, &pilot.owner).await.map_err(|e| e.message).unwrap();
+        crate::ratelimit::test_request(async {
+            let good = auth("test-only");
+            assert!(good.verify(app, &pilot.owner, &epoch, [0; 32]).await.is_err());
+            assert!(good.verify(app, &pilot.owner, &epoch, expected).await.is_ok());
+            assert!(auth("wrong").verify(app, &pilot.owner, &epoch, expected).await.is_err());
+        })
+        .await;
         let deny_form = || Decision { csrf, approve: false };
         let mut foreign = headers.clone();
         foreign.insert(header::ORIGIN, "https://other.example".parse().unwrap());
-        assert!(c.decide(app, &owner, &foreign, deny_form(), &TestAuth("")).await.is_err());
-        assert!(c
-            .decide(app, &owner, &headers, Decision { csrf: "invalid", ..deny_form() }, &TestAuth(""))
-            .await
-            .is_err());
+        assert!(c.decide(app, &owner, &foreign, deny_form(), &auth("")).await.is_err());
+        assert!(c.decide(app, &owner, &headers, Decision { csrf: "invalid", ..deny_form() }, &auth("")).await.is_err());
         crate::ratelimit::test_request(async {
             for password in ["wrong", "test-only"] {
                 assert!(c
-                    .decide(app, &owner, &headers, Decision { approve: true, ..deny_form() }, &TestAuth(password))
+                    .decide(app, &owner, &headers, Decision { approve: true, ..deny_form() }, &auth(password))
                     .await
                     .is_err());
             }
         })
         .await;
+        let deny_auth = auth("");
         let (a, b) = tokio::join!(
-            c.decide(app, &owner, &headers, deny_form(), &TestAuth("")),
-            c.decide(app, &owner, &headers, deny_form(), &TestAuth(""))
+            c.decide(app, &owner, &headers, deny_form(), &deny_auth),
+            c.decide(app, &owner, &headers, deny_form(), &deny_auth)
         );
         assert_ne!(a.is_ok(), b.is_ok());
         assert!(c.page(app, &owner, &headers).await.is_err());
-        assert!(c.decide(app, &owner, &headers, deny_form(), &TestAuth("")).await.is_err());
+        assert!(c.decide(app, &owner, &headers, deny_form(), &auth("")).await.is_err());
         assert!(app
             .get_private(&pilot.agent, "agent-access/v1/host-request")
             .await
@@ -577,6 +615,18 @@ mod tests {
         assert!(crate::agent_session_fence::login_guard(app, &pilot.agent).await.is_err());
         crate::agent_session_fence::stop(app, &owner, &pilot.agent).await.map_err(|e| e.message).unwrap();
         assert!(c.page(app, &owner, &headers).await.is_err());
+        for _ in 0..100 {
+            let _ = app.ratelimit.consume_unbypassable(
+                &[&crate::ratelimit::SIGN_IN_ACCOUNT],
+                &pilot.owner,
+                "agent:chat-approval",
+                false,
+            );
+        }
+        let error = crate::ratelimit::test_request(auth("test-only").verify(app, &pilot.owner, &epoch, expected))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
         crate::server::shutdown(app).await;
     }
 }

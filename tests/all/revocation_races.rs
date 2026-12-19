@@ -277,3 +277,24 @@ async fn totp_codes_and_failures_are_counted_once_across_nodes() {
     assert!(st.locked_until > vlpds::totp::now_secs(), "five wrong codes lock the factor");
     r.err(429, "RateLimitExceeded");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_stop_blocks_legacy_refresh_without_session_cleanup() {
+    use vlpds::{agent_session_fence, xrpc::authn::Credentials};
+    let (a, b) = cluster("rr-agent-stop").await;
+    let acct = a.create_account("stopagent").await;
+    let did = a.create_account("stopowner").await.did;
+    agent_session_fence::initialize(&a.app, &did, &acct.did).await.map_err(|e| e.message).unwrap();
+    let owner = Credentials::Session { did };
+    let mut gate = Gate::new(&acct.did, "legacy_refresh");
+    let auth = acct.refresh_auth();
+    let (response, ()) = tokio::join!(b.xrpc.post_empty("com.atproto.server.refreshSession", &auth), async {
+        gate.reached().await;
+        // Deliberately leave the refresh row in place.
+        agent_session_fence::stop(&a.app, &owner, &acct.did).await.map_err(|e| e.message).unwrap();
+        gate.release();
+    });
+    response.err_status(401);
+    b.xrpc.post_empty("com.atproto.server.refreshSession", &auth).await.err_status(401);
+    assert_eq!(legacy_sessions(&a, &acct.did).await, 1);
+}

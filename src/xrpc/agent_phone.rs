@@ -63,7 +63,8 @@ impl Terms {
 struct Review {
     terms: Terms,
     ready: bool,
-    decision: Option<bool>,
+    // Never authority by itself. Issuance also needs the matching device seal.
+    proposed: Option<bool>,
 }
 
 /// Server configuration only. The client, resource and redirect are exact
@@ -179,7 +180,7 @@ impl Controller {
         guards.push(Cond::eq(SLOT, prior));
         guards.push(server::auth_epoch_cond(&terms.agent_epoch));
         let digest = terms.digest()?;
-        let review = Review { terms, ready: false, decision: None };
+        let review = Review { terms, ready: false, proposed: None };
         let ops = vec![Op::put(SLOT, Some(encode(&review)?))];
         self.host.start_guarded(app, owner, Purpose::ChatParticipant, digest, guards, ops).await
     }
@@ -196,7 +197,7 @@ impl Controller {
             || t.redirect != self.redirect
             || t.resource != self.resource
             || t.policy != POLICY
-            || review.decision.is_some()
+            || review.proposed.is_some()
         {
             return Err(deny());
         }
@@ -258,7 +259,7 @@ impl Controller {
             }
             self.consume_owner(app, &review.terms).await?;
         }
-        review.decision = Some(form.approve);
+        review.proposed = Some(form.approve);
         self.finish(app, owner, headers, review, raw, guards).await
     }
 
@@ -272,10 +273,32 @@ impl Controller {
         guards: Vec<Cond>,
     ) -> XResult<()> {
         let host = self.host.consume_chat(app, review.terms.digest()?).await?;
-        // Device sign-out removes membership without changing the account epoch.
-        // Revalidate after the owner CAS. Device and agent stores are independent.
+        let id = oauth::device_cookie_id(headers).ok_or_else(deny)?;
+        let (device, snapshot) = store::get_device_raw(app, &id).await.map_err(|_| deny())?.ok_or_else(deny)?;
+        if device.id != id
+            || !oauth::device_accounts(app, &device).await.iter().any(|(did, _)| did == &self.pilot.owner)
+        {
+            return Err(deny());
+        }
         self.browser(app, owner, headers, &review).await?;
-        self.store(app, guards, raw, &review, host).await
+        self.store(app, guards, raw, &review, host).await?;
+        if review.proposed == Some(true) {
+            Self::seal(app, &id, snapshot, &review).await?;
+        }
+        Ok(())
+    }
+
+    // Only this device-partition CAS commits approval, serialized against
+    // account sign-out. An interrupted or losing proposal cannot issue.
+    // Pickup must present the device-bound receipt and recheck both epochs
+    // and the stop barrier. A single seal per device bounds pending state.
+    async fn seal(app: &App, id: &str, snapshot: Bytes, review: &Review) -> XResult<()> {
+        let guards = vec![Cond::eq("oauth/dev", Some(snapshot))];
+        let ops = vec![Op::put("agent-access/v1/chat-seal", Some(encode(review)?))];
+        if !review.terms.current() || !app.private_cas(&format!("oauth:dev:{id}"), guards, ops).await?.applied {
+            return Err(deny());
+        }
+        Ok(())
     }
 }
 
@@ -432,15 +455,17 @@ mod tests {
         let (mut next, raw, guards) = c.load(app).await.map_err(|e| e.message).unwrap();
         c.consume_owner(app, &next.terms).await.map_err(|e| e.message).unwrap();
         assert!(c.consume_owner(app, &next.terms).await.is_err());
-        next.decision = Some(true);
+        next.proposed = Some(true);
+        let (_, snapshot) = store::get_device_raw(app, &device.id).await.unwrap().unwrap();
         let mut signed_out = device.clone();
         signed_out.accounts.clear();
         assert!(store::put_device(app, &signed_out).await.is_ok());
+        assert!(Controller::seal(app, &device.id, snapshot, &next).await.is_err());
         assert!(c.finish(app, &owner, &headers, next, raw.clone(), guards).await.is_err());
         assert!(store::put_device(app, &device).await.is_ok());
         let (mut next, raw, guards) = c.load(app).await.map_err(|e| e.message).unwrap();
         app.private_cas(&pilot.owner, vec![], vec![server::new_auth_epoch_op()]).await.map_err(|e| e.message).unwrap();
-        next.decision = Some(true);
+        next.proposed = Some(true);
         assert!(c.finish(app, &owner, &headers, next, raw.clone(), guards).await.is_err());
         assert_eq!(app.get_private(&pilot.agent, SLOT).await.map_err(|e| e.message).unwrap(), Some(raw));
         crate::agent_session_fence::stop(app, &owner, &pilot.agent).await.map_err(|e| e.message).unwrap();

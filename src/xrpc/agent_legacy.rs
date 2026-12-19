@@ -12,6 +12,7 @@ use super::{
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use vlatproto::xrpc::XrpcError;
 
@@ -38,8 +39,22 @@ fn deny() -> XrpcError {
     XrpcError::auth("Legacy enrollment unavailable")
 }
 
-fn pinned<'a>(configured: Option<&'a Pilot>, requested: &Pilot) -> XResult<&'a Pilot> {
-    configured.filter(|p| *p == requested && p.host_spki_sha256 != [0; 32]).ok_or_else(deny)
+/// The transport must authenticate key possession before providing the
+/// peer SPKI. Never obtain it from a request field or forwarded header.
+/// RFC 8410 Ed25519 SubjectPublicKeyInfo has a fixed 12-byte DER prefix.
+const ED25519_PREFIX: &[u8] = &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+
+fn pinned<'a>(configured: Option<&'a Pilot>, requested: &Pilot, authenticated_spki: &[u8]) -> XResult<&'a Pilot> {
+    let approved = configured.ok_or_else(deny)?;
+    if approved != requested
+        || approved.host_spki_sha256 == [0; 32]
+        || authenticated_spki.len() != 44
+        || !authenticated_spki.starts_with(ED25519_PREFIX)
+        || Sha256::digest(authenticated_spki)[..] != approved.host_spki_sha256
+    {
+        return Err(deny());
+    }
+    Ok(approved)
 }
 
 async fn eligible(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<()> {
@@ -61,8 +76,8 @@ async fn eligible(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<()> {
     Ok(())
 }
 
-pub async fn begin(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<Request> {
-    begin_pinned(app, auth, pinned(app.config.legacy_pilot.as_ref(), pilot)?).await
+pub async fn begin(app: &App, auth: &Credentials, pilot: &Pilot, authenticated_spki: &[u8]) -> XResult<Request> {
+    begin_pinned(app, auth, pinned(app.config.legacy_pilot.as_ref(), pilot, authenticated_spki)?).await
 }
 
 async fn begin_pinned(app: &App, auth: &Credentials, pilot: &Pilot) -> XResult<Request> {
@@ -104,11 +119,20 @@ pub async fn enroll(
     app: &App,
     auth: &Credentials,
     pilot: &Pilot,
+    authenticated_spki: &[u8],
     req: Request,
     password: &str,
     factor: Option<&str>,
 ) -> XResult<()> {
-    enroll_pinned(app, auth, pinned(app.config.legacy_pilot.as_ref(), pilot)?, req, password, factor).await
+    enroll_pinned(
+        app,
+        auth,
+        pinned(app.config.legacy_pilot.as_ref(), pilot, authenticated_spki)?,
+        req,
+        password,
+        factor,
+    )
+    .await
 }
 
 async fn enroll_pinned(
@@ -153,39 +177,54 @@ mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
 
+    fn spki() -> Vec<u8> {
+        [ED25519_PREFIX, &[1; 32]].concat()
+    }
+
+    #[test]
+    fn rejects_unpinned_or_malformed_peer_even_with_matching_request() {
+        let pilot = configured();
+        let mut other = spki();
+        other[43] ^= 1;
+        assert!(pinned(Some(&pilot), &pilot, &other).is_err());
+        assert!(pinned(Some(&pilot), &pilot, &[]).is_err());
+        let malformed = Pilot { host_spki_sha256: Sha256::digest([1; 44]).into(), ..pilot };
+        assert!(pinned(Some(&malformed), &malformed, &[1; 44]).is_err());
+    }
+
     fn configured() -> Pilot {
         Pilot {
             owner: "did:web:owner.example".into(),
             agent: "did:web:agent.example".into(),
-            host_spki_sha256: [1; 32],
+            host_spki_sha256: Sha256::digest(spki()).into(),
         }
     }
 
     #[test]
     fn exact_tuple_required_and_disabled_by_default() {
         let pilot = configured();
-        assert!(pinned(None, &pilot).is_err());
-        assert!(pinned(Some(&pilot), &pilot).is_ok());
+        assert!(pinned(None, &pilot, &spki()).is_err());
+        assert!(pinned(Some(&pilot), &pilot, &spki()).is_ok());
         let zero = Pilot { host_spki_sha256: [0; 32], ..pilot };
-        assert!(pinned(Some(&zero), &zero).is_err());
+        assert!(pinned(Some(&zero), &zero, &spki()).is_err());
     }
 
     #[test]
     fn refuses_owner_mismatch() {
         let requested = Pilot { owner: "did:web:other.example".into(), ..configured() };
-        assert!(pinned(Some(&configured()), &requested).is_err());
+        assert!(pinned(Some(&configured()), &requested, &spki()).is_err());
     }
 
     #[test]
     fn refuses_agent_mismatch() {
         let requested = Pilot { agent: "did:web:other.example".into(), ..configured() };
-        assert!(pinned(Some(&configured()), &requested).is_err());
+        assert!(pinned(Some(&configured()), &requested, &spki()).is_err());
     }
 
     #[test]
     fn refuses_host_mismatch() {
         let requested = Pilot { host_spki_sha256: [2; 32], ..configured() };
-        assert!(pinned(Some(&configured()), &requested).is_err());
+        assert!(pinned(Some(&configured()), &requested, &spki()).is_err());
     }
 
     #[tokio::test]
@@ -202,8 +241,8 @@ mod tests {
             assert!(prove(&s.app, &req, "wrong", None).await.is_err());
             prove(&s.app, &req, &agent.password, None).await.map_err(|e| e.message).unwrap();
             let changed = Pilot { host_spki_sha256: [2; 32], ..pilot.clone() };
-            assert!(begin(&s.app, &auth, &pilot).await.is_err());
-            assert!(enroll(&s.app, &auth, &changed, req, &agent.password, None).await.is_err());
+            assert!(begin(&s.app, &auth, &pilot, &spki()).await.is_err());
+            assert!(enroll(&s.app, &auth, &changed, &spki(), req, &agent.password, None).await.is_err());
             let req = start().await.map_err(|e| e.message).unwrap();
             assert!(enroll_pinned(&s.app, &auth, &pilot, req, &agent.password, None).await.is_err());
             assert!(s.app.get_private(&agent.did, KEY).await.map_err(|e| e.message).unwrap().is_none());

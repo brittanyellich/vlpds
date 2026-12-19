@@ -1109,6 +1109,7 @@ pub(super) async fn create_session_tokens(
     let name = format!("sess/{rid}");
     let mut conds = vec![Cond::eq(&name, None)];
     conds.extend(epoch.map(auth_epoch_cond));
+    conds.push(crate::agent_session_fence::login_guard(app, did).await?);
     let out = app.private_cas(did, conds, vec![Op::put(&name, Some(Bytes::from(to_json_bytes(&st))))]).await?;
     if !out.applied {
         return Err(XrpcError::auth("Credentials were revoked during sign-in"));

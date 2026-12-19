@@ -3,6 +3,8 @@
 //! The browser never selects a subject, scope, host, redirect or client.
 //! Configure a dedicated approval signing key, separate from receipt TLS.
 //! Issuance must recheck the owner epoch because the two DIDs commit independently.
+pub(crate) mod controls;
+pub use controls::Control;
 mod grants;
 use super::{
     agent_binding::{observe, PairStatus},
@@ -522,6 +524,19 @@ mod tests {
         next.proposed = Some(true);
         assert!(c.finish(app, &owner, &headers, next, raw.clone(), guards).await.is_err());
         assert_eq!(app.get_private(&pilot.agent, SLOT).await.map_err(|e| e.message).unwrap(), Some(raw));
+        let mut renewed = device.clone();
+        renewed.accounts[0].auth_epoch = server::auth_epoch(app, &pilot.owner).await.map_err(|e| e.message).unwrap();
+        assert!(store::put_device(app, &renewed).await.is_ok());
+        let csrf = c.control_csrf(app, &owner, &headers, Control::Stop).await.map_err(|e| e.message).unwrap();
+        assert!(c.control(app, &other, &headers, Control::Stop, &csrf).await.is_err());
+        assert!(c.control(app, &owner, &foreign, Control::Stop, &csrf).await.is_err());
+        assert!(c.control(app, &owner, &headers, Control::Disconnect(1), &csrf).await.is_err());
+        assert!(c.receipts(app, &owner).await.is_err());
+        assert!(c.receipts(app, &other).await.is_ok());
+        assert!(c.control(app, &owner, &headers, Control::Stop, &csrf).await.is_ok());
+        assert!(c.control(app, &owner, &headers, Control::Stop, &csrf).await.is_ok());
+        assert!(c.receipts(app, &other).await.is_err());
+        assert!(crate::agent_session_fence::login_guard(app, &pilot.agent).await.is_err());
         crate::agent_session_fence::stop(app, &owner, &pilot.agent).await.map_err(|e| e.message).unwrap();
         assert!(c.page(app, &owner, &headers).await.is_err());
         crate::server::shutdown(app).await;

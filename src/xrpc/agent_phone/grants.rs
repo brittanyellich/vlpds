@@ -1,6 +1,7 @@
 //! Private adapter boundary. Never accept a device cookie from the host.
 //! The trusted callback resolves the device ID and OAuth commitment server-side.
 use super::*;
+use crate::agent_app_receipts::Outcome;
 use crate::agent_session_fence as fence;
 
 const DAY: u64 = 86400;
@@ -18,6 +19,8 @@ pub(super) fn dedicated_key(host: &[u8; 32], receipts: &[u8; 32]) -> XResult<()>
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Family {
+    #[serde(default)]
+    withheld: bool,
     terms: Terms,
     issued: u64,
     active: u64,
@@ -35,6 +38,16 @@ pub struct ChatTokens {
 fn path(id: u128) -> String {
     format!("agent-access/v1/chat/{id:032x}")
 }
+// Covers withheld grants too. Delete only expired payloads, never the
+// independent family barrier or revocation tombstone.
+pub(crate) fn expired_grant(agent: &str, raw: &[u8], now: u64) -> Option<bool> {
+    let row: Family = serde_json::from_slice(raw).ok()?;
+    if row.terms.pilot.agent != agent || row.active < row.issued || row.active > now {
+        return None;
+    }
+    Some(now - row.issued >= MAX || now - row.active >= IDLE || (row.withheld && now - row.active >= 300))
+}
+
 impl Family {
     fn deadline(&self, now: u64) -> XResult<u64> {
         let end = self.issued.checked_add(MAX).ok_or_else(deny)?;
@@ -56,6 +69,31 @@ impl Family {
 }
 
 impl Controller {
+    pub(super) async fn disconnect(&self, app: &App, id: u128) -> XResult<()> {
+        let agent = &self.pilot.agent;
+        let (guard, inc) = review_barrier(app, agent, &self.pilot.owner).await?;
+        let raw = app.get_private(agent, &path(id)).await?.ok_or_else(deny)?;
+        let row: Family = serde_json::from_slice(&raw).map_err(|_| deny())?;
+        if row.terms.pilot != self.pilot
+            || row.terms.incarnation != inc
+            || row.terms.client != self.client
+            || row.terms.resource != self.resource
+        {
+            return Err(deny());
+        }
+        let marker = fence::key(id);
+        let prior = app.get_private(agent, &marker).await?.ok_or_else(deny)?;
+        if prior.is_empty() {
+            return Ok(());
+        }
+        let guards = vec![guard, Cond::eq(&marker, Some(prior))];
+        let ops = vec![Op::put(marker, Some(Bytes::new())), controls::event(agent, Outcome::Disconnected)?];
+        if !app.private_cas(agent, guards, ops).await?.applied {
+            return Err(deny());
+        }
+        Ok(())
+    }
+
     // The owner epoch is non-repeating. Bracket the agent CAS with owner
     // checks so a rotation during the write prevents release of its result.
     async fn confirm_owner(app: &App, t: &Terms) -> XResult<()> {
@@ -159,8 +197,14 @@ impl Controller {
             return Err(deny());
         }
         let id = rand::random();
-        let mut row =
-            Family { terms: review.terms, issued: now, active: now, access: String::new(), refresh: String::new() };
+        let mut row = Family {
+            withheld: true,
+            terms: review.terms,
+            issued: now,
+            active: now,
+            access: String::new(),
+            refresh: String::new(),
+        };
         let tokens = row.rotate(id, now)?;
         guards.extend([Cond::eq(SLOT, Some(raw)), Cond::eq(path(id), None), Cond::eq(fence::key(id), None)]);
         let marker = fence::begin(app, agent).await?.prior;
@@ -169,14 +213,50 @@ impl Controller {
         if !app.private_cas(agent, guards, ops).await?.applied {
             return Err(deny());
         }
-        Self::confirm_owner(app, &row.terms).await?;
+        self.release(app, id, row, Outcome::Issued).await?;
         Ok(tokens)
+    }
+
+    // A crash before release leaves an unusable row for bounded cleanup.
+    // Never overwrite a concurrent disconnect or a newer rotation.
+    async fn release(&self, app: &App, id: u128, mut row: Family, outcome: Outcome) -> XResult<()> {
+        let agent = &self.pilot.agent;
+        let expected = Cond::eq(path(id), Some(encode(&row)?));
+        if let Err(error) = Self::confirm_owner(app, &row.terms).await {
+            app.private_cas(
+                agent,
+                vec![expected],
+                vec![Op::put(path(id), None), Op::put(fence::key(id), Some(Bytes::new()))],
+            )
+            .await?;
+            return Err(error);
+        }
+        let (barrier, inc) = review_barrier(app, agent, &self.pilot.owner).await?;
+        if inc != row.terms.incarnation || !row.withheld {
+            return Err(deny());
+        }
+        let marker = fence::begin(app, agent).await?.prior;
+        let guards = vec![
+            expected,
+            barrier,
+            server::auth_epoch_cond(&row.terms.agent_epoch),
+            Cond::eq(fence::key(id), Some(marker)),
+        ];
+        row.withheld = false;
+        let ops = vec![Op::put(path(id), Some(encode(&row)?)), controls::event(agent, outcome)?];
+        if !app.private_cas(agent, guards, ops).await?.applied {
+            return Err(deny());
+        }
+        Self::confirm_owner(app, &row.terms).await
     }
 
     async fn family(&self, app: &App, id: u128) -> XResult<(Family, Vec<Cond>)> {
         let agent = &self.pilot.agent;
         let raw = app.get_private(agent, &path(id)).await?.ok_or_else(deny)?;
         let row: Family = serde_json::from_slice(&raw).map_err(|_| deny())?;
+        if row.withheld {
+            return Err(deny());
+        }
         let mut guards = self.authority(app, &row.terms).await?;
         let marker = fence::begin(app, agent).await?.prior;
         guards.extend([Cond::eq(path(id), Some(raw)), Cond::eq(fence::key(id), Some(marker))]);
@@ -196,6 +276,7 @@ impl Controller {
             return Err(deny());
         }
 
+        row.withheld = true;
         let tokens = row.rotate(id, server::now_secs())?;
         let ops = vec![Op::put(path(id), Some(encode(&row)?)), Op::put(&spent, Some(encode(&row.issued)?))];
         if !app.private_cas(agent, guards, ops).await?.applied {
@@ -204,7 +285,7 @@ impl Controller {
             }
             return Err(deny());
         }
-        Self::confirm_owner(app, &row.terms).await?;
+        self.release(app, id, row, Outcome::Refreshed).await?;
         Ok(tokens)
     }
 
@@ -268,7 +349,19 @@ mod tests {
         for action in ["list_rooms", "start", "history", "send"] {
             assert!(participant(action));
         }
-        let mut row = Family { terms: terms(), issued: 1, active: 1, access: String::new(), refresh: String::new() };
+        let mut row = Family {
+            withheld: false,
+            terms: terms(),
+            issued: 1,
+            active: 1,
+            access: String::new(),
+            refresh: String::new(),
+        };
+        row.withheld = true;
+        let staged = encode(&row).map_err(|e| e.message).unwrap();
+        assert_eq!(expired_grant(&row.terms.pilot.agent, &staged, 300), Some(false));
+        assert_eq!(expired_grant(&row.terms.pilot.agent, &staged, 301), Some(true));
+        row.withheld = false;
         let first = row.rotate(1, 1).map_err(|e| e.message).unwrap();
         assert_eq!(first.expires_at, 3601);
         assert!(row.rotate(1, 1 + IDLE).is_err());
@@ -345,6 +438,18 @@ mod tests {
         fence::check(app, &agent, tokens.family).await.map_err(err)?;
         assert!(attempt().await.is_err());
         assert!(app.get_private(&agent, SLOT).await.map_err(err)?.is_none());
+        let before = review_barrier(app, &agent, &owner).await.map_err(err)?.1;
+        c.disconnect(app, tokens.family).await.map_err(err)?;
+        c.disconnect(app, tokens.family).await.map_err(err)?;
+        assert!(fence::check(app, &agent, tokens.family).await.is_err());
+        assert_eq!(review_barrier(app, &agent, &owner).await.map_err(err)?.1, before);
+        use crate::xrpc::agent_history::{purge, History};
+        let later = server::now_secs() + MAX;
+        for (kind, count) in [(History::Grants, 1), (History::Receipts, 2)] {
+            assert_eq!(purge(app, &agent, later, kind, None).await.map_err(err)?.removed, count);
+            assert_eq!(purge(app, &agent, later, kind, None).await.map_err(err)?.removed, 0);
+        }
+        assert_eq!(app.get_private(&agent, &fence::key(tokens.family)).await.map_err(err)?, Some(Bytes::new()));
         app.private_cas(&owner, vec![], vec![server::new_auth_epoch_op()]).await.map_err(err)?;
         assert!(Controller::confirm_owner(app, &review.terms).await.is_err());
         crate::server::shutdown(app).await;

@@ -8,6 +8,7 @@ mod agent_mounted_fixture;
 pub mod admin_proxy;
 pub mod agent_a2a;
 pub mod agent_a2a_store;
+pub mod agent_access_stop;
 pub mod agent_admission;
 pub mod agent_card;
 pub mod agent_contact_pilot;

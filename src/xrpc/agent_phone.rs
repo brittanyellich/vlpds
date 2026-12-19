@@ -149,7 +149,7 @@ impl Controller {
         if active_owner(app, owner).await? != p.owner || pickup == [0; 32] || oauth_request == [0; 32] {
             return Err(deny());
         }
-        let (guards, incarnation) = self.binding(app).await?;
+        let (mut guards, incarnation) = self.binding(app).await?;
         let prior = app.get_private(&p.agent, SLOT).await?;
         if let Some(bytes) = &prior {
             let old: Review = serde_json::from_slice(bytes).map_err(|_| deny())?;
@@ -173,9 +173,12 @@ impl Controller {
             created,
             expires: created + 300,
         };
-        let challenge = self.host.start(app, owner, Purpose::ChatParticipant, terms.digest()?).await?;
-        self.store(app, guards, prior, &Review { terms, ready: false, decision: None }).await?;
-        Ok(challenge)
+        guards.push(Cond::eq(SLOT, prior));
+        guards.push(server::auth_epoch_cond(&terms.agent_epoch));
+        let digest = terms.digest()?;
+        let review = Review { terms, ready: false, decision: None };
+        let ops = vec![Op::put(SLOT, Some(encode(&review)?))];
+        self.host.start_guarded(app, owner, Purpose::ChatParticipant, digest, guards, ops).await
     }
 
     async fn load(&self, app: &App) -> XResult<(Review, Bytes, Vec<Cond>)> {
@@ -347,6 +350,13 @@ mod tests {
             .await
             .map_err(|e| e.message)
             .unwrap();
+        // A lost review CAS must leave the host available for immediate retry.
+        let stale = Cond::eq(SLOT, Some(Bytes::from_static(b"stale")));
+        assert!(c
+            .host
+            .start_guarded(app, &owner, Purpose::ChatParticipant, [1; 32], vec![stale], vec![])
+            .await
+            .is_err());
         let challenge = c.start(app, &owner, [1; 32], [2; 32]).await.map_err(|e| e.message).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, "vlpds-device=dev-example".parse().unwrap());

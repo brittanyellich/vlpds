@@ -124,6 +124,19 @@ impl HostPolicy {
     /// generation. Keep those immutable bytes for phone review. Never sign
     /// data selected by an unauthenticated caller.
     pub async fn start(&self, app: &App, auth: &Credentials, purpose: Purpose, commitment: [u8; 32]) -> XResult<Bytes> {
+        self.start_guarded(app, auth, purpose, commitment, vec![], vec![]).await
+    }
+
+    // Commit any companion review and its guards in the same agent CAS.
+    pub(super) async fn start_guarded(
+        &self,
+        app: &App,
+        auth: &Credentials,
+        purpose: Purpose,
+        commitment: [u8; 32],
+        mut guards: Vec<Cond>,
+        mut ops: Vec<Op>,
+    ) -> XResult<Bytes> {
         if active_owner(app, auth).await? != self.owner
             || commitment == [0; 32]
             || internal::account_anywhere(app, &self.agent).await?.status.is_some()
@@ -157,9 +170,10 @@ impl HostPolicy {
         };
         let challenge = encode(&terms)?;
         let slot = encode(&Slot { terms, verified: false })?;
-        let mut guards = vec![Cond::eq(SLOT, prior)];
+        guards.push(Cond::eq(SLOT, prior));
         guards.extend(barrier);
-        if !app.private_cas(&self.agent, guards, vec![Op::put(SLOT, Some(slot))]).await?.applied {
+        ops.push(Op::put(SLOT, Some(slot)));
+        if !app.private_cas(&self.agent, guards, ops).await?.applied {
             return Err(deny());
         }
         Ok(challenge)

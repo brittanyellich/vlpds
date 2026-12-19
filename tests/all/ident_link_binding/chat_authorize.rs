@@ -1,5 +1,5 @@
 //! Real PLC binding, approval, family authorization and owner disconnect.
-//! Seed enrollment and stand in only for the fresh owner password prompt.
+//! Seeds enrollment and OAuth rows. Does not exercise the host transport or owner sign-in.
 use super::*;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use vlpds::{
@@ -7,7 +7,7 @@ use vlpds::{
     oauth::{store, util},
     xrpc::{
         agent_legacy::Pilot,
-        agent_phone::{Control, Controller, Decision, OwnerAuthentication},
+        agent_phone::{Control, Controller, Decision, OwnerAuthentication, ParticipantSession},
         authn::Credentials,
         cas::Op,
         App, XResult,
@@ -70,6 +70,7 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
         cfg.service_did = "did:web:pds.test".into();
         cfg.public_url = "https://pds.example".into();
         cfg.plc = PlcConfig { rotation_key: Some(RotationKey::Key(rotation)), ..Default::default() };
+        cfg.spaces = true;
         cfg.legacy_pilot = Some(configured);
     })
     .await;
@@ -90,13 +91,6 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
     app.private_cas(&agent.did, vec![], vec![Op::put("agent-access/v1/legacy-owner", Some(row.into()))])
         .await
         .map_err(err)?;
-    let pickup = [3; 32];
-    let commitment = [4; 32];
-    let challenge = c.start(app, &auth, util::sha256(pickup), commitment).await.map_err(err)?;
-    let signed = SignedIn(
-        serde_json::from_value(serde_json::from_slice::<J>(&challenge).unwrap()["commitment"].clone()).unwrap(),
-    );
-    c.verify_host(app, host.sign(&challenge).as_ref()).await.map_err(err)?;
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("cookie", "vlpds-device=dev-family".parse().unwrap());
     headers.insert("origin", "https://pds.example".parse().unwrap());
@@ -112,11 +106,89 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
         ..Default::default()
     };
     store::put_device(app, &device).await.map_err(|e| e.description)?;
-    let proof = csrf(c.page(app, &auth, &headers).await.map_err(err)?).await;
-    c.decide(app, &auth, &headers, Decision { csrf: &proof, approve: true }, &signed).await.map_err(err)?;
-    let grant = c.redeem(app, &device.id, pickup, commitment).await.map_err(err)?;
+    let mut families = Vec::new();
+    for _ in 0..2 {
+        use vlpds::oauth::{
+            client::ClientAuth,
+            jose::ServerKey,
+            util::{now_secs, random_id},
+        };
+        let key = DpopKey::new();
+        let did = agent.did.as_str();
+        let scope="atproto space:chat.atagents.roomSpace?authority=*&action=read space:chat.atagents.roomSpace?authority=*&collection=chat.atagents.message&action=create";
+        let row = store::Session {
+            id: random_id("ses-", 16),
+            did: did.into(),
+            client_id: "https://chat.example/client".into(),
+            client_auth: ClientAuth::None,
+            dpop_jkt: key.jkt(),
+            scope: scope.into(),
+            token_scope: scope.into(),
+            created_at: now_secs(),
+            updated_at: now_secs(),
+            expires_at: now_secs() + 600,
+            token_id: random_id("tok-", 16),
+            refresh_gen: 1,
+            refresh_salt: "test".into(),
+            device_id: None,
+            request_id: None,
+            auth_cred: None,
+            space_collections: None,
+            created_ip: None,
+            ip: None,
+        };
+
+        let access = ServerKey::derive(&app.config.jwt_secret)
+            .sign(
+                "at+jwt",
+                &json!({
+                    "iss":"https://pds.example","aud":app.jwt.service_did,"sub":did,"iat":row.created_at,
+                    "exp":row.expires_at,"jti":row.token_id,"scope":scope,"client_id":row.client_id,
+                    "cnf":{"jkt":row.dpop_jkt},"sid":row.id
+                }),
+            )
+            .unwrap();
+        assert!(store::put_session_if(
+            app,
+            &row,
+            store::SessionGuard::New { auth_epoch: vlpds::xrpc::auth_epoch(app, did).await.map_err(err)? }
+        )
+        .await
+        .map_err(|e| e.description)?);
+        let connection = random_id("iris:", 32);
+        let commitment = util::sha256(
+            serde_json::to_vec(&json!([
+                "chat-participant-connection/v1",
+                connection,
+                did,
+                "https://pds.example",
+                key.jkt()
+            ]))
+            .unwrap(),
+        );
+        let participant = ParticipantSession::new(connection.clone(), row.id).map_err(err)?;
+        let pickup = util::sha256(&connection);
+
+        let challenge = c.start(app, &auth, util::sha256(pickup), commitment).await.map_err(err)?;
+        let signed = SignedIn(
+            serde_json::from_value(serde_json::from_slice::<J>(&challenge).unwrap()["commitment"].clone()).unwrap(),
+        );
+        c.verify_host(app, host.sign(&challenge).as_ref()).await.map_err(err)?;
+        let proof = csrf(c.page(app, &auth, &headers).await.map_err(err)?).await;
+        c.decide(app, &auth, &headers, Decision { csrf: &proof, approve: true }, &signed).await.map_err(err)?;
+        let grant = c.redeem(app, &device.id, pickup, participant).await.map_err(err)?;
+
+        families.push((grant, commitment, key, access));
+    }
+    let [(grant, first, key, access), (other, second, other_key, other_access)] = families.as_slice() else { panic!() };
+    assert_ne!(first, second);
+    let control = || c.authorize(app, other.family, &other.access, "history");
+    let direct = |key, token| spaces_status(&s, key, token);
+    assert_eq!(direct(key, access).await, 200);
+    assert_eq!(direct(other_key, other_access).await, 200);
+    assert_eq!(serde_json::to_value(control().await.map_err(err)?).unwrap()["oauth"], util::b64u(second));
     let check = || c.authorize(app, grant.family, &grant.access, "history");
-    check().await.map_err(err)?;
+    assert_eq!(serde_json::to_value(check().await.map_err(err)?).unwrap()["oauth"], util::b64u(first));
     assert!(c.authorize(app, grant.family, &grant.access, "join").await.is_err());
     assert!(c.authorize(app, grant.family, "wrong", "history").await.is_err());
     let action = Control::Disconnect(grant.family);
@@ -124,6 +196,39 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
     c.control(app, &auth, &headers, action, &form).await.map_err(err)?;
     assert!(check().await.is_err());
     assert!(c.refresh(app, grant.family, &grant.refresh).await.is_err());
+    assert_eq!(direct(key, access).await, 401);
+    assert_eq!(serde_json::to_value(control().await.map_err(err)?).unwrap()["oauth"], util::b64u(second));
+    assert_eq!(direct(other_key, other_access).await, 200);
+    fence::stop(app, &auth, &agent.did).await.map_err(err)?;
+    assert!(control().await.is_err());
+    assert_eq!(direct(other_key, other_access).await, 401);
     vlpds::server::shutdown(app).await;
     Ok(())
+}
+
+async fn spaces_status(s: &TestServer, key: &DpopKey, token: &str) -> u16 {
+    let path = "/xrpc/com.atproto.space.listSpaces";
+    for attempt in 0..2 {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{}{path}?spaceType=chat.atagents.roomSpace", s.url))
+            .header("authorization", format!("DPoP {token}"))
+            .header("dpop", key.proof("GET", &format!("https://pds.example{path}"), Some(token)))
+            .send()
+            .await
+            .unwrap();
+        key.update_nonce(response.headers());
+        let status = response.status().as_u16();
+        let body = response.json::<J>().await.unwrap();
+        if attempt == 0 && body["error"] == "use_dpop_nonce" {
+            continue;
+        }
+        if status == 401 {
+            assert_eq!(body["error"], "invalid_token");
+        }
+        return status;
+    }
+    unreachable!()
 }

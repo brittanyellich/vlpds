@@ -24,6 +24,12 @@ export function boundedFetch(base, did, send = fetch) {
     if (url.origin !== base && !plc) throw new Error('Unexpected OAuth destination')
     const response = await send(request)
     if (!response.body) return response
+    // Error pages can exceed the record limit. Only the status is useful here.
+    if (url.origin === base && transient(response.status) &&
+        (url.pathname === '/mcp' || url.pathname === '/xrpc/com.atproto.repo.getRecord')) {
+      void response.body.cancel().catch(() => {})
+      return new Response(null, { status: response.status, headers: response.headers })
+    }
     const chunks = []
     let size = 0
     for await (const chunk of response.body) {

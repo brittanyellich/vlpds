@@ -197,3 +197,15 @@ test('profile outages preserve approval but each retry validates again and a den
     assert.equal(attempts, 2)
   } finally { await session.close() }
 })
+
+test('large transient read errors preserve status without consuming the page', async () => {
+  for (const status of [429, 503]) {
+    const limited = boundedFetch(base, did, async () => new Response('x'.repeat(262145), { status }))
+    for (const path of ['/mcp', '/xrpc/com.atproto.repo.getRecord']) {
+      const response = await limited(base + path)
+      assert.equal(response.status, status)
+      assert.equal(response.body, null)
+    }
+    await assert.rejects(limited(base + '/oauth/token'), /too large/)
+  }
+})

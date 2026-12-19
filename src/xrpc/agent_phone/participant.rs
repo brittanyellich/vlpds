@@ -1,0 +1,203 @@
+//! Private adapter only. Resolve an exact OAuth session, never scan by DID.
+//! The trusted Chat adapter supplies the connection namespace and PDS sid.
+//! A binding is not authentication: the family and owner guards are mandatory.
+use super::*;
+use crate::xrpc::agent_chat::write_ordering::OwnerJournal;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticipantSession {
+    connection: String,
+    sid: String,
+}
+
+fn canonical(s: &str, prefix: &str, len: usize) -> bool {
+    s.strip_prefix(prefix).is_some_and(|v| {
+        v.len() == (len * 8).div_ceil(6) && B64.decode(v).is_ok_and(|b| b.len() == len && B64.encode(&b) == v)
+    })
+}
+
+fn exact_scope(scope: &str) -> bool {
+    let mut scopes = Vec::new();
+    for part in scope.split(' ') {
+        if part == "atproto" {
+            scopes.push("atproto".to_owned());
+            continue;
+        }
+        let Some(params) = part.strip_prefix("space:chat.atagents.roomSpace?") else { return false };
+        let mut fields: Vec<_> = params.split('&').filter(|p| *p != "skey=*").collect();
+        if params.split('&').filter(|p| *p == "skey=*").count() > 1 {
+            return false;
+        }
+        fields.sort_unstable();
+        scopes.push(fields.join("&"));
+    }
+    scopes.sort_unstable();
+    scopes == ["action=create&authority=*&collection=chat.atagents.message", "action=read&authority=*", "atproto"]
+}
+
+impl ParticipantSession {
+    pub fn new(connection: String, sid: String) -> XResult<Self> {
+        let pin = Self { connection, sid };
+        pin.key()?;
+        Ok(pin)
+    }
+    fn key(&self) -> XResult<String> {
+        if !canonical(&self.connection, "iris:", 32) || !canonical(&self.sid, "ses-", 16) {
+            return Err(deny());
+        }
+        Ok(store::session_key(&self.sid))
+    }
+    fn commitment(&self, issuer: &str, row: &store::Session) -> XResult<[u8; 32]> {
+        if row.id != self.sid || !canonical(&row.dpop_jkt, "", 32) {
+            return Err(deny());
+        }
+        Ok(Sha256::digest(encode(&(
+            "chat-participant-connection/v1",
+            &self.connection,
+            &row.did,
+            issuer,
+            &row.dpop_jkt,
+        ))?)
+        .into())
+    }
+    async fn read(&self, app: &App, c: &Controller, expected: [u8; 32], disconnect: bool) -> XResult<Cond> {
+        let key = self.key()?;
+        let agent = &c.pilot.agent;
+        let row = store::get_session_raw(app, agent, &self.sid).await.map_err(|_| deny())?;
+        let Some((s, raw)) = row else { return if disconnect { Ok(Cond::eq(key, None)) } else { Err(deny()) } };
+        if &s.did != agent
+            || s.client_id != c.client
+            || self.commitment(&c.issuer, &s)? != expected
+            || (!disconnect
+                && (s.expires_at <= crate::oauth::util::now_secs()
+                    || !exact_scope(&s.scope)
+                    || !exact_scope(&s.token_scope)))
+        {
+            return Err(deny());
+        }
+        Ok(Cond::eq(key, Some(raw)))
+    }
+    /// Include this in the agent CAS at pickup and every refresh and use.
+    pub async fn guard(&self, app: &App, c: &Controller, expected: [u8; 32]) -> XResult<Cond> {
+        self.read(app, c, expected, false).await
+    }
+    /// Append to the authorized disconnect CAS. A conflicting journal or
+    /// rotation must fail the entire write, never delete a successor.
+    pub async fn disconnect_ops(&self, app: &App, c: &Controller, expected: [u8; 32]) -> XResult<([Cond; 2], Op)> {
+        let key = self.key()?;
+        let guard = self.read(app, c, expected, true).await?;
+        Ok(([guard, Cond::eq(OwnerJournal::browser_journal_key(&key), None)], Op::put(key, None)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_participant_only() {
+        let s="atproto space:chat.atagents.roomSpace?authority=*&action=read space:chat.atagents.roomSpace?authority=*&collection=chat.atagents.message&action=create";
+        assert!(exact_scope(s));
+        assert!(exact_scope(&s.replace("action=read", "action=read&skey=*")));
+        for bad in [
+            format!("{s} transition:generic"),
+            format!("{s} repo:*"),
+            s.replace("action=create", "action=update"),
+            s.replace("action=read", "action=read&action=read"),
+            s.replace("authority=*", "authority=self"),
+        ] {
+            assert!(!exact_scope(&bad))
+        }
+        assert!(ParticipantSession::new(
+            format!("iris:{}", B64.encode([1; 32])),
+            format!("ses-{}", B64.encode([2; 16]))
+        )
+        .is_ok());
+        assert!(ParticipantSession::new(format!("iris:{}", B64.encode([1; 32])), "ses-../other".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_is_atomic_and_specific() -> Result<(), String> {
+        use crate::{
+            agent_mounted_fixture::common::TestServer,
+            oauth::{
+                client::ClientAuth,
+                util::{now_secs, random_id},
+            },
+        };
+        let s = TestServer::spawn().await;
+        let app = &s.app;
+        let err = |e: XrpcError| e.message;
+        let key = [7u8; 32];
+        let pin = Sha256::digest(
+            [&[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00][..], &key].concat(),
+        )
+        .into();
+        let did = "did:web:agent.example";
+        let owner = "did:web:owner.example";
+        let issuer = "https://pds.example";
+        let c = Controller {
+            pilot: Pilot { owner: owner.into(), agent: did.into(), host_spki_sha256: pin },
+            host: HostPolicy::new(owner, did, issuer, key, pin).map_err(err)?,
+            issuer: issuer.into(),
+            client: "https://chat.example/client".into(),
+            resource: "https://chat.example".into(),
+            redirect: "https://chat.example/callback".into(),
+        };
+        let scope="atproto space:chat.atagents.roomSpace?authority=*&action=read space:chat.atagents.roomSpace?authority=*&collection=chat.atagents.message&action=create";
+        let mut row = store::Session {
+            id: random_id("ses-", 16),
+            did: did.into(),
+            client_id: c.client.clone(),
+            client_auth: ClientAuth::None,
+            dpop_jkt: B64.encode([8; 32]),
+            scope: scope.into(),
+            token_scope: scope.into(),
+            created_at: now_secs(),
+            updated_at: now_secs(),
+            expires_at: now_secs() + 600,
+            token_id: "first".into(),
+            refresh_gen: 1,
+            refresh_salt: "test".into(),
+            device_id: None,
+            request_id: None,
+            auth_cred: None,
+            space_collections: None,
+            created_ip: None,
+            ip: None,
+        };
+        let bind = ParticipantSession::new(random_id("iris:", 32), row.id.clone()).map_err(err)?;
+        let digest = bind.commitment(issuer, &row).map_err(err)?;
+        let name = bind.key().map_err(err)?;
+        let mut other = row.clone();
+        other.id = random_id("ses-", 16);
+        other.dpop_jkt = B64.encode([9; 32]);
+        let control = ParticipantSession::new(random_id("iris:", 32), other.id.clone()).map_err(err)?;
+        let independent = control.commitment(issuer, &other).map_err(err)?;
+        app.private_cas(
+            did,
+            vec![],
+            vec![
+                Op::put(&name, Some(encode(&row).map_err(err)?)),
+                Op::put(control.key().map_err(err)?, Some(encode(&other).map_err(err)?)),
+            ],
+        )
+        .await
+        .map_err(err)?;
+        assert!(bind.guard(app, &c, independent).await.is_err());
+        let (guards, op) = bind.disconnect_ops(app, &c, digest).await.map_err(err)?;
+        row.refresh_gen += 1;
+        app.private_cas(did, vec![], vec![Op::put(&name, Some(encode(&row).map_err(err)?))]).await.map_err(err)?;
+        let commit = |guards: [Cond; 2], op| {
+            app.private_cas(did, guards.into(), vec![op, Op::put("test/tombstone", Some(Bytes::new()))])
+        };
+        assert!(!commit(guards, op).await.map_err(err)?.applied);
+        assert!(app.get_private(did, "test/tombstone").await.map_err(err)?.is_none());
+        let (guards, op) = bind.disconnect_ops(app, &c, digest).await.map_err(err)?;
+        assert!(commit(guards, op).await.map_err(err)?.applied);
+        assert!(bind.guard(app, &c, digest).await.is_err());
+        control.guard(app, &c, independent).await.map_err(err)?;
+        Ok(())
+    }
+}

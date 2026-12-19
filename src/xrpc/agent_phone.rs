@@ -6,6 +6,8 @@
 pub(crate) mod controls;
 pub use controls::Control;
 mod grants;
+mod participant;
+pub use participant::ParticipantSession;
 mod transport;
 use super::{
     agent_binding::{observe, PairStatus},

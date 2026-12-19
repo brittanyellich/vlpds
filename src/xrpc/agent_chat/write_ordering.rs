@@ -76,7 +76,7 @@ impl<'a> OwnerJournal<'a> {
         }
     }
 
-    fn browser_journal_key(session_key: &str) -> String {
+    pub(crate) fn browser_journal_key(session_key: &str) -> String {
         format!("{BROWSER_JOURNAL_PREFIX}{}", hex::encode(Sha256::digest(session_key)))
     }
 

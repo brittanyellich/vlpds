@@ -6,6 +6,7 @@
 pub(crate) mod controls;
 pub use controls::Control;
 mod grants;
+mod transport;
 use super::{
     agent_binding::{observe, PairStatus},
     agent_host_proof::{HostPolicy, Purpose},
@@ -162,6 +163,16 @@ impl Controller {
         pickup: [u8; 32],
         oauth_request: [u8; 32],
     ) -> XResult<Bytes> {
+        Ok(self.reserve(app, owner, pickup, oauth_request).await?.0)
+    }
+
+    async fn reserve(
+        &self,
+        app: &App,
+        owner: &Credentials,
+        pickup: [u8; 32],
+        oauth_request: [u8; 32],
+    ) -> XResult<(Bytes, Bytes)> {
         let p = &self.pilot;
         if active_owner(app, owner).await? != p.owner || pickup == [0; 32] || oauth_request == [0; 32] {
             return Err(deny());
@@ -195,7 +206,9 @@ impl Controller {
         let digest = terms.digest()?;
         let review = Review { terms, ready: false, proposed: None };
         let ops = vec![Op::put(SLOT, Some(encode(&review)?))];
-        self.host.start_guarded(app, owner, Purpose::ChatParticipant, digest, guards, ops).await
+        let terms = encode(&review.terms)?;
+        let challenge = self.host.start_guarded(app, owner, Purpose::ChatParticipant, digest, guards, ops).await?;
+        Ok((challenge, terms))
     }
 
     async fn load(&self, app: &App) -> XResult<(Review, Bytes, Vec<Cond>)> {
@@ -218,8 +231,15 @@ impl Controller {
     }
 
     pub async fn verify_host(&self, app: &App, signature: &[u8]) -> XResult<()> {
+        self.verify_bound(app, None, signature).await
+    }
+
+    async fn verify_bound(&self, app: &App, expected: Option<[u8; 32]>, signature: &[u8]) -> XResult<()> {
         let (mut review, raw, guards) = self.load(app).await?;
         let digest = review.terms.digest()?;
+        if expected.is_some_and(|d| d != digest) || review.ready {
+            return Err(deny());
+        }
         let (_, guard, op) = self.host.prepare_verify(app, Purpose::ChatParticipant, digest, signature).await?;
         review.ready = true;
         self.store(app, guards, raw, &review, (guard, op)).await
@@ -470,6 +490,7 @@ mod tests {
             redirect: "https://chat.example/return".into(),
             resource: "https://chat.example".into(),
         };
+        let controller = std::sync::Arc::new(controller);
         let c = &controller;
         assert!(c.start(app, &owner, [1; 32], [2; 32]).await.is_err());
         crate::agent_session_fence::initialize(app, &pilot.owner, &pilot.agent).await.map_err(|e| e.message).unwrap();
@@ -485,13 +506,45 @@ mod tests {
             .start_guarded(app, &owner, Purpose::ChatParticipant, [1; 32], vec![stale], vec![])
             .await
             .is_err());
-        let challenge = c.start(app, &owner, [1; 32], [2; 32]).await.map_err(|e| e.message).unwrap();
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/private/chat", listener.local_addr().unwrap());
+        let routes = controller.clone().proof_routes().with_state(app.clone());
+        let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let start = || {
+            http.post(format!("{root}/start"))
+                .json(&serde_json::json!({"pickup":B64.encode([1;32]),"oauth":B64.encode([2;32])}))
+        };
+        assert!(!start().send().await.unwrap().status().is_success());
+        let (token, _) = server::create_session_tokens(app, &pilot.owner, None, false, None, None, None)
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+        let response = start().bearer_auth(token).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let packet: serde_json::Value = response.json().await.unwrap();
+        let challenge = packet["challenge"].as_str().unwrap().as_bytes();
+        let digest = B64.encode(Sha256::digest(packet["terms"].as_str().unwrap().as_bytes()));
+        let prove = |digest: &str, sig: &[u8]| {
+            http.post(format!("{root}/prove"))
+                .header("x-forwarded-client-cert", B64.encode(key))
+                .json(&serde_json::json!({"digest":digest,"signature":B64.encode(sig)}))
+                .send()
+        };
+        let sig = host.sign(challenge);
+        assert!(!prove(&digest, &key).await.unwrap().status().is_success());
+        assert!(!prove(&digest, &[0; 64]).await.unwrap().status().is_success());
+        assert!(!prove(&B64.encode([0; 32]), sig.as_ref()).await.unwrap().status().is_success());
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, "vlpds-device=dev-example".parse().unwrap());
         headers.insert(header::ORIGIN, "https://pds.example".parse().unwrap());
         assert!(c.page(app, &owner, &headers).await.is_err());
         assert!(c.verify_host(app, &key).await.is_err());
-        c.verify_host(app, host.sign(&challenge).as_ref()).await.map_err(|e| e.message).unwrap();
+        assert_eq!(prove(&digest, sig.as_ref()).await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert!(!prove(&digest, sig.as_ref()).await.unwrap().status().is_success());
+        task.abort();
         assert!(c.page(app, &other, &headers).await.is_err());
         assert!(c.page(app, &owner, &headers).await.is_err());
         let device = store::Device {

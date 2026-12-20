@@ -99,6 +99,7 @@ function attach({ enabled = false, source, trusted, host, db, now, schedule, dro
   })
   const cancelExpiry = schedule(pin.end, stop)
   if (!current()) stop()
+  else host.arm()
   return stop
 }
 
@@ -135,6 +136,13 @@ function fixture(t) {
       },
     },
     host: {
+      arm() {
+        if (f.nonce !== null) return
+        assert.equal(f.clock, pin.start)
+        f.nonce = randomBytes(32).toString('hex')
+        f.repo.text = f.nonce
+        f.clock = 120
+      },
       disarm() { f.nonce = null },
       writeTools: false, autoApprove: false, pending: false,
       idle: session => session === pin.session && !f.busy,
@@ -157,12 +165,6 @@ function fixture(t) {
       for (const timer of timers) if (timer.end <= time) timer.stop()
     },
     arm(options = {}) {
-      if (options.enabled === true && !options.source && !f.nonce && !f.rows().length) {
-        assert.equal(f.clock, pin.start)
-        f.nonce = randomBytes(32).toString('hex')
-        f.repo.text = f.nonce
-        f.clock = 120
-      }
       const schedule = (end, stop) => {
         const timer = { end, stop }
         timers.add(timer)
@@ -392,4 +394,17 @@ test('missing events revocation confirmation blocks the turn', async t => {
   assert.deepEqual(await f.stream.push(frame()), ['blocked'])
   assert.deepEqual(f.actions, [])
   assert.equal(f.rows()[0].state, 'claimed')
+})
+
+test('a rejected account cannot seed a later trial nonce', async t => {
+  const f = fixture(t)
+  f.trusted.account = 'other'
+  f.arm({ enabled: true })
+  assert.equal(f.nonce, null)
+  assert.equal(f.repo.text, null)
+  assert.equal(f.clock, pin.start)
+  f.trusted.account = pin.account
+  f.arm({ enabled: true })
+  assert.equal(f.nonce.length, 64)
+  assert.deepEqual(await f.stream.push(frame()), ['verified'])
 })

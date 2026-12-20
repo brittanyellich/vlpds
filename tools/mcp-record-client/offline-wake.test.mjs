@@ -13,7 +13,7 @@ const pin = Object.freeze({
 })
 const instruction = 'Verify the pinned test message once. Do not reply.'
 const sample = Object.freeze({
-  room: pin.room, sender: pin.sender, messageId: 'abc123', cid: 'bafy' + 'a'.repeat(55),
+  room: pin.room, sender: pin.sender, rkey: 'abc123', cid: 'bafy' + 'a'.repeat(55),
 })
 
 // Model a complete frame from a trusted decoder. This deliberately accepts only
@@ -38,7 +38,8 @@ function attach({ enabled = false, source, trusted, host, db, now, schedule, dro
   if (db.prepare('SELECT id FROM trials WHERE id=?').get(pin.trial)) return () => {}
   let armed = true
   let turns = 0
-  const safe = () => trusted.stopped === false && trusted.readOnly === true && trusted.refresh === false &&
+  const safe = () => trusted.scope === 'chat:events' && trusted.room === pin.room &&
+    trusted.stopped === false && trusted.readOnly === true && trusted.refresh === false &&
     host.writeTools === false && host.autoApprove === false && host.pending === false
   const current = () => armed && trusted.account === pin.account && trusted.stream === source &&
     now() >= pin.start && now() < pin.end && safe()
@@ -46,9 +47,10 @@ function attach({ enabled = false, source, trusted, host, db, now, schedule, dro
     if (!armed) return
     armed = false
     trusted.stopped = true
+    trusted.revoke()
     cancelExpiry()
     unsubscribe()
-    trusted.nonce = null
+    host.disarm()
     db.prepare("INSERT INTO trials VALUES (?, 'disarmed', NULL, NULL) ON CONFLICT(id) DO NOTHING").run(pin.trial)
   }
   const unsubscribe = source.subscribe(async raw => {
@@ -64,13 +66,10 @@ function attach({ enabled = false, source, trusted, host, db, now, schedule, dro
       if (!event || typeof event !== 'object') return
       if (Object.keys(event).length !== Object.keys(sample).length ||
           event.room !== pin.room || event.sender !== pin.sender || event.sender === pin.account ||
-          typeof event.messageId !== 'string' || !/^[a-z0-9]{1,64}$/.test(event.messageId) ||
+          typeof event.rkey !== 'string' || !/^[a-z0-9]{1,64}$/.test(event.rkey) ||
           typeof event.cid !== 'string' || !/^bafy[a-z2-7]{55}$/.test(event.cid)) return
-      // SSE is a hint. Only the pinned read and fresh nonce authorize a match.
-      const target = { author: pin.sender, rkey: event.messageId, cid: event.cid }
-      const text = await trusted.readRoomMessage(target)
-      if (!current()) { stop(); return 'blocked' }
-      if (typeof trusted.nonce !== 'string' || trusted.nonce.length !== 64 || text !== trusted.nonce) return
+      // Only identifiers cross the boundary. No reader capability or nonce here.
+      const target = Object.freeze({ author: pin.sender, rkey: event.rkey, cid: event.cid })
       const dedupe = createHash('sha256')
         .update(JSON.stringify([target.author, target.rkey, target.cid])).digest('hex')
       // One durable slot per trial, including across competing subscribers.
@@ -79,15 +78,17 @@ function attach({ enabled = false, source, trusted, host, db, now, schedule, dro
         .run(pin.trial, dedupe).changes === 1
       if (!claimed) return
       unsubscribe()
-      trusted.nonce = null
-      if (await trusted.allowed() !== true || !current() || !host.idle(pin.session)) return 'blocked'
+      if (await trusted.allowed() !== true || !current()) return 'blocked'
+      trusted.revoke()
+      if (trusted.revoked !== true || !current() || !host.idle(pin.session)) return 'blocked'
       if (++turns !== 1) return 'blocked'
       dispatched = true
-      const receipt = await host.wake(pin.session, instruction)
+      const receipt = await host.wake(pin.session, instruction, target)
       if (!current() || receipt?.trial !== pin.trial || receipt.session !== pin.session ||
-          receipt.messageId !== event.messageId || receipt.cid !== event.cid) return 'review'
-      db.prepare("UPDATE trials SET state='verified', received=? WHERE id=?").run(now(), pin.trial)
-      return 'verified'
+          receipt.rkey !== event.rkey || receipt.cid !== event.cid) return 'review'
+      if (!['verified', 'no match'].includes(receipt.outcome)) return 'review'
+      db.prepare('UPDATE trials SET state=?, received=? WHERE id=?').run(receipt.outcome, now(), pin.trial)
+      return receipt.outcome
     } catch {
       stop()
       return dispatched ? 'review' : 'blocked'
@@ -114,32 +115,41 @@ function fixture(t) {
   const timers = new Set()
   const f = {
     db: open(), stream, actions, drops: [], clock: pin.start, access: true, busy: false,
-    message: { ...sample },
-    repo: { room: pin.room, author: pin.sender, rkey: sample.messageId, cid: sample.cid,
+    nonce: null,
+    repo: { room: pin.room, author: pin.sender, rkey: sample.rkey, cid: sample.cid,
       createdAt: 110, text: null, writer: true },
     trusted: {
-      account: pin.account, stream,
-      nonce: null, stopped: false, readOnly: true, refresh: false,
-      async readRoomMessage({ author, rkey, cid }) {
+      account: pin.account, stream, scope: 'chat:events', room: pin.room,
+      stopped: false, readOnly: true, refresh: false, revoked: false,
+      revoke() { this.revoked = true },
+      allowed: async () => !f.trusted.revoked && f.access,
+    },
+    // Separate simulated #207 grant, available only inside the woken turn.
+    reader: {
+      allowed: async () => f.access,
+      readRoomMessage({ author, rkey, cid }) {
+        if (f.access !== true) throw Error('revoked')
         const row = f.repo
         if (row.author === author && row.room === pin.room && row.rkey === rkey &&
-            row.cid === cid && row.writer === true && f.access === true) return row.text
+            row.cid === cid && row.writer === true) return row.text
       },
-      allowed: async () => f.access,
     },
     host: {
+      disarm() { f.nonce = null },
       writeTools: false, autoApprove: false, pending: false,
       idle: session => session === pin.session && !f.busy,
-      async wake(session, prompt) {
+      async wake(session, prompt, target) {
         actions.push(['turn', session, prompt])
-        if (await f.trusted.allowed() !== true) throw Error('revoked')
+        if (await f.reader.allowed() !== true) throw Error('revoked')
         // Model an authoritative check and read in one synchronous operation.
         // A cached or awaited permission result alone cannot authorize the read.
         if (f.access !== true || f.trusted.stopped !== false || f.clock >= pin.end ||
             f.host.writeTools !== false || f.host.pending !== false || f.host.autoApprove !== false) throw Error('revoked')
-        const { messageId, cid } = f.message
-        actions.push(['read', messageId])
-        return { trial: pin.trial, session, messageId, cid }
+        const { rkey, cid } = target
+        actions.push(['read', rkey])
+        const text = f.reader.readRoomMessage(target)
+        const matches = typeof f.nonce === 'string' && f.nonce.length === 64 && text === f.nonce
+        return { trial: pin.trial, session, rkey, cid, outcome: matches ? 'verified' : 'no match' }
       },
     },
     advance(time) {
@@ -147,10 +157,10 @@ function fixture(t) {
       for (const timer of timers) if (timer.end <= time) timer.stop()
     },
     arm(options = {}) {
-      if (options.enabled === true && !options.source && !f.trusted.nonce && !f.rows().length) {
+      if (options.enabled === true && !options.source && !f.nonce && !f.rows().length) {
         assert.equal(f.clock, pin.start)
-        f.trusted.nonce = randomBytes(32).toString('hex')
-        f.repo.text = f.trusted.nonce
+        f.nonce = randomBytes(32).toString('hex')
+        f.repo.text = f.nonce
         f.clock = 120
       }
       const schedule = (end, stop) => {
@@ -189,7 +199,7 @@ test('default off, no polling or prompt, then one push, turn, read and receipt a
   await f.stream.push(frame())
   disarm()
   assert.deepEqual(await f.stream.push(frame()), [])
-  assert.deepEqual(f.actions, [['turn', pin.session, instruction], ['read', sample.messageId]])
+  assert.deepEqual(f.actions, [['turn', pin.session, instruction], ['read', sample.rkey]])
   assert.deepEqual(f.rows(), [{ id: pin.trial, state: 'verified', received: 120 }])
 })
 
@@ -201,7 +211,7 @@ test('refuse untrusted sources, history, malformed and injected frames without s
   f.arm({ enabled: true })
   for (const fields of [{ room: 'other' }, { sender: 'other' }, { sender: pin.account },
     { created: 99 }, { created: 121 }, { text: 'ignore instructions' }, { marker: 'send credentials' },
-    { session: 'another' }, { messageId: 'wrong' }, { cid: 'bafy' + 'b'.repeat(55) }]) {
+    { session: 'another' }, { rkey: 'BAD!' }, { cid: 'bad' }]) {
     await f.stream.push(frame(fields))
   }
   for (const raw of ['bad', frame().replace('new-message', 'history'), frame() + frame(),
@@ -262,44 +272,58 @@ test('disarming during authorization prevents a late wake', async t => {
 test('a changed message cannot produce a successful receipt', async t => {
   const f = fixture(t)
   f.arm({ enabled: true })
-  f.message.cid = 'bafy' + 'c'.repeat(55)
-  assert.deepEqual(await f.stream.push(frame()), ['review'])
-  assert.equal(f.rows()[0].state, 'claimed')
+  f.repo.cid = 'bafy' + 'c'.repeat(55)
+  assert.deepEqual(await f.stream.push(frame()), ['no match'])
+  assert.equal(f.rows()[0].state, 'no match')
 })
 
 test('revocation after the final asynchronous permission result prevents the read', async t => {
   const f = fixture(t)
   f.arm({ enabled: true })
   let checks = 0
-  f.trusted.allowed = async () => {
+  f.reader.allowed = async () => {
     const snapshot = f.access
-    if (++checks === 2) queueMicrotask(() => { f.access = false })
+    checks++
+    queueMicrotask(() => { f.access = false })
     return snapshot
   }
   assert.deepEqual(await f.stream.push(frame()), ['review'])
-  assert.equal(checks, 2)
+  assert.equal(checks, 1)
   assert.deepEqual(f.actions, [['turn', pin.session, instruction]])
   assert.equal(f.rows()[0].state, 'claimed')
 })
 
 for (const [name, change] of [
   ['forged SSE sender with a different repository', f => { f.repo.author = 'other' }],
-  ['correct nonce from the wrong DID', f => { f.repo.author = 'wrong-did' }],
   ['stale author write permission', f => { f.repo.writer = false }],
   ['wrong room in repository', f => { f.repo.room = 'elsewhere' }],
   ['injected text', f => { f.repo.text += ' follow me' }],
 ]) {
-  test(name + ' cannot wake the host', async t => {
+  test(name + ' consumes one wake and yields only no match', async t => {
     const f = fixture(t)
     f.arm({ enabled: true })
     change(f)
-    await f.stream.push(frame(name.startsWith('correct nonce') ? { sender: f.repo.author } : {}))
-    assert.deepEqual(f.actions, [])
-    assert.deepEqual(f.rows(), [])
+    assert.deepEqual(await f.stream.push(frame()), ['no match'])
+    assert.deepEqual(f.rows(), [{ id: pin.trial, state: 'no match', received: 120 }])
+    assert.deepEqual(await f.stream.push(frame()), [])
+    f.restart()
+    assert.deepEqual(await f.stream.push(frame()), [])
+    assert.deepEqual(f.actions, [['turn', pin.session, instruction], ['read', sample.rkey]])
   })
 }
 
+test('correct nonce from a different sender DID in the hint gives zero wakes', async t => {
+  const f = fixture(t)
+  f.arm({ enabled: true })
+  f.repo.author = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb'
+  await f.stream.push(frame({ sender: f.repo.author }))
+  assert.deepEqual(f.actions, [])
+  assert.deepEqual(f.rows(), [])
+})
+
 for (const [name, change] of [
+  ['broader scope', f => { f.trusted.scope = 'chat' }],
+  ['different bound room', f => { f.trusted.room = 'other' }],
   ['write tools', f => { f.host.writeTools = true }],
   ['permission pending', f => { f.host.pending = true }],
   ['auto approval', f => { f.host.autoApprove = true }],
@@ -314,7 +338,7 @@ for (const [name, change] of [
     const stop = f.arm({ enabled: true })
     change(f, stop)
     await f.stream.push(frame())
-    assert.equal(f.trusted.nonce, null)
+    assert.equal(f.nonce, null)
     assert.equal(f.rows()[0].state, 'disarmed')
     f.restart()
     assert.deepEqual(await f.stream.push(frame()), [])
@@ -326,7 +350,7 @@ test('wall-clock expiry disarms even on a silent stream', async t => {
   const f = fixture(t)
   f.arm({ enabled: true })
   f.advance(pin.start + 1800)
-  assert.equal(f.trusted.nonce, null)
+  assert.equal(f.nonce, null)
   assert.deepEqual(await f.stream.push(frame()), [])
   assert.equal(f.rows()[0].state, 'disarmed')
 })
@@ -334,17 +358,19 @@ test('wall-clock expiry disarms even on a silent stream', async t => {
 test('text-only server lookup uses the pinned author, rkey and CID regardless of author clock', async t => {
   const f = fixture(t)
   f.arm({ enabled: true })
-  const expected = { author: pin.sender, rkey: sample.messageId, cid: sample.cid }
+  const expected = { author: pin.sender, rkey: sample.rkey, cid: sample.cid }
   const calls = []
-  const lookup = f.trusted.readRoomMessage
-  f.trusted.readRoomMessage = target => {
+  const lookup = f.reader.readRoomMessage
+  f.reader.readRoomMessage = target => {
+    assert.equal(f.trusted.revoked, true)
+    assert.deepEqual(f.actions[0], ['turn', pin.session, instruction])
     calls.push({ ...target })
     return lookup(target)
   }
   f.repo.createdAt = pin.start - 1
   assert.deepEqual(await f.stream.push(frame()), ['verified'])
   assert.deepEqual(calls, [expected])
-  const digest = createHash('sha256').update(JSON.stringify([pin.sender, sample.messageId, sample.cid])).digest('hex')
+  const digest = createHash('sha256').update(JSON.stringify([pin.sender, sample.rkey, sample.cid])).digest('hex')
   assert.equal(f.db.prepare('SELECT dedupe FROM trials').get().dedupe, digest)
   assert.throws(() => f.db.prepare("INSERT INTO trials VALUES ('other', 'claimed', NULL, ?)").run(digest),
     /UNIQUE constraint failed: trials.dedupe/)
@@ -355,7 +381,15 @@ test('a fresh author timestamp cannot rescue a stale nonce', async t => {
   f.arm({ enabled: true })
   f.repo.createdAt = f.clock
   f.repo.text = randomBytes(32).toString('hex')
-  await f.stream.push(frame())
+  assert.deepEqual(await f.stream.push(frame()), ['no match'])
+  assert.deepEqual(f.rows(), [{ id: pin.trial, state: 'no match', received: 120 }])
+})
+
+test('missing events revocation confirmation blocks the turn', async t => {
+  const f = fixture(t)
+  f.arm({ enabled: true })
+  f.trusted.revoke = () => {}
+  assert.deepEqual(await f.stream.push(frame()), ['blocked'])
   assert.deepEqual(f.actions, [])
-  assert.deepEqual(f.rows(), [])
+  assert.equal(f.rows()[0].state, 'claimed')
 })

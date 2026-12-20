@@ -57,6 +57,12 @@ struct PeerListener {
 // supervisor and stop accepting until it drops this listener.
 async fn accept_error(failure: &tokio::sync::mpsc::Sender<std::io::Error>, error: std::io::Error) {
     use std::io::ErrorKind::*;
+    // ENFILE and EMFILE can clear as existing connections close. Avoid
+    // restarting the entire service or spinning while descriptors are scarce.
+    if matches!(error.raw_os_error(), Some(23 | 24)) {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        return;
+    }
     if matches!(error.kind(), Interrupted | ConnectionAborted | ConnectionReset | WouldBlock) {
         tokio::task::yield_now().await;
         return;
@@ -166,6 +172,24 @@ impl Controller {
 mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
+
+    #[tokio::test]
+    async fn descriptor_exhaustion_backs_off_without_stopping_the_service() {
+        use tokio::time::{timeout, Duration, Instant};
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let retry = |code| {
+            let tx = &tx;
+            async move {
+                let start = Instant::now();
+                accept_error(tx, std::io::Error::from_raw_os_error(code)).await;
+                assert!(start.elapsed() >= Duration::from_millis(950));
+            }
+        };
+        timeout(Duration::from_secs(5), async { tokio::join!(retry(23), retry(24)) })
+            .await
+            .expect("descriptor exhaustion must retry");
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn fatal_accept_failure_reaches_supervisor() {

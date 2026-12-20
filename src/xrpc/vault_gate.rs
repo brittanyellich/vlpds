@@ -180,7 +180,8 @@ struct Entry {
 }
 impl Gate {
     // Finite pilot journal. Denials share one slot per minute. Never evict a live read.
-    async fn append(&self, app: &App, sid: &str, admission: Option<&Session>, operation: &str) -> Option<()> {
+    // Some(true) only after admission commits. None means the audit failed.
+    async fn append(&self, app: &App, sid: &str, admission: Option<&Session>, operation: &str) -> Option<bool> {
         let allowed = admission.is_some();
         let closing = matches!(operation, "approval_revoked" | "grant_revoked");
         let reference = b64u(hmac_sha256(&self.audit_key, &[b"vault-read/v1", sid.as_bytes()]));
@@ -193,19 +194,20 @@ impl Gate {
             };
             rows.retain(|r| r.at > now - 90 * 86400);
             if closing && rows.iter().any(|r| r.operation == operation && r.reference == reference) {
-                return Some(());
+                return Some(allowed);
             }
             if !allowed
                 && !closing
                 && rows.iter().any(|r| !r.allowed && !r.operation.ends_with("_revoked") && r.at / 60 == now / 60)
             {
-                return Some(());
+                return Some(allowed);
             }
             if rows.iter().filter(|r| r.allowed == allowed && r.operation.ends_with("_revoked") == closing).count()
                 >= if allowed { 2048 } else { 256 }
             {
                 if allowed {
                     alert(&self.private_alert, Alert::AdmissionLimit).await;
+                    return Some(false);
                 }
                 return None;
             }
@@ -223,7 +225,7 @@ impl Gate {
                 if !allowed && !closing {
                     alert(&self.private_alert, Alert::Denied).await;
                 }
-                return Some(());
+                return Some(allowed);
             }
             // Only a CAS conflict reaches here. Re-read approval and journal on every attempt.
         }
@@ -239,11 +241,11 @@ pub(super) async fn authorize(app: &App, s: &Session, path: &str, op: &str) -> b
         _ => "other",
     };
     let allowed = operation != "other" && path == "/mcp" && g.check(app, s).await.is_some();
-    if g.append(app, &s.id, allowed.then_some(s), operation).await.is_none() {
-        alert(&g.private_alert, Alert::AuditFailure).await;
-        return false;
+    if let Some(admitted) = g.append(app, &s.id, allowed.then_some(s), operation).await {
+        return admitted;
     }
-    allowed
+    alert(&g.private_alert, Alert::AuditFailure).await;
+    false
 }
 
 // Use the same trusted-proxy resolution as issuance. A move is advisory only.
@@ -569,7 +571,7 @@ mod tests {
         );
         assert!(!authorize(&app, &s, "/mcp", valid_tool).await);
         assert!(matches!(alerts.try_recv(), Ok(Alert::AdmissionLimit)));
-        assert!(matches!(alerts.try_recv(), Ok(Alert::AuditFailure)));
+        assert!(alerts.try_recv().is_err());
         app.private_cas(&g.agent, vec![], vec![Op::put(AUDIT, Some(Bytes::from_static(b"broken")))])
             .await
             .ok()

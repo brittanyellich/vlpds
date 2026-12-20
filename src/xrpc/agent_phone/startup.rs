@@ -38,6 +38,8 @@ impl Startup {
         let Some(raw) = input else { return Ok(None) };
         let s: Settings = serde_json::from_str(raw).map_err(|_| deny())?;
         if !limits
+            || !vlatproto::plc::valid_plc_did(&s.owner)
+            || !vlatproto::plc::valid_plc_did(&s.agent)
             || s.adapter_uid == 0
             || s.adapter_gid == 0
             || !s.socket.is_absolute()
@@ -89,12 +91,31 @@ mod tests {
         let pin = Sha256::digest(
             [&[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00][..], &key].concat(),
         );
-        let config = serde_json::json!({"owner":"did:web:owner.example","agent":"did:web:agent.example","host_key_hex":hex::encode(key),"host_pin_hex":hex::encode(pin),"receipt_pin_hex":hex::encode([9;32]),"client":"https://chat.example/client","resource":"https://chat.example/mcp","redirect":"https://chat.example/return","socket":"/run/example/proof.sock","adapter_uid":1,"adapter_gid":1});
+        let config = serde_json::json!({
+            "owner":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+            "agent":"did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+            "host_key_hex":hex::encode(key),
+            "host_pin_hex":hex::encode(pin),
+            "receipt_pin_hex":hex::encode([9;32]),
+            "client":"https://chat.example/client",
+            "resource":"https://chat.example/mcp",
+            "redirect":"https://chat.example/return",
+            "socket":"/run/example/proof.sock",
+            "adapter_uid":1,
+            "adapter_gid":1
+        });
         let raw = config.to_string();
         assert!(matches!(parse(Some(&raw), true), Ok(Some(_))));
         assert!(parse(Some(&raw), false).is_err());
+        assert!(parse(Some(""), true).is_err());
+        for field in ["adapter_uid", "adapter_gid"] {
+            let mut bad = config.clone();
+            bad[field] = 0.into();
+            assert!(Startup::parse(Some(&bad.to_string()), "https://pds.example", true).is_err());
+        }
         for (field, value) in [
-            ("owner", "did:web:agent.example"),
+            ("owner", "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"),
+            ("agent", "did:web:agent.example"),
             ("receipt_pin_hex", &hex::encode(pin)),
             ("host_pin_hex", &hex::encode([9; 32])),
             ("socket", "relative/proof.sock"),

@@ -1,4 +1,4 @@
-//! Private Chat decision controller. No public mount.
+//! Private Chat decision controller. Opt-in account review only.
 //! An authenticated Chat adapter supplies the pickup and OAuth commitments.
 //! The browser never selects a subject, scope, host, redirect or client.
 //! Configure a dedicated approval signing key, separate from receipt TLS.

@@ -23,7 +23,7 @@ impl PrivateProof {
             .review_routes()
             .with_state(app.clone())
             .layer(axum::middleware::from_fn_with_state(app.ratelimit.clone(), crate::ratelimit::layer));
-        Ok((account, c.serve_authenticated_proof(app, socket, adapter_uid)))
+        Ok((crate::server::public_boundary(account), c.serve_authenticated_proof(app, socket, adapter_uid)))
     }
 }
 
@@ -176,7 +176,10 @@ mod tests {
             for path in ["/private/chat/start", "/private/chat/prove"] {
                 assert_eq!(account.clone().oneshot(get(path)).await.unwrap().status(), StatusCode::NOT_FOUND);
             }
-            let status = account.oneshot(get("/account/chat/review")).await.unwrap().status();
+            let public = crate::server::public_router(app).merge(account);
+            let spoofed = axum::http::Request::post("/private/chat/prove").body(axum::body::Body::empty()).unwrap();
+            assert_eq!(public.clone().oneshot(spoofed).await.unwrap().status(), StatusCode::NOT_FOUND);
+            let status = public.oneshot(get("/account/chat/review")).await.unwrap().status();
             assert!(status.is_client_error() && status != StatusCode::NOT_FOUND);
             let task = tokio::spawn(listener);
             assert!(ProofSocket::submit_proof(&path, uid, group, [0; 32], [0; 64]).await.is_err());

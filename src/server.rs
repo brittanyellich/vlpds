@@ -799,6 +799,11 @@ pub fn public_router(app: &Arc<xrpc::App>) -> axum::Router {
         Some(mount) => router.merge(xrpc::with_http_layers(mount.routes(app.clone()), app)),
         None => router,
     };
+    public_boundary(router)
+}
+
+/// Wrap separately mounted account routes before any authentication or rate limiting.
+pub(crate) fn public_boundary(router: axum::Router) -> axum::Router {
     router.layer(axum::middleware::from_fn(
         |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
             let p = req.uri().path();

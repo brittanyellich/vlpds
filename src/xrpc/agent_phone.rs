@@ -9,6 +9,8 @@ mod grants;
 mod participant;
 mod review;
 pub use participant::ParticipantSession;
+#[cfg(unix)]
+pub mod startup;
 mod transport;
 use super::{
     agent_binding::{observe, PairStatus},

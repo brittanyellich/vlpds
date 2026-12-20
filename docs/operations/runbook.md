@@ -301,8 +301,10 @@ table, and the [metric gaps](https://github.com/jazware/vlpds/blob/main/ops/RUNB
 This is a **single-node offline** recovery command for an operator who already
 controls the PDS storage. It interrupts service for every account on that node.
 Never run it beside another writer or against a shared multi-node deployment.
-Startup can reclaim the node lease. The confirmation flag is your assertion
-of exclusive access, not a lock. Do not give this command or service secrets
+The command refuses an existing node lease. A regular server restart can
+still reclaim the lease while the command runs. Keep automatic restarts off
+and verify exclusive access independently of the confirmation flag.
+Do not give this command or service secrets
 to agents. No account page, review configuration, host adapter or socket is
 required. Disabling the review listener alone does not revoke grants.
 
@@ -316,6 +318,10 @@ required. Disabling the review listener alone does not revoke grants.
    there are no other writers. Keep the original service environment,
    node identity, storage configuration and key references. Leave review
    unset and the adapter stopped. Do not pass secrets on the command line.
+   The command refuses any existing lease for this node, even if it looks
+   expired. After a crash, use normal server recovery and clean shutdown.
+   Never bypass a refusal by changing the node ID or deleting the lease.
+   This check cannot detect other node IDs or replace exclusive access.
 3. From the service account on the host, invoke the same binary with the
    normal persistent storage flags plus the two flags below. The example
    assumes the service configuration is supplied through its environment.

@@ -626,7 +626,12 @@ impl Cluster {
     /// (`version::refuse`) before it touches anything else, or right after
     /// its lease write (then deleting it).
     pub async fn join(cfg: ClusterConfig, store: Store) -> anyhow::Result<Arc<Cluster>> {
-        Self::join_inner(cfg, store, None).await
+        Self::join_inner(cfg, store, false, None).await
+    }
+
+    /// Offline recovery must never take the normal fast restart path.
+    pub(crate) async fn join_offline(cfg: ClusterConfig, store: Store) -> anyhow::Result<Arc<Cluster>> {
+        Self::join_inner(cfg, store, true, None).await
     }
 
     /// Tests run `before_lease` (a race) between the first level check and
@@ -634,6 +639,7 @@ impl Cluster {
     async fn join_inner(
         cfg: ClusterConfig,
         store: Store,
+        offline: bool,
         before_lease: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     ) -> anyhow::Result<Arc<Cluster>> {
         let log_id = format!("{}.{}", cfg.node_id, vlatproto::tid::now_micros());
@@ -720,13 +726,12 @@ impl Cluster {
         if let Some(f) = before_lease {
             f.await;
         }
-        let mut mode = c.read_own_lease().await?;
+        let mut mode = c.read_own_lease(offline).await?;
         loop {
             let (writer, claim_etag) = c.claim_writer().await?;
             c.writer = writer;
             c.lease.write().writer = writer;
-            c.join_lease(&mut mode).await?;
-            mode = if_match(c.lease_etag.read().clone());
+            c.join_lease(&mut mode, offline).await?;
             // A claim is taken over only while its holder has no lease:
             // rewriting it now changes its ETag, so a joiner that read it
             // before our lease existed fails its CAS instead of sharing our id.
@@ -735,6 +740,11 @@ impl Cluster {
             match c.put_json(&wpath, &confirmed, if_match(claim_etag)).await {
                 Ok(_) => break,
                 Err(e) if is_conflict(&e) => {
+                    // Only retry against the exact lease this join just wrote.
+                    // Offline admission stops if that conditional update loses.
+                    let own = c.lease_etag.read().clone();
+                    anyhow::ensure!(!offline || own.is_some(), "missing offline lease ETag");
+                    mode = if_match(own);
                     tracing::warn!(writer, "writer id taken over before our lease existed; claiming another");
                 }
                 Err(e) => return Err(e.into()),
@@ -776,7 +786,7 @@ impl Cluster {
     /// presumed our previous incarnation dead fenced its log and deletes
     /// the lease once its shards moved), and a write can fail in transit:
     /// then read it again and retry, a bounded number of times.
-    async fn join_lease(&self, mode: &mut PutMode) -> anyhow::Result<()> {
+    async fn join_lease(&self, mode: &mut PutMode, offline: bool) -> anyhow::Result<()> {
         let mut retries = 0;
         loop {
             let e = match self.write_lease(mode.clone()).await {
@@ -796,6 +806,11 @@ impl Cluster {
                     Stored::Ours(None) | Stored::Gone | Stored::Theirs => {}
                 }
             }
+            // A failed confirmation retry must not become a fresh create
+            // if another process removed our lease in the meantime.
+            if offline && matches!(mode, PutMode::Update(_)) {
+                return Err(e);
+            }
             if !(moved || in_transit) || retries == JOIN_LEASE_RETRIES {
                 return Err(e);
             }
@@ -806,18 +821,22 @@ impl Cluster {
             } else {
                 tracing::warn!(attempt = retries, "our join's lease write failed: reading it again: {e:#}");
             }
-            *mode = self.read_own_lease().await?;
+            *mode = self.read_own_lease(offline).await?;
         }
     }
 
     /// How to write our lease over `nodes/{our id}`. Another incarnation's
     /// is fenced first: if it still runs, its next PUT collides and it
     /// fail-stops; everything it acked is before the fence and replayed.
-    async fn read_own_lease(&self) -> anyhow::Result<PutMode> {
+    async fn read_own_lease(&self, offline: bool) -> anyhow::Result<PutMode> {
         let path = self.path(&format!("nodes/{}", self.cfg.node_id));
         let Some((l, etag)) = self.get_json::<NodeLease>(&path).await? else {
             return Ok(PutMode::Create);
         };
+        // Clean shutdown removes the row. Even an apparently expired lease
+        // can renew between a read and fencing. Never adopt a row found
+        // here for offline admission, even on a retry.
+        anyhow::ensure!(!offline, "node lease present; require a clean PDS shutdown before offline recovery");
         if l.log_id != self.log_id {
             self.fence_as(&l.log_id, Some("restart")).await?;
             // its merged firehose (if it still runs) settles no further
@@ -3263,6 +3282,66 @@ mod tests {
         PutPayload::from(data)
     }
 
+    #[tokio::test]
+    async fn offline_join_refuses_live_incarnation_before_fencing_and_allows_clean_restart() {
+        let store = Store::memory(None);
+        let id = "offline-active";
+        let mut config = cfg(id);
+        config.ttl = Duration::from_secs(60);
+        config.lease_key_gap = Some(Duration::ZERO);
+        let active = join(config.clone(), store.clone()).await.unwrap();
+        let before = active.read_lease(id).await.unwrap().unwrap();
+        assert!(Cluster::join_offline(config.clone(), store.clone()).await.is_err());
+        assert_eq!(active.read_lease(id).await.unwrap().unwrap(), before);
+        let (_, hd) = host();
+        active.renew(&hd).await;
+        assert!(active.read_lease(id).await.unwrap().unwrap().renewals > before.renewals);
+        active.shutdown(&hd).await.unwrap();
+        let recovery = Cluster::join_offline(config, store).await.unwrap();
+        recovery.shutdown(&hd).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_join_retries_writer_confirmation_without_stranding_its_lease() {
+        let stalls = Arc::new(Stalls::default());
+        let store = Store { raw: stalls.clone(), ..Store::memory(None) };
+        let id = "offline-confirm";
+        stalls.arm("conflict-update", "writers/");
+        let node = Cluster::join_offline(cfg(id), store.clone()).await.unwrap();
+        assert_eq!(stalls.stalled.load(Ordering::SeqCst), 1);
+        assert_eq!(node.read_lease(id).await.unwrap().unwrap().log_id, node.log_id);
+        let (_, hd) = host();
+        node.shutdown(&hd).await.unwrap();
+        assert!(node.read_lease(id).await.unwrap().is_none());
+        let retry = Cluster::join_offline(cfg(id), store).await.unwrap();
+        retry.shutdown(&hd).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_join_does_not_recreate_a_lease_lost_during_confirmation() {
+        let stalls = Arc::new(Stalls::default());
+        let store = Store { raw: stalls.clone(), ..Store::memory(None) };
+        stalls.arm("conflict-update", "writers/");
+        stalls.arm("delete-before-update", "nodes/");
+        assert!(Cluster::join_offline(cfg("offline-lost"), store).await.is_err());
+        assert_eq!(stalls.stalled.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn offline_join_refuses_an_apparently_expired_lease_that_renews() {
+        let store = Store::memory(None);
+        let id = "offline-renew";
+        let active = join(skewed(id, -60_000), store.clone()).await.unwrap();
+        let prior = active.read_lease(id).await.unwrap().unwrap();
+        let (_, hd) = host();
+        assert!(Cluster::join_offline(cfg(id), store).await.is_err());
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        active.renew(&hd).await;
+        let current = active.read_lease(id).await.unwrap().unwrap();
+        assert_eq!(current.log_id, prior.log_id);
+        assert!(current.renewals > prior.renewals);
+    }
+
     /// Renewals are timed, validity is exported, a lost CAS is counted, and
     /// a restart that fences its previous (unfenced) incarnation counts a
     /// takeover. Counters are process-wide: checked for growth.
@@ -4021,7 +4100,12 @@ mod tests {
             if self.take("put", location.as_ref()) {
                 tokio::time::sleep(STALL).await;
             }
-            if self.take("conflict", location.as_ref()) {
+            if matches!(&opts.mode, PutMode::Update(_)) && self.take("delete-before-update", location.as_ref()) {
+                self.inner.delete(location).await?;
+            }
+            if self.take("conflict", location.as_ref())
+                || (matches!(&opts.mode, PutMode::Update(_)) && self.take("conflict-update", location.as_ref()))
+            {
                 return Err(object_store::Error::Precondition {
                     path: location.to_string(),
                     source: "armed conflict".into(),
@@ -5178,7 +5262,7 @@ mod tests {
         let raise = Box::pin(async move {
             assert_eq!(n.finalize_level(2, "op").await.unwrap().active, 2, "the joiner had no lease yet");
         });
-        let r = Cluster::join_inner(levels(&old_id, 1, 1), store.clone(), Some(raise)).await;
+        let r = Cluster::join_inner(levels(&old_id, 1, 1), store.clone(), false, Some(raise)).await;
         assert!(r.is_err(), "refused after its lease write");
         assert_eq!(refused(&old_id).len(), 1);
         assert!(!objects(&store, "nodes").await.iter().any(|o| o.ends_with(&old_id)), "its lease is deleted");

@@ -3,6 +3,9 @@ use super::*;
 use crate::space::rows::Policy;
 use crate::xrpc::space_policy::live_space;
 
+const NOTEBOOK: &str = "social.crate.planner.notebook";
+const TASK: &str = "social.crate.planner.task";
+const PLANNER_TOOL: &str = "read_own_task_cid";
 const BOARD: &str = "social.crate.projects.boardSpace";
 const EVENT: &str = "social.crate.projects.event";
 const PROJECT_TOOL: &str = "read_own_project_revision";
@@ -23,18 +26,23 @@ pub(in crate::xrpc) fn grant(creds: &Credentials) -> Option<Space> {
     let p = scopes.single_space_permission()?;
     let key = &p.skey;
     let owner = &p.authority;
-    let (kind, collection, action, access) =
-        if cfg!(feature = "mcp-projects-read") && p.space_type == BOARD && vlatproto::syntax::valid_did(owner) {
-            (BOARD, EVENT, "read_self", SpaceAccess::ReadSelf)
-        } else if cfg!(feature = "mcp-chat-read") && p.space_type == ROOM && vlatproto::syntax::valid_did(owner) {
-            (ROOM, MESSAGE, "read", SpaceAccess::Read)
-        } else if cfg!(feature = "mcp-document-read") && owner == did {
-            (KIND, COLLECTION, "read_self", SpaceAccess::ReadSelf)
-        } else if cfg!(feature = "mcp-shared-document") && vlatproto::syntax::valid_did(owner) {
-            (KIND, COLLECTION, "read", SpaceAccess::Read)
-        } else {
-            return None;
-        };
+    let (kind, collection, action, access) = if cfg!(feature = "mcp-planner-read")
+        && p.space_type == NOTEBOOK
+        && owner == did
+        && vlatproto::syntax::valid_did(owner)
+    {
+        (NOTEBOOK, TASK, "read_self", SpaceAccess::ReadSelf)
+    } else if cfg!(feature = "mcp-projects-read") && p.space_type == BOARD && vlatproto::syntax::valid_did(owner) {
+        (BOARD, EVENT, "read_self", SpaceAccess::ReadSelf)
+    } else if cfg!(feature = "mcp-chat-read") && p.space_type == ROOM && vlatproto::syntax::valid_did(owner) {
+        (ROOM, MESSAGE, "read", SpaceAccess::Read)
+    } else if cfg!(feature = "mcp-document-read") && owner == did {
+        (KIND, COLLECTION, "read_self", SpaceAccess::ReadSelf)
+    } else if cfg!(feature = "mcp-shared-document") && vlatproto::syntax::valid_did(owner) {
+        (KIND, COLLECTION, "read", SpaceAccess::Read)
+    } else {
+        return None;
+    };
     if !(1..=128).contains(&key.len())
         || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         || !scopes.has(&format!("space:{kind}?authority={owner}&skey={key}&collection={collection}&action={action}"))
@@ -47,7 +55,9 @@ pub(in crate::xrpc) fn grant(creds: &Credentials) -> Option<Space> {
 }
 
 fn tool_name(space: &Space, reader: &str) -> &'static str {
-    if space.space_type == BOARD {
+    if space.space_type == NOTEBOOK {
+        PLANNER_TOOL
+    } else if space.space_type == BOARD {
         PROJECT_TOOL
     } else if space.space_type == ROOM {
         CHAT_TOOL
@@ -59,6 +69,11 @@ fn tool_name(space: &Space, reader: &str) -> &'static str {
 }
 
 pub(in crate::xrpc) fn list(space: &Space, reader: &str) -> J {
+    if space.space_type == NOTEBOOK {
+        return json!({"tools":[{"name":PLANNER_TOOL,"description":"Verify one pinned task in your personal notebook and return its CID only.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["rkey","cid"],
+            "properties":{"rkey":{"type":"string","pattern":"^[2-7a-j][2-7a-z]{12}$"},"cid":{"type":"string","minLength":59,"maxLength":59}}}}]});
+    }
     if space.space_type == BOARD {
         return json!({"tools":[{"name":PROJECT_TOOL,"description":"Verify one pinned self-authored Projects event and return its revision.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["rkey","cid"],
@@ -84,6 +99,9 @@ async fn visible(app: &App, space: &Space, reader: &str, author: &str, path: &st
         || !row.policy.app_authorized(None)
         || super::super::server::ctl(app, author).await.ok()?.has_takedown(&takedown_name(&space.sid, path))
     {
+        return None;
+    }
+    if space.space_type == NOTEBOOK && (!matches!(row.policy, Policy::Personal) || reader != space.authority) {
         return None;
     }
     if matches!(space.space_type.as_str(), ROOM | BOARD)
@@ -140,6 +158,11 @@ async fn read(
             return None;
         }
         (author, MESSAGE, "text", MAX_MESSAGE)
+    } else if space.space_type == NOTEBOOK {
+        if args.len() != 2 || !crate::lexicon::valid_tid(key) {
+            return None;
+        }
+        (reader, TASK, "", 59)
     } else if space.space_type == BOARD {
         let (board, revision) = key.rsplit_once('-')?;
         if args.len() != 2
@@ -178,7 +201,14 @@ async fn read(
     if record["$type"] != collection || (chat && !crate::lexicon::valid_datetime(record["createdAt"].as_str()?)) {
         return None;
     }
-    let text = if collection == EVENT {
+    let text = if collection == TASK {
+        if record["title"].as_str()?.len() > 256
+            || !matches!(record["status"].as_str()?, "open" | "inProgress" | "done" | "waiting" | "dropped")
+        {
+            return None;
+        }
+        cid.to_string()
+    } else if collection == EVENT {
         let event = &record["event"];
         let board = event["board"].as_str()?;
         let revision = event["change"]["revision"].as_u64()?;

@@ -989,7 +989,12 @@ impl ScopeSet {
         .then_some(key)
     }
 
-    #[cfg(any(feature = "mcp-document-read", feature = "mcp-chat-read", feature = "mcp-projects-read"))]
+    #[cfg(any(
+        feature = "mcp-document-read",
+        feature = "mcp-chat-read",
+        feature = "mcp-projects-read",
+        feature = "mcp-planner-read"
+    ))]
     pub(crate) fn single_space_permission(&self) -> Option<&SpacePermission> {
         let [Permission::Space(p)] = self.perms.as_slice() else { return None };
         (self.raw.len() == 2 && self.has("atproto")).then_some(p)

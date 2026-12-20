@@ -25,6 +25,8 @@ fn mcp_content_scope_is_disjoint() {
     assert_eq!(grant(&oauth(did, &s)).is_some(), cfg!(feature = "mcp-document-read"));
     let room = format!("atproto space:{ROOM}?authority={did}&skey=one&collection={MESSAGE}&action=read");
     assert_eq!(grant(&oauth(did, &room)).is_some(), cfg!(feature = "mcp-chat-read"));
+    let notebook = format!("atproto space:{NOTEBOOK}?authority={did}&skey=self&collection={TASK}&action=read_self");
+    assert_eq!(grant(&oauth(did, &notebook)).is_some(), cfg!(feature = "mcp-planner-read"));
     let board = format!("atproto space:{BOARD}?authority={did}&skey=one&collection={EVENT}&action=read_self");
     assert_eq!(grant(&oauth(did, &board)).is_some(), cfg!(feature = "mcp-projects-read"));
     for bad in [
@@ -47,7 +49,8 @@ async fn seed(app: &Arc<App>, did: &str) -> Space {
 
 async fn seed_kind(app: &Arc<App>, did: &str, kind: &str) -> Space {
     let writer = oauth(did, &format!("atproto space:{kind}?authority={did}&skey=one&action=read_self&manage=create"));
-    let input = json!({"spaceType":kind,"skey":"one","policy":{"$type":"com.atproto.memberspace.policy"}});
+    let policy = if kind == NOTEBOOK { "com.atproto.personalspace.policy" } else { "com.atproto.memberspace.policy" };
+    let input = json!({"spaceType":kind,"skey":"one","policy":{"$type":policy}});
     let Json(row) =
         test_request(crate::xrpc::space_policy::create_space(State(app.clone()), Auth(writer), Json(input)))
             .await
@@ -567,4 +570,122 @@ async fn projects_denial_matrix() {
     author.db.delete(&td).await.unwrap();
     ctl_changed(app, &member);
     assert!(check().await == baseline);
+}
+
+#[cfg(feature = "mcp-planner-read")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planner_denial_matrix() {
+    use crate::xrpc::server::{ctl_changed, TAKEDOWN};
+    let s = TestServer::spawn_with(|c| c.spaces = true).await;
+    let did = s.create_account("planner").await.did;
+    let other = s.create_account("other").await.did;
+    let app = &s.app;
+    let space = seed_kind(app, &did, NOTEBOOK).await;
+    let scope = format!("atproto space:{NOTEBOOK}?authority={did}&skey=one&collection={TASK}&action=read_self");
+    let creds = oauth(&did, &scope);
+    assert_eq!(grant(&creds).unwrap().uri, space.uri);
+    assert_eq!(list(&space, &did)["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(list(&space, &did)["tools"][0]["name"], PLANNER_TOOL);
+    assert!(grant(&oauth(&other, &scope)).is_none());
+    for invalid in [
+        scope.replace("read_self", "read"),
+        scope.replace("one", "*"),
+        scope.replace(NOTEBOOK, "ink.fieldnotes.vault"),
+        scope.replace(TASK, "ink.fieldnotes.page"),
+        scope.replace(TASK, "ink.fieldnotes.block"),
+        scope.replace(TASK, "social.crate.planner.day"),
+        format!("{scope} transition:generic"),
+    ] {
+        assert!(grant(&oauth(&did, &invalid)).is_none());
+    }
+    let key = "3222222222222";
+    let task = json!({"$type":TASK,"title":MARKER,"status":"open","goal":MARKER});
+    let mut params = put(app, &space, &did, TASK, key, task.clone()).await;
+    params["name"] = json!(PLANNER_TOOL);
+    let check = || run(app, &creds, &space, &params);
+    let baseline = check().await;
+    assert!(baseline == json!({"content":[{"type":"text","text":params["arguments"]["cid"]}]}));
+    denied(run(app, &oauth(&did, &scope.replace("one", "self")), &space, &params).await);
+    for (k, v) in [
+        ("author", json!(other)),
+        ("cid", json!("a".repeat(59))),
+        ("rkey", json!([key])),
+        ("collection", json!("ink.fieldnotes.page")),
+    ] {
+        let mut q = params.clone();
+        q["arguments"][k] = v;
+        denied(run(app, &creds, &space, &q).await);
+    }
+    for (k, value) in [
+        ("z222222222222", task.clone()),
+        ("3222222222223", json!({"$type":TASK,"status":"open"})),
+        ("3222222222224", json!({"$type":TASK,"status":"other","title":MARKER})),
+        ("3222222222225", json!({"$type":TASK,"status":"open","title":"x".repeat(257)})),
+        ("3222222222226", json!({"$type":TASK,"status":"open","title":MARKER,"extra":"x".repeat(32768)})),
+    ] {
+        let mut q = put(app, &space, &did, TASK, k, value).await;
+        q["name"] = json!(PLANNER_TOOL);
+        denied(run(app, &creds, &space, &q).await);
+    }
+    let p = app.partition(&did).ok().unwrap();
+    let db = &p.db;
+    let path = format!("{TASK}/{key}");
+    let record = state::space_record_key(&did, &space.sid, &path);
+    let original = db.get(&record).await.unwrap().unwrap();
+    for collection in ["ink.fieldnotes.page", "ink.fieldnotes.block", "social.crate.planner.day"] {
+        let mut value = task.clone();
+        value["$type"] = json!(collection);
+        let mut q = put(app, &space, &did, collection, key, value).await;
+        q["name"] = json!(PLANNER_TOOL);
+        let raw =
+            db.get(state::space_record_key(&did, &space.sid, &format!("{collection}/{key}"))).await.unwrap().unwrap();
+        db.put(&record, raw).await.unwrap();
+        denied(run(app, &creds, &space, &q).await);
+        db.put(&record, original.clone()).await.unwrap();
+    }
+    let policy = state::space_key(&did, &space.sid);
+    let mut row = crate::space::rows::SpaceRow::decode(&db.get(&policy).await.unwrap().unwrap()).unwrap();
+    row.policy = Policy::member_defaults();
+    let mut changes =
+        vec![(policy.clone(), Some(row.encode())), (policy.clone(), None), (policy, Some(b"bad".to_vec().into()))];
+    let account = state::account_key(&did);
+    let raw = db.get(&account).await.unwrap().unwrap();
+    for status in ["deactivated", "takendown"] {
+        let mut a: J = serde_json::from_slice(&raw).unwrap();
+        a["status"] = json!(status);
+        changes.push((account.clone(), Some(serde_json::to_vec(&a).unwrap().into())));
+    }
+    put(app, &space, &did, TASK, "3222222222227", json!({"$type":TASK,"title":MARKER,"status":"done"})).await;
+    let replacement =
+        db.get(state::space_record_key(&did, &space.sid, &format!("{TASK}/3222222222227"))).await.unwrap().unwrap();
+    changes.push((record, Some(replacement)));
+    let td = state::private_key(&did, &format!("{TAKEDOWN}{}", takedown_name(&space.sid, &path)));
+    changes.push((td.clone(), Some(b"{}".to_vec().into())));
+    for (k, v) in changes {
+        let old = db.get(&k).await.unwrap();
+        let reached = std::cell::Cell::new(false);
+        let result = read(app, &creds, &space, &params, async {
+            if let Some(bytes) = v {
+                db.put(&k, bytes).await.unwrap();
+            } else {
+                db.delete(&k).await.unwrap();
+            }
+            if k == td {
+                ctl_changed(app, &did);
+            }
+            reached.set(true);
+        })
+        .await;
+        assert!(reached.get() && result.is_none());
+        denied(check().await);
+        if let Some(bytes) = old {
+            db.put(&k, bytes).await.unwrap();
+        } else {
+            db.delete(&k).await.unwrap();
+        }
+        if k == td {
+            ctl_changed(app, &did);
+        }
+        assert!(check().await == baseline);
+    }
 }

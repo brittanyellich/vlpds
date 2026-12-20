@@ -67,8 +67,8 @@ rechecks the original request and issued scope, public client, current token,
 absolute deadline and stop barrier before lookup and release.
 
 Call `list_vaults`, `get_vault_info` or `list_pages` with an empty arguments
-object. Only the assigned vault is listed. An absent authority info/self name
-is unknown. Titles are untrusted. This local-only member-space pilot scans
+object. Only the assigned vault is listed. The authority info/self display record is optional. Its absence
+returns an explicit `name: null` (display as unknown). A failed lookup or malformed record denies access. Titles are untrusted. This local-only member-space pilot scans
 the authority and current local writers. No cross-PDS reads, Space MAC keys,
 page bodies, previews, chat tools, cursors or writes. Authorization or writer
 lookup errors stop the read. More than 32 member rows is refused. Over 64

@@ -741,6 +741,7 @@ async fn vault_list_boundary() {
     p.db.put(&k, member).await.unwrap();
     assert_eq!(snapshot("list_vaults").await.unwrap()["vaults"].as_array().unwrap().len(), 1);
     assert!(snapshot("read_page").await.is_none());
+    assert_eq!(snapshot("get_vault_info").await.unwrap().get("name"), Some(&J::Null));
     let info = "ink.fieldnotes.info";
     put(app, &space, &owner, info, "self", json!({"$type":info,"name":"Notebook"})).await;
     assert_eq!(snapshot("get_vault_info").await.unwrap()["name"], "Notebook");

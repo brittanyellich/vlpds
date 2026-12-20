@@ -94,6 +94,9 @@ pub(super) async fn snapshot(app: &App, s: &Space, did: &str, name: &str) -> Opt
         "get_vault_info" => {
             let p = app.partition(&s.authority).ok()?;
             let key = state::space_record_key(&s.authority, &s.sid, "ink.fieldnotes.info/self");
+            // The optional display record is not proof of access. An absent
+            // record has an explicit unknown name. Storage errors still deny.
+            result["name"] = J::Null;
             if let Some(raw) = p.db.get(key).await.ok()? {
                 load_head(spaces(app).ok()?, &p, &s.authority, s).await.ok()??;
                 let info = decode(&raw, INFO)?;

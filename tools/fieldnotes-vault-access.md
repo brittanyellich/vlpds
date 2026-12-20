@@ -77,6 +77,46 @@ result. Stop on incomplete. Never infer absence from a partial result.
 
 Two bounded scans detect observed changes. They cannot give a transactional snapshot across repositories. There is no further I/O after the final comparison.
 
+## Local page preview (off by default)
+
+The separate `mcp-vault-page` build includes the metadata tools. It adds
+`read_page({"rkey":"<approved-key>"})` only for the operator-pinned
+`VLPDS_MCP_PAGE_RKEY`. The exact whole-vault read grant and public client
+checks still apply. This pin restricts the tool only. A vault token can
+still read channels directly. Never accept a URI, writer, collection,
+pagination cursor or an alternate vault from the caller.
+
+The authority and current writers must be local. Resolve competing page
+and block versions across those writers by clock, updatedAt and writer DID
+before filtering out moved or deleted blocks. Sort by position then rkey.
+The response contains untrusted plain text and revision provenance for each
+winning record. Facets, previews and attachments are excluded. No page CID
+alone authenticates an assembled document. Storage reads validate record
+CIDs locally. No remote getRecord call or Space MAC is used. Cross-PDS work
+requires a separate reviewed credential and MAC path.
+
+Stop on unavailable access or incomplete output. Do not infer a blank page.
+A scan covers at most 256 page and block versions, counting blocks across
+the vault to detect moves. The per-record ceiling is 8 KiB, with at most 64
+visible blocks and 32 KiB of serialized page data. Exceeding those limits
+returns only an incomplete marker. Writer lookup and policy errors deny
+the request. The two-pass comparison is not a transaction. This build
+does not add a deployment option or authorize model delivery.
+
+### Required before activation
+
+Treat all titles and blocks as untrusted data, including the winning version
+from the owner or another writer. A title cannot change the pinned key, start
+a tool call or authorize another read. Do not render active links or previews.
+
+PR 4 must add private, content-free audit receipts to the reviewed client
+before activation. Allow only opaque agent, vault, client and grant references,
+operation, time, outcome and revocation evidence. Never record titles, bodies,
+raw record keys, credentials or proofs. Exercise success, denial, incomplete
+and revoke paths with synthetic markers. Verify stored client, edge, PDS,
+trace and audit records before any real page trial. Local trace tests alone
+do not clear this gate.
+
 ## Single-use client and audit
 
 `tools/mcp-record-client/vault-card.mjs` exports a host-side trial function.

@@ -94,7 +94,7 @@ function fixture(card, fault = '') {
   const seen = new Set()
   const calls = []
   const f = {
-    calls, revoked: false,
+    calls, revoked: false, tokenRequests: 0,
     async consent(scope) {
       const client = loopback(callback, limited, scope)
       const auth = await client.authorize(did, { scope })
@@ -148,6 +148,7 @@ function fixture(card, fault = '') {
       assert.equal(proof.ath, hash('fixture-access'))
       const { id, method, params } = await req.json()
       calls.push(method)
+      if (f.revoked) return new Response(null, { status: 403 })
       if (method === 'notifications/initialized') return new Response(null, { status: 202 })
       let result
       if (method === 'initialize') result = { protocolVersion: '2025-11-25', capabilities: { tools: {} } }
@@ -182,6 +183,7 @@ function fixture(card, fault = '') {
       return Response.json({})
     }
     assert.equal(url.pathname, '/token')
+    f.tokenRequests++
     assert.ok(form.get('code_verifier'))
     return Response.json({ sub: did, token_type: 'DPoP', scope, expires_in: 3600,
       access_token: 'fixture-access', refresh_token: 'fixture-refresh' })
@@ -224,3 +226,24 @@ for (const fault of [...Object.keys(faults), 'changed', 'extra tool', 'cursor', 
     else assert.equal(f.calls.filter(m => m === 'tools/call').length, 1)
   })
 }
+
+
+test('synthetic owner revoke denies one discovery request without refresh or reconnect', async () => {
+  const card = cases[0]
+  const f = fixture(card)
+  const session = await f.consent(card.scope)
+  try {
+    const discover = id => session.fetchHandler('/mcp', {
+      method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list', params: {} }),
+    })
+    assert.equal((await discover(1)).status, 200)
+    f.revoked = true
+    assert.equal((await session.getTokenInfo(false)).expired, false)
+    assert.equal((await discover(2)).status, 403)
+    assert.deepEqual(f.calls, ['tools/list', 'tools/list'])
+    assert.equal(f.tokenRequests, 1)
+  } finally {
+    await session.signOut()
+  }
+})

@@ -281,18 +281,23 @@ mod tests {
             })
         };
         let policy = json!({"spaceType":DOCUMENTS,"skey":"notes","policy":{"$type":"com.atproto.memberspace.policy"}});
-        let Json(row) = crate::xrpc::space_policy::create_space(State(s.app.clone()), writer(), Json(policy))
-            .await
-            .map_err(|e| e.error)
-            .unwrap();
+        let Json(row) = crate::ratelimit::test_request(crate::xrpc::space_policy::create_space(
+            State(s.app.clone()),
+            writer(),
+            Json(policy),
+        ))
+        .await
+        .map_err(|e| e.error)
+        .unwrap();
         let space = row["space"].as_str().unwrap().to_owned();
         let body = json!({"repo":a.did,"space":space,"collection":collection,"rkey":key,
             "record":{"$type":collection,"text":"private-marker"},"validate":false});
         let input = RecordBody::new("com.atproto.space.createRecord", body.to_string().into_bytes());
-        let Json(created) = crate::xrpc::space::create_record(State(s.app.clone()), writer(), input)
-            .await
-            .map_err(|e| e.error)
-            .unwrap();
+        let Json(created) =
+            crate::ratelimit::test_request(crate::xrpc::space::create_record(State(s.app.clone()), writer(), input))
+                .await
+                .map_err(|e| e.error)
+                .unwrap();
         let scope = format!("atproto space:{DOCUMENTS}?authority={}&skey=notes&action=read_self", a.did);
         for (target, ok) in [(space.clone(), true), (space.replace("/notes", "/other"), false)] {
             let creds = Credentials::OAuth {

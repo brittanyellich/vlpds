@@ -801,7 +801,8 @@ pub(super) async fn document_revision(
     let repo = creds.did()?.to_owned();
     let parsed = Space::parse(&space).ok()?;
     let collection = "social.crate.experimental.document";
-    let hidden = takedown_name(&parsed.sid, &format!("{collection}/{rkey}"));
+    let path = format!("{collection}/{rkey}");
+    let hidden = takedown_name(&parsed.sid, &path);
     let visible = async || -> Option<()> {
         available(&app, &repo, false).await.ok()?;
         assert_space_open(&app, &parsed, false).await.ok()?;
@@ -817,7 +818,13 @@ pub(super) async fn document_revision(
     let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await.ok()?;
     let record: J = serde_json::from_slice(&bytes).ok()?;
     visible().await?;
-    Some(record["cid"].as_str()?.to_owned())
+    // A delete need not set a takedown marker. Reject a missing or changed row.
+    let p = app.partition(&repo).ok()?;
+    let key = state::space_record_key(&repo, &parsed.sid, &path);
+    let current = p.db.get(key).await.ok()??;
+    let (cid, _) = state::record_value_parts(&current).ok()?;
+    let cid = cid.to_string();
+    (record["cid"].as_str()? == cid).then_some(cid)
 }
 
 async fn get_record(

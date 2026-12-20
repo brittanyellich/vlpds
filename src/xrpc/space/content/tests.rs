@@ -894,8 +894,45 @@ async fn vault_page_denial_matrix() {
         ctl_changed(app, author);
         assert!(check().await == Some(view.clone()));
     }
+    // Missing text must not resurrect an older writer's version.
+    let mut divider = row("d", 2, "");
+    divider["kind"] = json!("divider");
+    divider.as_object_mut().unwrap().remove("text");
+    put(app, &s, &owner, block, "divider", row("d", 1, "forbidden")).await;
+    put(app, &s, &writer, block, "divider", divider).await;
+    let marked = check().await.unwrap();
+    let item = &marked["blocks"][2];
+    assert_eq!(item["textMissing"], true);
+    assert!(item.get("text").is_none() && !marked.to_string().contains("forbidden"));
+    // Populate synthetic storage directly to isolate the scan boundary.
+    let writer_part = app.partition(&writer).ok().unwrap();
+    let other =
+        writer_part.db.get(state::space_record_key(&writer, &s.sid, &format!("{block}/moved"))).await.unwrap().unwrap();
+    for i in 0..257 {
+        writer_part
+            .db
+            .put(state::space_record_key(&writer, &s.sid, &format!("{block}/other{i}")), other.clone())
+            .await
+            .unwrap();
+    }
+    assert!(check().await == Some(marked));
     for i in 0..6 {
         put(app, &s, &owner, block, &format!("big{i}"), row("c", 1, &"x".repeat(6000))).await;
+    }
+    assert_eq!(check().await.unwrap(), json!({"incomplete":true}));
+    // Exceed the page budget with tombstones, independently of output size.
+    for i in 0..6 {
+        db.delete(state::space_record_key(&owner, &s.sid, &format!("{block}/big{i}"))).await.unwrap();
+    }
+    assert_eq!(check().await.unwrap()["incomplete"], false);
+    let gone =
+        writer_part.db.get(state::space_record_key(&writer, &s.sid, &format!("{block}/gone"))).await.unwrap().unwrap();
+    for i in 0..257 {
+        writer_part
+            .db
+            .put(state::space_record_key(&writer, &s.sid, &format!("{block}/deleted{i}")), gone.clone())
+            .await
+            .unwrap();
     }
     assert_eq!(check().await.unwrap(), json!({"incomplete":true}));
 }

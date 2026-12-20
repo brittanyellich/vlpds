@@ -173,6 +173,9 @@ name = "level_gating"
 path = "tests/level_gating.rs"
 required-features = ["test-level"]
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["user"] }
+
 # Thin LTO + 16 codegen units: fat LTO with 1 unit spent ~2.5-3 min of
 # every image build in a single-threaded link on builders CI shares, for
 # this runtime (A/B on a 16-core Zen 5 box, bench/results/buildspeed-ab-2026-10-03:

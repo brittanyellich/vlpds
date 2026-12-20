@@ -3,7 +3,9 @@ use super::*;
 use vlatproto::syntax::valid_rkey;
 
 const BLOCK: &str = "ink.fieldnotes.block";
-const MAX_ROWS: usize = 256;
+const MAX_PAGE_ROWS: usize = 256;
+// No page index. Bound total work independently of the page budget.
+const MAX_SCAN_ROWS: usize = 2048;
 const MAX_BYTES: usize = 32 * 1024;
 
 pub(super) fn with_tool(mut result: J) -> J {
@@ -81,6 +83,7 @@ async fn snapshot(app: &App, s: &Space, did: &str, key: &str) -> Option<J> {
     if title.len() > 3000 {
         return Some(incomplete());
     }
+    let mut page_rows = revisions.len();
     let mut winners = BTreeMap::<String, Version>::new();
     // The winner can move a block away from this page. Filtering first
     // would resurrect text from an old revision.
@@ -94,7 +97,7 @@ async fn snapshot(app: &App, s: &Space, did: &str, key: &str) -> Option<J> {
                 .ok()?;
         let mut first = true;
         while let Some(row) = rows.next_batch(1).await.ok()?.first() {
-            if revisions.len() >= MAX_ROWS {
+            if revisions.len() >= MAX_SCAN_ROWS {
                 return Some(incomplete());
             }
             if first {
@@ -113,6 +116,12 @@ async fn snapshot(app: &App, s: &Space, did: &str, key: &str) -> Option<J> {
             if !valid_rkey(v.data["page"].as_str()?) {
                 return None;
             }
+            if v.data["page"] == key {
+                page_rows += 1;
+                if page_rows > MAX_PAGE_ROWS {
+                    return Some(incomplete());
+                }
+            }
             revisions.push(json!([BLOCK, id, v.source()]));
             if winners.get(id).is_none_or(|old| old.order < v.order) {
                 winners.insert(id.to_owned(), v);
@@ -129,8 +138,13 @@ async fn snapshot(app: &App, s: &Space, did: &str, key: &str) -> Option<J> {
         if kind.len() > 64 || indent > 8 {
             return None;
         }
-        let mut item =
-            json!({"rkey":id,"source":v.source(),"text":v.data["text"].as_str()?,"kind":kind,"indent":indent});
+        let mut item = json!({"rkey":id,"source":v.source(),"kind":kind,"indent":indent});
+        // Preserve the winning block and distinguish omitted text from an
+        // explicit empty string. A malformed value still fails closed.
+        match v.data.get("text") {
+            Some(text) => item["text"] = json!(text.as_str()?),
+            None => item["textMissing"] = json!(true),
+        }
         if let Some(checked) = v.data.get("checked") {
             item["checked"] = json!(checked.as_bool()?);
         }

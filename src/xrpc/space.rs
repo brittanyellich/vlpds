@@ -235,6 +235,11 @@ fn write_result(op: &str, r: &XResult<impl Sized>) {
     metrics::space_write(op, result);
 }
 
+#[cfg(all(test, feature = "mcp-space-revision"))]
+pub(super) async fn seed_revision(app: AppState, auth: Auth, body: RecordBody) -> XResult<Json<J>> {
+    create_record(app, auth, body).await
+}
+
 async fn create_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -> XResult<Json<J>> {
     let r = create_record_inner(&app, &creds, body).await;
     write_result("createRecord", &r);
@@ -787,6 +792,44 @@ struct RecordQ {
     repo: String,
     collection: String,
     rkey: String,
+}
+
+// Reuse the XRPC authorization and record visibility checks. Refuse inactive
+// accounts and hidden Spaces even where self-read would permit them.
+#[cfg(feature = "mcp-space-revision")]
+pub(super) async fn document_revision(
+    app: Arc<App>,
+    creds: Credentials,
+    space: String,
+    rkey: String,
+) -> Option<String> {
+    let repo = creds.did()?.to_owned();
+    let parsed = Space::parse(&space).ok()?;
+    let collection = "social.crate.experimental.document";
+    let path = format!("{collection}/{rkey}");
+    let hidden = takedown_name(&parsed.sid, &path);
+    let visible = async || -> Option<()> {
+        available(&app, &repo, false).await.ok()?;
+        assert_space_open(&app, &parsed, false).await.ok()?;
+        super::space_policy::live_space(&app, &parsed).await.ok()?;
+        if super::server::ctl(&app, &repo).await.ok()?.has_takedown(&hidden) {
+            return None;
+        }
+        Some(())
+    };
+    visible().await?;
+    let q = RecordQ { space, repo: repo.clone(), collection: collection.into(), rkey };
+    let response = get_record(State(app.clone()), SpaceAuth(creds), HeaderMap::new(), Query(q)).await.ok()?;
+    let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await.ok()?;
+    let record: J = serde_json::from_slice(&bytes).ok()?;
+    visible().await?;
+    // A delete need not set a takedown marker. Reject a missing or changed row.
+    let p = app.partition(&repo).ok()?;
+    let key = state::space_record_key(&repo, &parsed.sid, &path);
+    let current = p.db.get(key).await.ok()??;
+    let (cid, _) = state::record_value_parts(&current).ok()?;
+    let cid = cid.to_string();
+    (record["cid"].as_str()? == cid).then_some(cid)
 }
 
 async fn get_record(

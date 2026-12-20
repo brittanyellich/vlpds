@@ -975,6 +975,20 @@ impl ScopeSet {
         self.raw.len() == 1 && self.has("atproto")
     }
 
+    #[cfg(feature = "mcp-space-revision")]
+    // Deliberately restrict this pilot to the key subset in the companion
+    // space-check client. Other valid protocol keys remain out of scope.
+    pub(crate) fn exact_self_read_key(&self, did: &str, kind: &str) -> Option<&str> {
+        let [Permission::Space(p)] = self.perms.as_slice() else { return None };
+        let key = p.skey.as_str();
+        (self.raw.len() == 2
+            && self.has("atproto")
+            && (1..=128).contains(&key.len())
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && self.has(&format!("space:{kind}?authority={did}&skey={key}&action=read_self")))
+        .then_some(key)
+    }
+
     pub fn has(&self, scope: &str) -> bool {
         self.raw.iter().any(|s| s == scope)
     }

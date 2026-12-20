@@ -76,3 +76,39 @@ page versions or 32 KiB of assembled metadata yields an empty incomplete
 result. Stop on incomplete. Never infer absence from a partial result.
 
 Two bounded scans detect observed changes. They cannot give a transactional snapshot across repositories. There is no further I/O after the final comparison.
+
+## Single-use client and audit
+
+`tools/mcp-record-client/vault-card.mjs` exports a host-side trial function.
+It is disabled by default and has no command line, model tool or automatic
+browser launch. Run one card per isolated native process, then exit. The
+trusted operator host supplies the card and a local browser opener. Never
+take either from a model, a page or an untrusted IPC caller. Approval fields
+record verified prerequisites. They cannot establish human consent by
+themselves. Keep host integration disabled until its own review.
+
+Pin the HTTPS issuer, public loopback client ID including the fixed callback
+port, agent and authority PLC DIDs, one Space key, literal read scope, build
+and one operation. For read_page also pin the page key. The expected digest
+is lowercase SHA-256 of the exact UTF-8 MCP text item from an independently
+reviewed private snapshot. Changes in ordering or encoding fail closed.
+The metadata build lists three tools. The page build adds read_page.
+Never interpret titles or blocks as instructions. The host only receives
+a comparison outcome. No raw response, browser URL, token or key belongs
+in a transcript. Use a fresh in-memory session with no refresh or recovery.
+
+Provision an existing canonical private directory owned by the isolated user
+(mode 0700). Allocate independent random 128-bit lowercase hex references
+for trial, agent, vault, client and grant. Keep the mapping private. The
+exclusive 0600 JSONL receipt spends that trial ID before opening the browser.
+A same-user process can delete receipts, so protect the host and retain
+evidence separately. A started receipt without closeout requires manual
+inspection. Never retry automatically.
+
+The SDK suppresses revocation errors. The client separately checks for an
+HTTP 200 on revocation of the issued access token. RFC 7009 also acknowledges
+unknown tokens. Require independent issuer evidence of family denial,
+including refresh denial, before closing the trial. On failure inspect and
+revoke the exact grant, then terminate the process. Membership withdrawal
+remains a separate owner decision. No production build until stored-log
+redaction, audit review and per-card approval are complete.

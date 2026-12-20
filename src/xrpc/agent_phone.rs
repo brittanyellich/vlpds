@@ -1,4 +1,4 @@
-//! Private Chat decision controller. No public mount.
+//! Private Chat decision controller. Opt-in account review only.
 //! An authenticated Chat adapter supplies the pickup and OAuth commitments.
 //! The browser never selects a subject, scope, host, redirect or client.
 //! Configure a dedicated approval signing key, separate from receipt TLS.
@@ -9,6 +9,8 @@ mod grants;
 mod participant;
 mod review;
 pub use participant::ParticipantSession;
+#[cfg(unix)]
+pub mod startup;
 mod transport;
 use super::{
     agent_binding::{observe, PairStatus},

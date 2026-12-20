@@ -157,3 +157,25 @@ grants extra rights. The service must be able to set that group explicitly
 on the socket. Check mode 0660 and test denial from an unrelated account.
 The adapter calls `ProofSocket::submit_proof` on the pinned peer stream.
 Before enabling, check stored traces on both services using synthetic inputs.
+
+### Binary configuration
+
+Leave `VLPDS_CHAT_REVIEW` unset to keep the pilot off. On Unix the operator
+can provide one JSON object. Missing fields, unknown fields, invalid pins
+and disabled rate limits prevent startup. Never put secrets in this object.
+
+- `owner` and `agent` are distinct PLC DIDs.
+- `host_key_hex` is the raw Ed25519 public key. `host_pin_hex` and
+  `receipt_pin_hex` are independently reviewed SHA-256 SPKI digests.
+  All three values encode 32 bytes in hex. The two keys must differ.
+- `client`, `resource` and `redirect` are the exact registered HTTPS URLs
+  on the same origin. Preserve the resource path.
+- `socket` names the canonical protected socket above. `adapter_uid` and
+  `adapter_gid` identify the dedicated adapter user and its exclusive group.
+  Verify group membership and ACLs independently before activation.
+
+This enables the pilot retention timer and the account review endpoint.
+Only the private socket serves start and proof. The process supervises both
+listeners. Unsetting the variable and restarting disables the mount but
+does not revoke previously issued grants. This configuration does not
+supply the Chat adapter, enrollment or pickup.

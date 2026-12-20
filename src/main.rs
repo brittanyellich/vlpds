@@ -1601,10 +1601,30 @@ async fn run(args: Args) -> anyhow::Result<()> {
         }
         None => kek_config(&args)?,
     };
+    // An unset variable is the only off state. Never silently ignore
+    // malformed operator input or include the supplied JSON in diagnostics.
+    let raw_chat = std::env::var_os("VLPDS_CHAT_REVIEW");
+    #[cfg(not(unix))]
+    if raw_chat.is_some() {
+        anyhow::bail!("Chat review requires Unix peer authentication");
+    }
+    #[cfg(unix)]
+    let chat = vlpds::xrpc::agent_phone::startup::Startup::parse(
+        raw_chat
+            .as_ref()
+            .map(|value| value.to_str().ok_or_else(|| anyhow::anyhow!("invalid Chat review configuration")))
+            .transpose()?,
+        args.public_url.trim_end_matches('/'),
+        !args.no_rate_limits,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid Chat review configuration"))?;
     let cfg = Config {
         public_url: args.public_url.clone(),
         preview_oauth_client,
         agent_owner_consent,
+        #[cfg(unix)]
+        legacy_pilot: chat.as_ref().map(|settings| settings.pilot.clone()),
+        #[cfg(not(unix))]
         legacy_pilot: None,
         agent_dispatch: None,
         agent_discovery: None,
@@ -1828,6 +1848,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         None => None,
     };
     let app = server::build(cfg).await?;
+    #[cfg(unix)]
+    let review = match chat {
+        Some(s) => Some(s.proof.mount(app.clone(), &s.socket, s.adapter_uid, s.adapter_gid).await?),
+        None => None,
+    };
     if let Some(c) = app.node.shard_disk_cache() {
         tracing::info!(dir = %c.dir.display(), shard_mb = c.shard_bytes >> 20, "SST disk cache (per shard)");
     }
@@ -1878,6 +1903,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
     if let Some(callback) = preview_callback {
         router = router.merge(callback);
     }
+    // Only the account router joins HTTP. Poll the private listener in
+    // the same supervisor so a listener exit cannot leave review running.
+    #[cfg(unix)]
+    let private_review = match review {
+        Some((account, listener)) => {
+            router = router.merge(account);
+            Some(listener)
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    let private_review: Option<std::future::Pending<std::io::Result<()>>> = None;
     let opts = server::public_serve_options(&app);
     let mut serving = tokio::spawn(server::serve_with(listener, router, opts));
     tokio::select! {
@@ -1887,6 +1924,16 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 None => std::future::pending().await,
             }
         } => r?,
+        result = async {
+            match private_review {
+                Some(listener) => listener.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            serving.abort();
+            result?;
+            anyhow::bail!("private Chat listener exited")
+        },
         r = &mut serving => r?,
         _ = shutdown_signal() => {
             if let Some(task) = preview_cleanup {

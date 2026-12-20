@@ -181,7 +181,11 @@ receipt before reading data. Admission does not imply a successful result.
 Recheck at release. No XRPC audit reader. Restrict storage inspection to
 administrators. Use a dedicated random 32-byte server HMAC key per pilot.
 Rotate at least every 90 days and on suspected exposure by stopping issuance,
-revoking the card, reconciling receipts, changing keys and consenting anew.
+revoking the approval and its OAuth session, and reconciling receipts.
+Confirm access and refresh are denied and no live card session remains
+before changing the key. Then obtain fresh consent for a new session.
+Never rotate in place with a live session. The keyed network budget would
+treat the same session as new and could send a second alert within an hour.
 Do not reuse signing, encryption or session secrets.
 
 Receipts contain time, fixed operation, admission decision and an HMAC of

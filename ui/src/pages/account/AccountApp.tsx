@@ -10,6 +10,7 @@ import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
 import { loadSession, Overview } from './Overview'
 import { CreateAgent } from './CreateAgent'
+import { ChatReview } from './ChatReview'
 import { GroupChat, OwnerChatConsentCallback, RoomInvitation } from './GroupChat'
 import { Identity } from './Identity'
 import { Security } from './Security'
@@ -81,6 +82,7 @@ function SignedIn({ p }: { p: string }) {
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
   else if (p === '/account/agents/new') page = <AgentSignup />
+  else if (p === '/account/chat-review') page = <ChatReview key={s.did} session={s} />
   else if (p === '/account/group-chat') page = <GroupChat key={s.did} />
   else if ((m = match('/account/group-chat/chat-consent/:operation', p))) page = <OwnerChatConsentCallback operation={m.operation} />
   else if ((m = match('/account/group-chat/invite/:owner/:operation', p))) page = <RoomInvitation key={p} owner={m.owner} operation={m.operation} />

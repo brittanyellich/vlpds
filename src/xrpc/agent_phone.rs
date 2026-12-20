@@ -269,6 +269,25 @@ impl Controller {
     pub async fn page(&self, app: &App, owner: &Credentials, headers: &HeaderMap) -> XResult<Response> {
         let (review, _, _) = self.load(app).await?;
         let csrf = self.browser(app, owner, headers, &review).await?;
+        // The account UI carries the full session on both requests. Return
+        // only display fields and form bindings, never the private reservation.
+        if headers.get(header::ACCEPT).is_some_and(|v| v == "application/json") {
+            use axum::response::IntoResponse;
+            let t = &review.terms;
+            return Ok((
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::VARY, "Accept"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                axum::Json(serde_json::json!({
+                    "owner": t.pilot.owner, "agent":t.pilot.agent, "client":t.client,
+                    "resource":t.resource,"redirect":t.redirect,"policy":t.policy,
+                    "host":hex::encode(t.pilot.host_spki_sha256),"csrf":csrf,"digest":hex::encode(t.digest()?)
+                })),
+            )
+                .into_response());
+        }
         Ok(oauth::html(
             app,
             StatusCode::OK,
@@ -618,6 +637,23 @@ mod tests {
         assert!(html.contains("current and future rooms"));
         let csrf = html.split("name=\"csrf\" value=\"").nth(1).unwrap().split('"').next().unwrap();
         let digest = html.split("name=\"digest\" value=\"").nth(1).unwrap().split('"').next().unwrap();
+        let mut json_headers = headers.clone();
+        json_headers.insert(header::ACCEPT, "application/json".parse().unwrap());
+        assert!(c.page(app, &other, &json_headers).await.is_err());
+        assert!(c
+            .page(app, &owner, &HeaderMap::from_iter([(header::ACCEPT, "application/json".parse().unwrap())]))
+            .await
+            .is_err());
+        let json = c.page(app, &owner, &json_headers).await.map_err(|e| e.message).unwrap();
+        assert_eq!(json.headers()[header::CACHE_CONTROL], "no-store");
+        let view: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(json.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(view.as_object().unwrap().len(), 9);
+        assert_eq!(view["owner"], pilot.owner);
+        assert_eq!(view["agent"], pilot.agent);
+        assert_eq!(view["policy"], POLICY);
+        assert_eq!(view["csrf"], csrf);
+        assert_eq!(view["digest"], digest);
         let auth = |password| PasswordApproval { digest, password, factor: None };
         let expected: [u8; 32] = hex::decode(digest).unwrap().try_into().unwrap();
         let epoch = server::auth_epoch(app, &pilot.owner).await.map_err(|e| e.message).unwrap();

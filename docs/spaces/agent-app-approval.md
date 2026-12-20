@@ -247,3 +247,18 @@ credentials automatically. The final attempt consumes the local slot.
 After restart or failure, wait up to five minutes for the durable fence.
 Enrollment grants no Chat access. Check stored traces for credential
 redaction before enabling any account form.
+
+### Account controls
+
+The opt-in account service exposes `GET /account/chat/control/stop` and
+`GET /account/chat/control/<family>` for the active owner and matching device.
+The family identifier is 32 lowercase hexadecimal characters. It is distinct
+from the opaque access handle. A GET only renders confirmation. POST the
+action-specific CSRF form to the same URL from the same origin with the
+full account session. Never include credentials in URLs. The agent can
+read its own private receipts at `GET /account/chat/receipts`.
+
+Stop or disconnect before disabling review. Removing the listener does
+not revoke access. An independent emergency stop remains a prerequisite
+for activation. The account UI must supply full session authentication
+on both the confirmation read and the submission.

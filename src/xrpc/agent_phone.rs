@@ -865,6 +865,34 @@ mod tests {
         assert!(c.control(app, &owner, &headers, Control::Disconnect(1), &csrf).await.is_err());
         assert!(c.receipts(app, &owner).await.is_err());
         assert!(c.receipts(app, &other).await.is_ok());
+        let (fresh, _) = server::create_session_tokens(app, &pilot.owner, None, false, None, None, None)
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+        let control = |path: &str, origin: &str, post: bool| {
+            let req = axum::http::Request::builder()
+                .method(if post { "POST" } else { "GET" })
+                .uri(format!("/account/chat/{path}"))
+                .header(header::AUTHORIZATION, format!("Bearer {fresh}"))
+                .header(header::COOKIE, "vlpds-device=dev-example")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(if post { format!("csrf={csrf}") } else { String::new() }))
+                .unwrap();
+            c.clone().review_routes().with_state(app.clone()).oneshot(req)
+        };
+        for path in ["control/stop", "control/00000000000000000000000000000001"] {
+            let page = control(path, &c.issuer, false).await.unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+            assert_eq!(page.headers()[header::CACHE_CONTROL], "private, no-store");
+        }
+        assert!(!control("receipts", &c.issuer, false).await.unwrap().status().is_success());
+        for path in ["control/1", "control/00000000000000000000000000000001", "control/STOP"] {
+            assert!(!control(path, &c.issuer, true).await.unwrap().status().is_success());
+        }
+        assert!(!control("control/stop", "https://other.example", true).await.unwrap().status().is_success());
+        assert!(c.receipts(app, &other).await.is_ok());
+        assert_eq!(control("control/stop", &c.issuer, true).await.unwrap().status(), StatusCode::OK);
         assert!(c.control(app, &owner, &headers, Control::Stop, &csrf).await.is_ok());
         assert!(c.control(app, &owner, &headers, Control::Stop, &csrf).await.is_ok());
         assert!(c.receipts(app, &other).await.is_err());

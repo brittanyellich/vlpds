@@ -37,6 +37,12 @@ export function prepareDeployment(env, artifact, { preflight = false } = {}) {
     if (Object.hasOwn(config.vars, name)) throw new Error('Agent secrets must not be configuration vars');
   }
   // Never inherit a previous pilot from the saved deployment configuration.
+  // Shared documents also compile self reads, so defer that build until the features split.
+  const feature = env.MCP_FEATURE || 'base';
+  if (feature !== 'base' && (!env.MCP_READ_DID || ![
+    'mcp-space-revision', 'mcp-document-read',
+    'mcp-chat-read', 'mcp-projects-read', 'mcp-planner-read',
+  ].includes(feature))) throw new Error('Invalid MCP build selection');
   delete config.vars.MCP_READ_DID;
   if (env.MCP_READ_DID) {
     if (OPERATION !== 'deploy' || runtime !== 'pds-runtime' || !/^did:plc:[a-z2-7]{24}$/.test(env.MCP_READ_DID)) {
@@ -57,7 +63,7 @@ export function prepareDeployment(env, artifact, { preflight = false } = {}) {
     if (!/^[a-f0-9]{40}$/.test(env.GITHUB_SHA ?? '')) throw new Error('Exact source revision required');
     if (preflight) {
       config.containers[0].images.pds = { dockerfile: '../../Dockerfile', build_context: '../..',
-        build_vars: { ...(env.MCP_READ_DID ? { VLPDS_FEATURES: 'mcp-record-pilot' } : {}), VLPDS_RUNTIME_STAGE: runtime, VLPDS_GIT_REV: env.GITHUB_SHA } };
+        build_vars: { ...(env.MCP_READ_DID ? { VLPDS_FEATURES: feature === 'base' ? 'mcp-record-pilot' : feature } : {}), VLPDS_RUNTIME_STAGE: runtime, VLPDS_GIT_REV: env.GITHUB_SHA } };
       return config;
     }
     validateArtifact(artifact, runtime, env.GITHUB_SHA);
@@ -79,6 +85,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (process.argv[2] === '--verify-desired') {
       const config = JSON.parse(readFileSync('.ci-deployment.json', 'utf8'));
       console.log(verifyDesired(config, JSON.parse(readFileSync(process.argv[3], 'utf8'))));
+    } else if (process.argv[2] === '--build-feature') {
+      const plan = prepareDeployment(process.env, undefined, { preflight: true });
+      process.stdout.write(plan.containers[0].images.pds.build_vars.VLPDS_FEATURES ?? '');
     } else if (process.argv[2] === '--preflight') {
       prepareDeployment(process.env, undefined, { preflight: true });
     } else {

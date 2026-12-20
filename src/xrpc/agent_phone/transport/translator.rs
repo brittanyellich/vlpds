@@ -142,7 +142,7 @@ async fn translate(path: &std::path::Path, uid: u32, gid: u32, req: Request<Body
         }
     };
     tokio::pin!(exchange);
-    tokio::select! {biased; result=&mut exchange=>result, result=conn=>{result.map_err(|_|denied())?;exchange.await}}
+    tokio::select! {biased; result=&mut exchange=>result, _=conn=>exchange.await}
 }
 
 #[cfg(test)]

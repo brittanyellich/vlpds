@@ -56,7 +56,8 @@ export function ChatEnrollment({ session }: { session: Session }) {
     <form method="post" onSubmit={e => { e.preventDefault(); void advance() }}>
       {phase === 'confirm' && <>
         <p>Host verified. Sign in once as the agent.</p>
-        <Field label="Agent password"><input required ref={password} type="password" autoComplete="off" /></Field>
+        <input hidden readOnly type="text" autoComplete="username" value={view.agent} />
+        <Field label="Agent password"><input required ref={password} type="password" autoComplete="new-password" /></Field>
         <Field label="Agent verification code if required"><input ref={factor} autoComplete="one-time-code" /></Field>
       </>}
       <button type="submit" className="btn primary" disabled={busy}>{busy ? 'Working…' : phase === 'begin' ? 'Begin enrollment' : phase === 'ready' ? 'Check host proof' : 'Enroll agent'}</button>

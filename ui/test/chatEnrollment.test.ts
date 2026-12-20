@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { enrollmentIntent, enrollmentStep } from '../src/lib/chatEnrollment.ts'
 
@@ -47,4 +48,13 @@ test('reject mismatched accounts and invalid host pins', async t => {
     next = { ...pilot, ...change }
     await assert.rejects(enrollmentIntent(session, signal))
   }
+})
+
+test('confirmation pairs the password with the agent DID, never the owner login', () => {
+  const page = readFileSync(new URL('../src/pages/account/ChatEnrollment.tsx', import.meta.url), 'utf8')
+  const confirmation = page.split("{phase === 'confirm' && <>")[1]?.split('</>')[0]
+  assert.ok(confirmation)
+  assert.match(confirmation, /<input hidden readOnly type="text" autoComplete="username" value=\{view\.agent\} \/>/)
+  assert.match(confirmation, /type="password" autoComplete="new-password"/)
+  assert.doesNotMatch(confirmation, /view\.owner|current-password/)
 })

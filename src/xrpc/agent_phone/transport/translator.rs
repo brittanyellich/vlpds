@@ -189,12 +189,20 @@ mod tests {
             gid,
         )
         .unwrap();
+        let client_der = B64.encode(&client);
         let request = |adapter: HostTranslator, route: &'static str, body: String| {
             let connector = connector.clone();
+            let leaf = client_der.clone();
             let listener = &listen;
             async move {
                 let (stream, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
-                let task = tokio::spawn(async move { adapter.serve_one(accepted.unwrap().0).await });
+                let task = tokio::spawn(async move {
+                    crate::agent_trace::checked(
+                        &[&leaf, "host.example", &B64.encode([3; 64]), &B64.encode([2; 32]), "SYNTH-body"],
+                        adapter.serve_one(accepted.unwrap().0),
+                    )
+                    .await
+                });
                 let mut tls = connector.connect("localhost".try_into().unwrap(), stream.unwrap()).await.unwrap();
                 let wire=format!("POST /v1/chat/{route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
                 let _ = tls.write_all(wire.as_bytes()).await;
@@ -204,6 +212,7 @@ mod tests {
             }
         };
         let body = serde_json::json!({"signature":B64.encode([3;64])}).to_string();
+        assert!(request(adapter.clone(), "prove", "SYNTH-body".into()).await.0.starts_with("HTTP/1.1 403"));
         let mut bad = adapter.clone();
         bad.client = [1; 32];
         let (reply, result) = request(bad, "enrollment/prove", body.clone()).await;

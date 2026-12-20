@@ -248,7 +248,10 @@ mod tests {
         // Simulate losing the command after the durable stop but before OAuth cleanup.
         stop(app, &Credentials::Session { did: owner.clone() }, &agent).await.map_err(|e| e.message).unwrap();
         assert!(app.get_private(&agent, &session).await.map_err(|e| e.message).unwrap().is_some());
-        let first = operator_stop(app, &agent).await.map_err(|e| e.message).unwrap();
+        let first = crate::agent_trace::checked(&[&agent, &owner, "synthetic", "fixture"], operator_stop(app, &agent))
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
         assert_eq!(first["status"], "stopped");
         assert!(app.get_private(&agent, &session).await.map_err(|e| e.message).unwrap().is_none());
         assert!(check(app, &agent, 7).await.is_err());

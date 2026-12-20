@@ -265,7 +265,10 @@ mod tests {
         assert_eq!(result.as_object().unwrap().len(), 1);
         let ready = format!("decision=ready&csrf={}", result["csrf"].as_str().unwrap());
         assert_eq!(call(ready.clone(), &c.issuer).await.unwrap().status(), StatusCode::ACCEPTED);
-        let confirm = format!("decision=confirm&csrf={}&password=wrong", result["csrf"].as_str().unwrap());
+        let confirm = format!(
+            "decision=confirm&csrf={}&password=SYNTH-password&factor=SYNTH-factor",
+            result["csrf"].as_str().unwrap()
+        );
         assert!(!call(begin, &c.issuer).await.unwrap().status().is_success());
         assert!(!call(confirm.clone(), &c.issuer).await.unwrap().status().is_success());
         let challenge =
@@ -282,11 +285,25 @@ mod tests {
             .status()
             .is_success());
         assert!(e.slot.lock().await.is_some());
-        crate::ratelimit::test_request(async {
-            assert!(!call(confirm.clone(), &c.issuer).await.unwrap().status().is_success());
-            assert!(e.slot.lock().await.is_none());
-            assert!(!call(confirm, &c.issuer).await.unwrap().status().is_success());
-        })
+        crate::ratelimit::test_request(crate::agent_trace::checked(
+            &[
+                "SYNTH-password",
+                "SYNTH-factor",
+                "decision=confirm",
+                &token,
+                "dev-example",
+                result["csrf"].as_str().unwrap(),
+                &B64.encode(sig.as_ref()),
+                &B64.encode(&challenge),
+            ],
+            async {
+                assert!(!call(format!("{confirm}&decision=begin"), &c.issuer).await.unwrap().status().is_success());
+                assert!(e.slot.lock().await.is_some());
+                assert!(!call(confirm.clone(), &c.issuer).await.unwrap().status().is_success());
+                assert!(e.slot.lock().await.is_none());
+                assert!(!call(confirm, &c.issuer).await.unwrap().status().is_success());
+            },
+        ))
         .await;
         assert!(app.get_private(&pilot.agent, agent_legacy::KEY).await.map_err(err)?.is_none());
         crate::server::shutdown(app).await;

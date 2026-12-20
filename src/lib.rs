@@ -4,6 +4,8 @@
 extern crate self as vlpds;
 #[cfg(test)]
 mod agent_mounted_fixture;
+#[cfg(test)]
+mod agent_trace;
 
 pub mod admin_proxy;
 pub mod agent_a2a;

@@ -103,10 +103,37 @@ mod tests {
         };
         let cookie = "vlpds-device=dev-example";
         let review = json!({"action":"review","agent":agent.did});
-        let preview = post(&owner.access, &s.url, cookie, review).await.unwrap();
+        let foreign = s.create_account("foreign").await;
+        fence::initialize(app, &other.did, &foreign.did).await.map_err(|e| e.message).unwrap();
+        let foreign_review = json!({"action":"review","agent":foreign.did});
+        assert_eq!(post(&owner.access, &s.url, cookie, foreign_review).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let mut stale = device.clone();
+        stale.accounts[0].authenticated_at -= 8 * 86400;
+        store::put_device(app, &stale).await.unwrap();
+        assert_eq!(post(&owner.access, &s.url, cookie, review.clone()).await.unwrap().status(), StatusCode::FORBIDDEN);
+        store::put_device(app, &device).await.unwrap();
+
+        // Capture the serving future, not the HTTP client in another task.
+        use tower::ServiceExt;
+        let traced = |data: &serde_json::Value| {
+            let req = axum::http::Request::post("/account/agent-stop")
+                .header(header::AUTHORIZATION, format!("Bearer {}", owner.access))
+                .header(header::ORIGIN, &s.url)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(data.to_string()))
+                .unwrap();
+            routes().with_state(app.clone()).oneshot(req)
+        };
+        let capture = [&owner.access[..], "dev-example", &agent.did, &owner.did, "SYNTH-body"];
+        let malformed = json!({"action":"review","agent":agent.did,"extra":"SYNTH-body"});
+        let bad = crate::agent_trace::checked(&capture, traced(&malformed)).await.unwrap();
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+        let preview = crate::agent_trace::checked(&capture, traced(&review)).await.unwrap();
         assert_eq!(preview.status(), StatusCode::OK);
         assert_eq!(preview.headers()["cache-control"], "private, no-store");
-        let view: serde_json::Value = preview.json().await.unwrap();
+        let view: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(preview.into_body(), 2048).await.unwrap()).unwrap();
         let stop = json!({"action":"stop","agent":agent.did,"csrf":view["csrf"]});
         for (token, origin, device, body) in [
             (&agent.access, s.url.as_str(), cookie, stop.clone()),
@@ -120,11 +147,19 @@ mod tests {
         assert!(fence::login_guard(app, &agent.did).await.is_ok());
         assert!(fence::complete_stop(app, &owner.did, &agent.did, [0; 32]).await.is_err());
         let mut prior = None;
-        for _ in 0..2 {
-            assert_eq!(
-                post(&owner.access, &s.url, cookie, stop.clone()).await.unwrap().status(),
-                StatusCode::NO_CONTENT
-            );
+        for attempt in 0..2 {
+            let status = if attempt == 0 {
+                crate::agent_trace::checked(
+                    &[&owner.access, "dev-example", view["csrf"].as_str().unwrap()],
+                    traced(&stop),
+                )
+                .await
+                .unwrap()
+                .status()
+            } else {
+                post(&owner.access, &s.url, cookie, stop.clone()).await.unwrap().status()
+            };
+            assert_eq!(status, StatusCode::NO_CONTENT);
             let epoch = server::auth_epoch(app, &agent.did).await.map_err(|e| e.message).unwrap();
             if let Some(previous) = prior.replace(epoch.clone()) {
                 assert_eq!(epoch, previous);

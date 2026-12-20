@@ -771,26 +771,8 @@ mod tests {
         .await;
         // Exercise the actual POST extractor, owner authentication and verifier.
         use tower::ServiceExt;
-        use tracing::instrument::WithSubscriber;
-        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let sink = capture.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || Sink(sink.clone()))
-            .finish();
         let router = c.clone().review_routes().with_state(app.clone());
-        crate::ratelimit::test_request(async {
-            tracing::info!("capture-active");
+        crate::ratelimit::test_request(crate::agent_trace::checked(&["SYNTH-password", "SYNTH-factor", csrf, digest, token.as_str(), "dev-example", "decision=approve"],async {
             for suffix in ["","&decision=deny"] {
                 let mut req=axum::http::Request::post("/account/chat/review")
                     .body(axum::body::Body::from(format!("csrf={csrf}&digest={digest}&decision=approve&password=SYNTH-password&factor=SYNTH-factor{suffix}"))).unwrap();
@@ -801,12 +783,7 @@ mod tests {
                 assert_eq!(result.status(),StatusCode::FORBIDDEN);
                 assert!(axum::body::to_bytes(result.into_body(),1024).await.unwrap().is_empty());
             }
-        }.with_subscriber(subscriber)).await;
-        let logs = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
-        assert!(logs.contains("capture-active"));
-        for marker in ["SYNTH-password", "SYNTH-factor", csrf, digest, token.as_str()] {
-            assert!(!logs.contains(marker), "credential in review traces");
-        }
+        })).await;
         let deny_form = || Decision { csrf, approve: false };
         let mut foreign = headers.clone();
         foreign.insert(header::ORIGIN, "https://other.example".parse().unwrap());

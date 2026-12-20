@@ -2213,6 +2213,8 @@ async fn refresh_grant(
         return Err(OAuthError::invalid_dpop_proof("DPoP proof does not match the expected JKT"));
     }
     let now = now_secs();
+    #[cfg(feature = "mcp-vault-list")]
+    super::vault_gate::network(app, &s, ip.as_deref().and_then(|value| value.parse().ok())).await;
     if now - s.created_at > client.session_lifetime() {
         store::delete_session(app, &s.did, &s.id).await?;
         return Err(OAuthError::invalid_grant("Session expired"));
@@ -2263,6 +2265,8 @@ async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(),
         if let Some(s) = store::get_session(app, &r.did, &r.session_id).await? {
             if r.authentic(&k.refresh, &s) && s.client_id == client.id {
                 store::delete_session(app, &s.did, &s.id).await?;
+                #[cfg(feature = "mcp-vault-list")]
+                super::vault_gate::closed(app, &s.did, &s.id, "grant_revoked").await;
             }
         }
     } else if let Ok(jwt) = k.server.verify(tok, "at+jwt") {
@@ -2270,6 +2274,8 @@ async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(),
             if let Some(s) = store::get_session(app, did, sid).await? {
                 if s.client_id == client.id {
                     store::delete_session(app, did, sid).await?;
+                    #[cfg(feature = "mcp-vault-list")]
+                    super::vault_gate::closed(app, did, sid, "grant_revoked").await;
                 }
             }
         }
@@ -2280,6 +2286,8 @@ async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(),
             if code_matches(&req, tok) && req.client_id == client.id {
                 if let Some((did, sid)) = &req.consumed {
                     store::delete_session(app, did, sid).await?;
+                    #[cfg(feature = "mcp-vault-list")]
+                    super::vault_gate::closed(app, did, sid, "grant_revoked").await;
                 }
                 store::put_request(app, &rid, None).await?;
             }
@@ -2451,6 +2459,13 @@ pub(super) async fn verify_dpop_session(app: &App, token: &str, parts: &Parts) -
             if s.id.starts_with("ses-vault1-") {
                 #[cfg(not(feature = "mcp-vault-list"))]
                 return Err(dpop_fail("invalid_token", "Access denied"));
+                #[cfg(feature = "mcp-vault-list")]
+                super::vault_gate::network(
+                    app,
+                    &s,
+                    crate::ratelimit::request_client_ip(&parts.headers, &parts.extensions, &app.ratelimit.trusted),
+                )
+                .await;
                 #[cfg(feature = "mcp-vault-list")]
                 if parts.uri.path() != "/mcp" || super::vault_gate::guard(app, &s).await.is_none() {
                     let _ = super::vault_gate::authorize(app, &s, "denied", "").await;

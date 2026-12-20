@@ -21,6 +21,8 @@ use axum::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
+pub(crate) const SHARED_CALLER_WARNING: &str =
+    "The key is held in my Mac user account, so any agent or compromised program on this Mac could copy it and use it from elsewhere until it is revoked or expires. Other agents on this Mac can use this access. The audit records which client read, not which agent asked.";
 const KEY: &str = "vault-read/v1/approval";
 const AUDIT: &str = "vault-read/v1/audit";
 const TTL: i64 = 14 * 86400;
@@ -38,10 +40,19 @@ static DROPPED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
     prometheus::register_int_counter!("vlpds_vault_alerts_dropped_total", "Undelivered vault alerts").unwrap()
 });
 
-fn alert(tx: &tokio::sync::mpsc::Sender<Alert>, event: Alert) {
+async fn alert(tx: &tokio::sync::mpsc::Sender<Alert>, event: Alert) {
     use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
     static NEXT: AtomicI64 = AtomicI64::new(0);
-    if tx.try_send(event).is_err() {
+    // Retry a full channel once with a bounded wait. A closed channel cannot recover.
+    use tokio::sync::mpsc::error::TrySendError;
+    let delivered = match tx.try_send(event) {
+        Ok(()) => true,
+        Err(TrySendError::Closed(_)) => false,
+        Err(TrySendError::Full(event)) => {
+            matches!(tokio::time::timeout(std::time::Duration::from_millis(100), tx.send(event)).await, Ok(Ok(())))
+        }
+    };
+    if !delivered {
         DROPPED.inc();
         let now = now_secs();
         let next = NEXT.load(Relaxed);
@@ -54,6 +65,8 @@ fn alert(tx: &tokio::sync::mpsc::Sender<Alert>, event: Alert) {
 pub enum Alert {
     Denied,
     AuditFailure,
+    AdmissionLimit,
+    NetworkChanged,
 }
 #[derive(Serialize, Deserialize)]
 struct Approval {
@@ -167,38 +180,55 @@ struct Entry {
 }
 impl Gate {
     // Finite pilot journal. Denials share one slot per minute. Never evict a live read.
-    async fn append(&self, app: &App, s: &Session, allowed: bool, operation: &str) -> Option<()> {
-        let now = now_secs();
-        let prior = app.get_private(&self.agent, AUDIT).await.ok()?;
-        let mut rows: Vec<Entry> = match &prior {
-            Some(b) => serde_json::from_slice(b).ok()?,
-            None => vec![],
-        };
-        rows.retain(|r| r.at > now - 90 * 86400);
-        if !allowed && rows.iter().any(|r| !r.allowed && r.at / 60 == now / 60) {
-            return Some(());
+    async fn append(&self, app: &App, sid: &str, admission: Option<&Session>, operation: &str) -> Option<()> {
+        let allowed = admission.is_some();
+        let closing = matches!(operation, "approval_revoked" | "grant_revoked");
+        for _ in 0..3 {
+            let now = now_secs();
+            let prior = app.get_private(&self.agent, AUDIT).await.ok()?;
+            let mut rows: Vec<Entry> = match &prior {
+                Some(b) => serde_json::from_slice(b).ok()?,
+                None => vec![],
+            };
+            rows.retain(|r| r.at > now - 90 * 86400);
+            if !allowed
+                && !closing
+                && rows.iter().any(|r| !r.allowed && !r.operation.ends_with("_revoked") && r.at / 60 == now / 60)
+            {
+                return Some(());
+            }
+            if rows.iter().filter(|r| r.allowed == allowed && r.operation.ends_with("_revoked") == closing).count()
+                >= if allowed { 2048 } else { 256 }
+            {
+                if allowed {
+                    alert(&self.private_alert, Alert::AdmissionLimit).await;
+                }
+                return None;
+            }
+            rows.push(Entry {
+                at: now,
+                reference: b64u(hmac_sha256(&self.audit_key, &[b"vault-read/v1", sid.as_bytes()])),
+                allowed,
+                operation: operation.into(),
+            });
+            let mut conds = vec![Cond::eq(AUDIT, prior)];
+            if let Some(s) = admission {
+                conds.push(guard(app, s).await?)
+            }
+            if app
+                .private_cas(&self.agent, conds, vec![Op::put(AUDIT, Some(serde_json::to_vec(&rows).ok()?.into()))])
+                .await
+                .ok()?
+                .applied
+            {
+                if !allowed && !closing {
+                    alert(&self.private_alert, Alert::Denied).await;
+                }
+                return Some(());
+            }
+            // Only a CAS conflict reaches here. Re-read approval and journal on every attempt.
         }
-        if !allowed {
-            alert(&self.private_alert, Alert::Denied);
-        }
-        if rows.iter().filter(|r| r.allowed == allowed).count() >= if allowed { 2048 } else { 256 } {
-            return None;
-        }
-        rows.push(Entry {
-            at: now,
-            reference: b64u(hmac_sha256(&self.audit_key, &[b"vault-read/v1", s.id.as_bytes()])),
-            allowed,
-            operation: operation.into(),
-        });
-        let mut conds = vec![Cond::eq(AUDIT, prior)];
-        if allowed {
-            conds.push(guard(app, s).await?)
-        }
-        app.private_cas(&self.agent, conds, vec![Op::put(AUDIT, Some(serde_json::to_vec(&rows).ok()?.into()))])
-            .await
-            .ok()?
-            .applied
-            .then_some(())
+        None
     }
 }
 pub(super) async fn authorize(app: &App, s: &Session, path: &str, op: &str) -> bool {
@@ -207,16 +237,34 @@ pub(super) async fn authorize(app: &App, s: &Session, path: &str, op: &str) -> b
         "list_vaults" | "get_vault_info" | "list_pages" => op,
         #[cfg(feature = "mcp-vault-page")]
         "read_page" => op,
-        _ if path == "/mcp" => return false,
         _ => "other",
     };
-    let allowed = path == "/mcp" && g.check(app, s).await.is_some();
-    if g.append(app, s, allowed, operation).await.is_none() {
-        alert(&g.private_alert, Alert::AuditFailure);
+    let allowed = operation != "other" && path == "/mcp" && g.check(app, s).await.is_some();
+    if g.append(app, &s.id, allowed.then_some(s), operation).await.is_none() {
+        alert(&g.private_alert, Alert::AuditFailure).await;
         return false;
     }
     allowed
 }
+
+// Use the same trusted-proxy resolution as issuance. A move is advisory only.
+// Do not replace the issuance address on rotation or include it in the alert.
+pub(super) async fn network(app: &App, s: &Session, current: Option<std::net::IpAddr>) {
+    let Some(g) = &app.config.vault_gate else { return };
+    if !s.id.starts_with(PREFIX) || s.did != g.agent || s.client_id != g.client {
+        return;
+    }
+    if let (Some(original), Some(current)) =
+        (s.created_ip.as_deref().and_then(|ip| ip.parse::<std::net::IpAddr>().ok()), current)
+    {
+        if original.to_canonical() != current.to_canonical() {
+            alert(&g.private_alert, Alert::NetworkChanged).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod closure;
 
 pub(crate) fn start(app: &Arc<App>) {
     if app.config.vault_gate.is_none() {
@@ -228,7 +276,7 @@ pub(crate) fn start(app: &Arc<App>) {
             let Some(app) = weak.upgrade() else { break };
             let Some(g) = &app.config.vault_gate else { break };
             if g.purge(&app).await.is_none() {
-                alert(&g.private_alert, Alert::AuditFailure);
+                alert(&g.private_alert, Alert::AuditFailure).await;
             }
             drop(app);
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
@@ -302,13 +350,14 @@ async fn handle(
     if f.action == "review" {
         return (
             cache,
-            Json(serde_json::json!({"terms":terms,"csrf":csrf,"access":"Whole vault including channels and messages"})),
+            Json(serde_json::json!({"terms":terms,"csrf":csrf,"access":format!("Whole vault including channels and messages. {}",SHARED_CALLER_WARNING)})),
         )
             .into_response();
     }
     if f.csrf.as_ref() != Some(&csrf) {
         return deny();
     }
+    // device_accounts above enforces the seven-day window and the current epoch.
     if f.action == "revoke" {
         if !revoke(&app, g, old).await {
             return deny();
@@ -341,23 +390,48 @@ async fn handle(
     }
     (StatusCode::NO_CONTENT, cache).into_response()
 }
+// Never keep authority alive because the receipt store failed.
+pub(super) async fn closed(app: &App, did: &str, sid: &str, operation: &'static str) {
+    let Some(g) = &app.config.vault_gate else { return };
+    if did == g.agent && sid.starts_with(PREFIX) && g.append(app, sid, None, operation).await.is_none() {
+        alert(&g.private_alert, Alert::AuditFailure).await;
+    }
+}
+
 async fn revoke(app: &App, g: &Gate, old: Option<Bytes>) -> bool {
-    app.private_cas(&g.agent, vec![Cond::eq(KEY, old)], vec![Op::put(KEY, Some(random_id("revoked-", 16).into()))])
+    let previous = old.as_deref().and_then(|b| serde_json::from_slice::<Approval>(b).ok());
+    let applied = app
+        .private_cas(&g.agent, vec![Cond::eq(KEY, old)], vec![Op::put(KEY, Some(random_id("revoked-", 16).into()))])
         .await
-        .is_ok_and(|o| o.applied)
+        .is_ok_and(|o| o.applied);
+    if applied {
+        if let Some(a) = previous {
+            closed(app, &g.agent, &a.sid, "approval_revoked").await;
+        }
+    }
+    applied
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn counts_full_and_closed_alert_drops() {
+    #[tokio::test]
+    async fn retries_full_alert_channel() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        alert(&tx, Alert::Denied).await;
+        let (_, first) = tokio::join!(biased; alert(&tx, Alert::AdmissionLimit), rx.recv());
+        assert!(matches!(first, Some(Alert::Denied)));
+        assert!(matches!(rx.try_recv(), Ok(Alert::AdmissionLimit)));
+    }
+
+    #[tokio::test]
+    async fn counts_full_and_closed_alert_drops() {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let before = DROPPED.get();
-        alert(&tx, Alert::Denied);
-        alert(&tx, Alert::AuditFailure);
+        alert(&tx, Alert::Denied).await;
+        alert(&tx, Alert::AuditFailure).await;
         drop(rx);
-        alert(&tx, Alert::Denied);
+        alert(&tx, Alert::Denied).await;
         assert_eq!(DROPPED.get(), before + 2);
     }
 
@@ -422,7 +496,9 @@ mod tests {
         }
         #[cfg(not(feature = "mcp-vault-page"))]
         assert!(!authorize(&app, &s, "/mcp", "read_page").await);
-        assert!(app.get_private(&g.agent, AUDIT).await.ok().unwrap().is_none());
+        let rows = app.get_private(&g.agent, AUDIT).await.ok().unwrap().unwrap();
+        let rejected: Vec<Entry> = serde_json::from_slice(&rows).unwrap();
+        assert!(!rejected.is_empty() && rejected.iter().all(|r| !r.allowed && r.operation == "other"));
         let valid_tool = if cfg!(feature = "mcp-vault-page") { "read_page" } else { "list_pages" };
         assert!(authorize(&app, &s, "/mcp", valid_tool).await);
         for op in ["getRecord", "listRecords", "sync", "export", "getDelegationToken", "authorizeSpaceSync"] {
@@ -477,6 +553,22 @@ mod tests {
         assert!(!authorize(&app, &s, "/mcp", valid_tool).await);
         s.id = replacement.sid;
         assert!(guard(&app, &s).await.is_some());
+        while let Ok(event) = alerts.try_recv() {
+            assert!(matches!(event, Alert::Denied));
+        }
+        let full: Vec<_> = (0..2048)
+            .map(|_| Entry { at: now, reference: "opaque".into(), allowed: true, operation: valid_tool.into() })
+            .collect();
+        assert!(
+            app.private_cas(&g.agent, vec![], vec![Op::put(AUDIT, Some(serde_json::to_vec(&full).unwrap().into()))])
+                .await
+                .ok()
+                .unwrap()
+                .applied
+        );
+        assert!(!authorize(&app, &s, "/mcp", valid_tool).await);
+        assert!(matches!(alerts.try_recv(), Ok(Alert::AdmissionLimit)));
+        assert!(matches!(alerts.try_recv(), Ok(Alert::AuditFailure)));
         app.private_cas(&g.agent, vec![], vec![Op::put(AUDIT, Some(Bytes::from_static(b"broken")))])
             .await
             .ok()

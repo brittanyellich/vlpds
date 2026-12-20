@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { loopback } from './login.mjs'
-import { trial } from './vault-card.mjs'
+import { isolatedRead, trial } from './vault-card.mjs'
 
 const base = 'https://pds.example'
 const agent = 'did:plc:' + 'a'.repeat(24)
@@ -44,6 +44,8 @@ async function fixture(t, tool = 'read_page', fault = '') {
     enabled: true,
     ownerApproved: true,
     auditApproved: true,
+    ordinaryGrantAbsent: true,
+    sharedCallerAccepted: true,
     existingGrants: 'checked',
     storedLogsChecked: true,
     agent,
@@ -98,6 +100,11 @@ async function fixture(t, tool = 'read_page', fault = '') {
         client_id_metadata_document_supported: true,
       })
     assert.ok(req.headers.has('dpop'))
+    if (state.jkt) {
+      const { jwk } = JSON.parse(Buffer.from(req.headers.get('dpop').split('.')[0], 'base64url'))
+      const { crv, kty, x, y } = jwk
+      assert.equal(createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url'), state.jkt)
+    }
     if (u.pathname === '/mcp') {
       assert.equal(req.headers.get('authorization'), 'DPoP ' + marker)
       const { id, method, params } = await req.json()
@@ -154,7 +161,7 @@ async function fixture(t, tool = 'read_page', fault = '') {
       return browser(callback + '?' + new URLSearchParams({ iss: base, state: csrf, code: marker }))
     })
   }
-  return { card, file, state, run: () => trial(card, open) }
+  return { card, file, state, open, run: () => trial(card, open) }
 }
 
 for (const tool of [...meta, 'read_page'])
@@ -224,4 +231,59 @@ test('no access without exact pins and gates', async (t) => {
     await assert.rejects(f.run(), /Trial incomplete/)
   }
   assert.equal(f.state.count, 0)
+})
+
+test('isolated caller receives only the verified read after revocation', async (t) => {
+  const { card, state, open, file } = await fixture(t)
+  const request = { name: card.tool, arguments: { rkey: card.rkey } }
+  const desk = { open, enrol: async (jkt) => {
+    assert.equal(state.count, 0)
+    assert.match(jkt, /^[a-zA-Z0-9_-]{43}$/)
+    state.jkt = jkt
+    return true
+  } }
+  for (const bad of [{ ...request, issuer: base }, { ...request, name: 'list_pages' },
+    { ...request, arguments: { rkey: 'other' } }, { ...request, name: 'write' }])
+    await assert.rejects(isolatedRead(card, bad, desk))
+  for (const patch of [{ sharedCallerAccepted: false }, { ordinaryGrantAbsent: false }, { existingGrants: 'risk-accepted' }])
+    await assert.rejects(isolatedRead({ ...card, ...patch }, request, desk))
+  assert.equal(state.count, 0)
+  const data = await isolatedRead(card, request, desk)
+  assert.deepEqual(data, { ...target, rkey: card.rkey, title: marker, blocks: [] })
+  assert.equal(state.revokes, 1)
+  assert.ok(state.jkt)
+  assert.ok(!(await readFile(file, 'utf8')).includes(state.jkt))
+  await assert.rejects(isolatedRead(card, request, desk))
+  assert.equal(state.reads, 1)
+})
+
+test('no PAR after desk refusal and no reuse after restart', async (t) => {
+  const { card, state, open } = await fixture(t, 'list_pages')
+  for (const approve of [false, true])
+    await assert.rejects(isolatedRead(card, { name: card.tool, arguments: {} }, { open, enrol: () => approve }))
+  assert.equal(state.count, 0)
+})
+
+test('reader job has separate operator and caller sockets, disabled by default', async () => {
+  const { render } = await import('./vault-job.mjs')
+  const job = render('demo', 1011, 1012, 1013, 1014)
+  assert.match(job, /Disabled<\/key><true\/>/)
+  assert.ok(job.includes('/Library/AgentReaders/demo/sock/tool</string>'))
+  assert.ok(job.includes('/Library/AgentReaders/demo/state/desk</string>'))
+  assert.deepEqual([...job.matchAll(/SockPathMode<\/key><integer>(\d+)/g)].map(m => Number(m[1])), [0o660, 0o600])
+  for (const args of [['../bad', 1, 2, 3, 4], ['demo', 1, 1, 2, 3], ['demo', 1, 0, 2, 3], ['demo', 1, 2, 3, 3]])
+    assert.throws(() => render(...args))
+})
+
+test('bounded request framing refuses extra lines, malformed bytes, oversized input and EOF', async () => {
+  const { line } = await import('./vault-service.mjs')
+  const { Readable } = await import('node:stream')
+  function read(bytes) {
+    const stream = Readable.from([Buffer.from(bytes)])
+    stream.setTimeout = () => {}
+    return line(stream, 8, 100)
+  }
+  assert.equal(await read('hello\n'), 'hello')
+  for (const bytes of ['a\nb\n', [255, 10], '12345678\n', 'abc'])
+    await assert.rejects(read(bytes))
 })

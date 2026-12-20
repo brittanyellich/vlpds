@@ -1,4 +1,5 @@
 // Trusted local host only. No CLI, MCP registration, refresh or model output.
+import { JoseKey } from '@atproto/oauth-client-node'
 import { createHash } from 'node:crypto'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -20,7 +21,7 @@ function plan(input) {
     c.enabled === true &&
       c.ownerApproved === true &&
       c.storedLogsChecked === true &&
-      ['checked', 'risk-accepted'].includes(c.existingGrants) &&
+      c.existingGrants === 'checked' &&
       c.auditApproved === true,
   )
   for (const value of [c.trial, c.agentRef, c.vaultRef, c.clientRef, c.grantRef])
@@ -232,11 +233,28 @@ async function verify(c, session, audit) {
     requireThat(data.rkey === c.rkey && Array.isArray(data.blocks) && data.blocks.length <= 64)
   if (c.tool === 'list_pages') requireThat(Array.isArray(data.pages) && data.pages.length <= 64)
   requireThat(digest(text) === c.expected)
+  return data
 }
 
 // Caller supplies independently reviewed private pins and a trusted local browser opener.
 export async function trial(input, openBrowser) {
-  let audit,
+  await run(input, openBrowser)
+  return true
+}
+
+// Only the native host supplies these callbacks. The caller never sees the
+// thumbprint, start URL, receipt path, token or any SDK object.
+export async function isolatedRead(input, request, desk) {
+  const c = plan(input)
+  const args = c.tool === 'read_page' ? { rkey: c.rkey } : {}
+  requireThat(equal(request, { name: c.tool, arguments: args }))
+  requireThat(c.ordinaryGrantAbsent === true && c.sharedCallerAccepted === true)
+  requireThat(typeof desk.enrol === 'function')
+  return run(c, desk.open, desk.enrol)
+}
+
+async function run(input, openBrowser, enrol) {
+  let output, audit,
     wire,
     matched = false
   try {
@@ -244,6 +262,14 @@ export async function trial(input, openBrowser) {
     const c = plan(input)
     audit = await receipt(c)
     await audit.record('started')
+    let key
+    if (enrol) {
+      key = await JoseKey.generate(['ES256'])
+      const { crv, kty, x, y } = key.bareJwk
+      requireThat(crv === 'P-256' && kty === 'EC' && x && y)
+      const jkt = createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url')
+      requireThat(await enrol(jkt) === true)
+    }
     wire = transport(c)
     await withGrant(
       c.issuer,
@@ -251,12 +277,13 @@ export async function trial(input, openBrowser) {
       c.scope,
       wire.send,
       async (session) => {
-        await verify(c, session, audit)
+        output = await verify(c, session, audit)
         matched = true
       },
       undefined,
       openBrowser,
       c.port,
+      key,
     )
   } catch {
     matched = false
@@ -270,7 +297,7 @@ export async function trial(input, openBrowser) {
         await audit.close()
       }
     }
-    if (matched && wire?.acknowledged()) return true
+    if (matched && wire?.acknowledged()) return output
   } catch {
     /* never propagate filesystem paths or SDK diagnostics */
   }

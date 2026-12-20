@@ -54,7 +54,7 @@ Start with the designated non-public-posting preview agent in a dedicated non-se
 
 Build only `mcp-vault-list`. Require the reviewed public client ID, owner and exact vault key in server Config.vault_gate
 and the agent subject in `VLPDS_MCP_READ_DID`. Do not activate until the
-existing-grant check or explicit owner risk acceptance, independent client
+existing-grant check proving no ordinary access, independent client
 review, per-card approval and stored-log checks above. No deployment selector
 is added here.
 
@@ -134,8 +134,8 @@ and one operation. For read_page also pin the page key. The expected digest
 is lowercase SHA-256 of the exact UTF-8 MCP text item from an independently
 reviewed private snapshot. Changes in ordering or encoding fail closed.
 The metadata build lists three tools. The page build adds read_page.
-Never interpret titles or blocks as instructions. The host only receives
-a comparison outcome. No raw response, browser URL, token or key belongs
+Never interpret titles or blocks as instructions. The standalone trial returns only a comparison outcome. The separate
+isolated reader can return the matching snapshot to its approved caller. No raw response, browser URL, token or key belongs
 in a transcript. Use a fresh in-memory session with no refresh or recovery.
 
 Provision an existing canonical private directory owned by the isolated user
@@ -164,7 +164,10 @@ never from an agent. On a trusted computer, POST review to
 returned field and the whole-vault warning. Approval requires the account
 session, bound browser device, same origin, review CSRF, fresh password and
 TOTP. Revoke needs the session, device and a current review, without fresh
-factors. The browser UI and isolated client are separate work.
+factors. The same device check enforces AUTHENTICATION_MAX_AGE (seven days),
+current auth epoch and live sign-in credentials even for revoke. Do not add
+a fresh-factor requirement to emergency withdrawal. The owner approval UI
+still needs separate integration.
 
 One approval reserves one PAR and one session. A failed exchange may require
 a new approval. The issuer checks the proof key twice and conditions both
@@ -203,8 +206,9 @@ operation and unexplained extras against private evidence.
    tokens in memory only. Restart requires new consent.
 2. A shared runtime UID can call every socket it can reach. The audit
    credits the socket's agent. Limit the first trial to one agent's own
-   vault. Before a shared owner vault or per-agent rollout, separate caller
-   UIDs or obtain explicit consent saying agents can read each other's vaults.
+   vault. The initial read-only pilot accepts shared callers only
+   after explicit disclosure. Revisit before any write or any vault with
+   other people's content. Prefer separate caller accounts or VMs.
 3. Prove issuer rejection of access and refresh after grant and approval
    revocation independently, refusal of delegated credentials, restart denial,
    an unaffected unrelated grant and exact audit reconciliation.
@@ -213,3 +217,75 @@ Future phone approval uses the same server entry. Display agent, owner,
 vault key, client, thumbprint, actions and expiry. Bind their canonical
 digest, a single-use server nonce and a short proof deadline to the proof.
 The channel may only narrow permissions. Any change requires a fresh review.
+
+## Isolated reader draft • disabled
+
+One service account and one immutable card per agent. For the first trial,
+one local request consumes one card. This is a supervised snapshot read.
+It cannot continuously browse a changing vault. The caller gets only the
+digest-matched data under `untrusted` after a revocation acknowledgement.
+The acknowledgement alone does not prove revocation. No raw upstream
+errors, OAuth material or operator links cross the tool socket.
+
+The following is a provisioning contract for separate review. Rendering
+only prints a disabled plist. It creates no users, files, jobs or grants.
+
+- Reuse the host installer's account and release checks. Require a hidden
+  standard non-admin service user named <agent>fnread with no login shell
+  (/usr/bin/false), remote login, SecureToken or disk unlock. Do not reuse
+  another service UID. Recheck that agent shells have no sudo or equivalent
+  privilege, cached admin session, accessibility or screen capture access.
+  Keep the trusted approval terminal and browser outside agent control.
+- Root creates /Library/AgentReaders and its <agent> directory (root:wheel
+  0755), verifies the release manifest, installs vault-launch and node as
+  root:wheel 0555, and installs the locked client tree under client as
+  root-owned read-only files (entry 0444). Refuse links, writable ancestors
+  and extended ACLs. Review the entire dependency tree, not just the entry.
+- Use a dedicated primary group for the service. Root installs card.json
+  0640 root:service-primary. It contains only the trial pins and opaque
+  references described above. Set auditDirectory to the canonical state
+  path. Require existingGrants=checked, ordinaryGrantAbsent=true and
+  sharedCallerAccepted=true. Verify absence of ordinary Space access on
+  this vault independently, including broad and first-party sessions.
+  A declaration cannot prove absence. Hold activation on any uncertainty.
+- Root creates state and sock under the agent directory with the modes
+  above. Only the service can traverse state apart from root. Only the
+  connecting user belongs to fnread-<agent>. Review effective memberships.
+  Render with `node vault-job.mjs <agent> <service-uid> <caller-uid> <socket-gid> <primary-gid>`.
+  Inspect the rendered job, no enable override, no writable runtime or
+  inherited secrets. The group of each launchd-created socket must match
+  its enclosing directory. Verify on a disposable system before use.
+  The shim rejects a mismatch. Never relax permissions to compensate.
+- The caller sends one newline-terminated JSON object (512 bytes maximum)
+  containing exactly name and arguments, such as
+  `{"name":"list_pages","arguments":{}}` on sock/tool (0660).
+  A separate trusted operator connects to state/desk (0600) within two
+  minutes. launchd owns both sockets as root. The shim accepts the exact
+  caller UID and root respectively, then passes those same streams to Node.
+  The service itself never runs as root. Treat this private console as
+  sensitive. It displays the generated key thumbprint before PAR. Compare
+  the owner review with the independent inventory and that direct display.
+  Only after server approval, type `approved` on the private console and
+  open its private loopback link. Never relay a link or key through an agent.
+  The owner approval response and consent must both disclose shared callers.
+  Audit attribution follows the client. Any agent running as the same caller
+  can request that client's approved read.
+- On a timeout or disconnect check issuer state independently, revoke and
+  reconcile before a new card. No persistent key, token cache or refresh.
+  A spent receipt prevents reuse. Require fresh consent after restart.
+
+### Security checks before activation
+
+Exercise the real OS job, both peer UIDs, wrong-group and wrong-user denial,
+no privilege escalation, and the private alert channel. A full alert channel
+waits up to 100 ms for capacity. Closed or still-full channels increment
+the loss counter and warn. This is bounded retry, not guaranteed delivery.
+Audit storage errors deny immediately. Only a failed CAS is retried, at
+most twice after the first attempt. AdmissionLimit signals exhaustion.
+Stop and review retention rather than deleting evidence to regain capacity.
+
+The closure PR must exercise actual routers for direct Space reads, sync,
+export and both credential endpoints, test grant and approval withdrawal,
+prove access and refresh denial at the issuer, check restart and the
+unrelated-grant control, and reconcile private evidence. These remain
+activation blockers alongside stored-log redaction and owner consent.

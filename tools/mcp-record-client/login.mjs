@@ -6,7 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { bridge } from './bridge.mjs'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash, randomBytes } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 
 const scope = 'atproto'
@@ -52,9 +52,18 @@ export function boundedFetch(base, did, send = fetch) {
   }
 }
 
-export function loopback(callback, fetch, requested = scope) {
+export function loopback(callback, fetch, requested = scope, key) {
   return new NodeOAuthClient({
     fetch,
+    ...(key && { runtimeImplementation: {
+      requestLock: requestLocalLock,
+      getRandomValues: randomBytes,
+      digest: (bytes, algorithm) => createHash(algorithm.name).update(bytes).digest(),
+      createKey: async (algs) => {
+        if (!algs.includes('ES256')) throw Error('Unsupported key')
+        return key
+      },
+    } }),
     clientMetadata: buildAtprotoLoopbackClientMetadata({ scope: requested, redirect_uris: [callback] }),
     stateStore: store(), sessionStore: store(), requestLock: requestLocalLock,
   })
@@ -181,14 +190,14 @@ async function authorize(base, did, use, signal, ready) {
   if (!ready) console.error('Profile URI and CID matched. Local session cleared and revocation requested.')
 }
 
-export async function withGrant(base, did, requested, limited, use, signal, ready, port = 0) {
+export async function withGrant(base, did, requested, limited, use, signal, ready, port = 0, key) {
   const server = createServer()
   server.listen(port, '127.0.0.1')
   await once(server, 'listening')
   const origin = 'http://127.0.0.1:' + server.address().port
   const start = '/' + randomUUID()
   try {
-    const oauth = loopback(origin + '/callback', limited, requested)
+    const oauth = loopback(origin + '/callback', limited, requested, key)
     const auth = await oauth.authorize(did, { scope: requested })
     if (auth.origin !== base) throw new Error('Unexpected authorization server')
     signal?.throwIfAborted()

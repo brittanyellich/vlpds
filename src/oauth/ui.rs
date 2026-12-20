@@ -731,7 +731,7 @@ fn row_html(i: usize, r: &Row) -> String {
     };
     #[cfg(feature="mcp-vault-list")]
     let summary = match r.scopes.as_slice(){
-        [grant] if vault_card(grant)=>format!("{summary}<span class=\"rs\">If allowed, this grants access to the whole vault, including channels and messages. This includes your General chat.</span>"),
+        [grant] if vault_card(grant)=>format!("{summary}<span class=\"rs\">If allowed, this grants access to the whole vault, including channels and messages. This includes your General chat. {}</span>", crate::xrpc::vault_gate::SHARED_CALLER_WARNING),
         _=>summary,
     };
     let head = format!("<span class=\"rl\" id=\"{id}l\">{}</span>{tag}{summary}", e(&r.label));
@@ -996,6 +996,8 @@ mod tests {
         {
             assert!(!vault_card(&format!("space:ink.fieldnotes.vault?{broad}&action=read")));
         }
+        assert!(page.contains("Other agents on this Mac can also use this access."));
+        assert!(page.contains("The audit identifies the client, not which agent asked."));
         assert!(page.contains("whole vault, including channels and messages. This includes your General chat."));
     }
 

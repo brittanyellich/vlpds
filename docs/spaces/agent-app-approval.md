@@ -132,3 +132,11 @@ server error so clients can retry. Retry stop to complete cleanup.
 The barrier also prevents new OAuth sessions and refresh rotation.
 These checks are independent of the Chat authority lease and cannot
 cancel an operation already authorized.
+
+### Private ingress inventory and release checklist
+
+- Record a dedicated peer UID and a Unix socket in a protected directory. Only the trusted adapter may run under that UID. No shared proxy, TCP fallback or public mount. The PDS authenticates the kernel peer before HTTP. Owner authentication and host signatures still apply.
+- Use `ProofSocket::bind` with an absolute, symlink-free path ending in `proof.sock`. The service owns the directory, with no group or world write access. Grant only the adapter group traversal and socket access. A locked directory, inode marker and refused connection are required for stale recovery. Investigate unexpected files manually.
+- The adapter must use the exact stream returned by `ProofSocket::connect` with an independently configured server UID. Never reconnect by pathname after verification. Confirm both peer checks before enabling traffic.
+- Verify unauthorized peers cannot use either budget. Per agent and peer, start and proof each allow 12 attempts per rolling minute. The controller persists both limits in the agent partition across restarts.
+- Inventory the receipt pin as an independently reviewed literal SHA-256 SPKI digest. Before release compare the configured literal across both services. The PDS checks key separation only. Chat verifies the TLS leaf in `verifyReceiptPin`. Never derive the expected pin from that leaf during deployment.

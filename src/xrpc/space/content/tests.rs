@@ -704,3 +704,79 @@ async fn planner_denial_matrix() {
         assert!(check().await == baseline);
     }
 }
+
+#[cfg(feature = "mcp-vault-list")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vault_list_boundary() {
+    let server = TestServer::spawn_with(|c| c.spaces = true).await;
+    let owner = server.create_account("host").await.did;
+    let did = server.create_account("reader").await.did;
+    let app = &server.app;
+    let space = seed_kind(app, &owner, vault::KIND).await;
+    let scope = format!("atproto space:ink.fieldnotes.vault?authority={owner}&skey=one&action=read");
+    let creds = oauth(&did, &scope);
+    let allowed = |c: &Credentials| vault::pinned(c, &did, &space.uri, "https://reader.example/client").is_some();
+    assert!(allowed(&creds));
+    assert!(!allowed(&oauth(&owner, &scope)));
+    for bad in [
+        scope.replace(&owner, "self"),
+        scope.replace(&owner, "*"),
+        scope.replace("one", "*"),
+        scope.replace("one", "two"),
+        scope.replace("read", "read_self"),
+        format!("{scope}&action=create"),
+        format!("{scope}&collection=ink.fieldnotes.page"),
+        format!("{scope} {scope}"),
+        format!("{scope} transition:generic"),
+    ] {
+        assert!(!allowed(&oauth(&did, &bad)));
+    }
+    assert_eq!(list(&space, &did)["tools"].as_array().unwrap().len(), 3);
+    denied(run(app, &creds, &space, &json!({"name":"read_shared_document","arguments":{}})).await);
+    let p = app.partition(&owner).ok().unwrap();
+    let k = state::space_member_key(&owner, &space.sid, &did);
+    let member = crate::space::rows::MemberRow { read: true, write: false }.encode();
+    let snapshot = |name| vault::snapshot(app, &space, &did, name);
+    assert!(snapshot("list_vaults").await.is_none());
+    p.db.put(&k, member).await.unwrap();
+    assert_eq!(snapshot("list_vaults").await.unwrap()["vaults"].as_array().unwrap().len(), 1);
+    assert!(snapshot("read_page").await.is_none());
+    assert_eq!(snapshot("get_vault_info").await.unwrap().get("name"), Some(&J::Null));
+    let info = "ink.fieldnotes.info";
+    put(app, &space, &owner, info, "self", json!({"$type":info,"name":"Notebook"})).await;
+    assert_eq!(snapshot("get_vault_info").await.unwrap()["name"], "Notebook");
+    let msg = "ink.fieldnotes.message";
+    put(app, &space, &owner, msg, "one", json!({"$type":msg,"text":MARKER})).await;
+    let page = "ink.fieldnotes.page";
+    let record = |title: &str| json!({"$type":page,"title":title,"clock":1,"updatedAt":"2026-01-01T12:00:00Z","pos":"a","extra":MARKER});
+    put(app, &space, &owner, page, "one", record("First")).await;
+    let result = crate::agent_trace::checked(&[MARKER], snapshot("list_pages")).await.unwrap();
+    assert_eq!(result["pages"], json!([{"rkey":"one","title":"First"}]));
+    assert!(!result.to_string().contains(MARKER));
+    let writer = server.create_account("contributor").await.did;
+    let w = state::space_member_key(&owner, &space.sid, &writer);
+    p.db.put(&w, crate::space::rows::MemberRow { read: true, write: true }.encode()).await.unwrap();
+    let mut other = record("Second");
+    other["clock"] = json!(2);
+    put(app, &space, &writer, page, "one", other).await;
+    assert!(vault::checked_snapshot(app, &space, &did, "list_pages", std::future::ready(None)).await.is_none());
+    let view = vault::checked_snapshot(app, &space, &did, "list_pages", std::future::ready(Some(()))).await.unwrap();
+    assert_eq!(view["pages"], json!([{"rkey":"one","title":"Second"}]));
+    assert!(view.get("_snapshot").is_none());
+    let reached = std::cell::Cell::new(false);
+    assert!(vault::checked_snapshot(app, &space, &did, "list_pages", async {
+        reached.set(true);
+        p.db.delete(&k).await.unwrap();
+        Some(())
+    })
+    .await
+    .is_none());
+    assert!(reached.get());
+    p.db.put(&k, crate::space::rows::MemberRow { read: true, write: false }.encode()).await.unwrap();
+    for i in 0..12 {
+        put(app, &space, &owner, page, &format!("other{i}"), record(&"x".repeat(3000))).await;
+    }
+    assert_eq!(snapshot("list_pages").await.unwrap(), json!({"incomplete":true,"pages":[]}));
+    p.db.delete(&k).await.unwrap();
+    assert!(snapshot("list_pages").await.is_none());
+}

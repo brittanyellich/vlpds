@@ -32,7 +32,8 @@ use vlatproto::tid::Tid;
     feature = "mcp-shared-document",
     feature = "mcp-chat-read",
     feature = "mcp-projects-read",
-    feature = "mcp-planner-read"
+    feature = "mcp-planner-read",
+    feature = "mcp-vault-list"
 ))]
 pub(super) mod content;
 

@@ -68,10 +68,14 @@ pub(in crate::xrpc) async fn handle(
         feature = "mcp-shared-document",
         feature = "mcp-chat-read",
         feature = "mcp-projects-read",
-        feature = "mcp-planner-read"
+        feature = "mcp-planner-read",
+        feature = "mcp-vault-list"
     ))]
     let content = if allowed == Some(did.as_str()) && app.config.spaces && !app.config.dev_mode {
-        crate::xrpc::space::content::grant(&creds)
+        let ordinary = crate::xrpc::space::content::grant(&creds);
+        #[cfg(feature = "mcp-vault-list")]
+        let ordinary = ordinary.or_else(|| crate::xrpc::space::content::vault::configured(&app, &creds));
+        ordinary
     } else {
         None
     };
@@ -80,7 +84,8 @@ pub(in crate::xrpc) async fn handle(
         feature = "mcp-shared-document",
         feature = "mcp-chat-read",
         feature = "mcp-projects-read",
-        feature = "mcp-planner-read"
+        feature = "mcp-planner-read",
+        feature = "mcp-vault-list"
     ))]
     let content_only = content.is_some();
     #[cfg(not(any(
@@ -88,11 +93,18 @@ pub(in crate::xrpc) async fn handle(
         feature = "mcp-shared-document",
         feature = "mcp-chat-read",
         feature = "mcp-projects-read",
-        feature = "mcp-planner-read"
+        feature = "mcp-planner-read",
+        feature = "mcp-vault-list"
     )))]
     let content_only = false;
     if allowed.is_some_and(|expected| expected != did || (!scopes.identity_only() && !revision_only && !content_only)) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    #[cfg(feature = "mcp-vault-list")]
+    if let Some(s) = content.as_ref().filter(|s| s.space_type == crate::xrpc::space::content::vault::KIND) {
+        if crate::xrpc::space::content::vault::current(&app, &creds, s, &headers).await.is_none() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     let read_only = allowed.is_some() || !app.config.dev_mode;
     let id = &req["id"];
@@ -125,7 +137,8 @@ pub(in crate::xrpc) async fn handle(
             feature = "mcp-shared-document",
             feature = "mcp-chat-read",
             feature = "mcp-projects-read",
-            feature = "mcp-planner-read"
+            feature = "mcp-planner-read",
+            feature = "mcp-vault-list"
         ))]
         "tools/list" if content_only => {
             let Some(space) = content else { return StatusCode::FORBIDDEN.into_response() };
@@ -136,10 +149,16 @@ pub(in crate::xrpc) async fn handle(
             feature = "mcp-shared-document",
             feature = "mcp-chat-read",
             feature = "mcp-projects-read",
-            feature = "mcp-planner-read"
+            feature = "mcp-planner-read",
+            feature = "mcp-vault-list"
         ))]
         "tools/call" if content_only => {
             let Some(space) = content else { return StatusCode::FORBIDDEN.into_response() };
+            #[cfg(feature = "mcp-vault-list")]
+            if space.space_type == crate::xrpc::space::content::vault::KIND {
+                return crate::xrpc::space::content::vault::call(&app, &creds, &space, &headers, id, &req["params"])
+                    .await;
+            }
             return crate::xrpc::space::content::call(&app, &creds, &space, id, &req["params"]).await;
         }
         "tools/list" if read_only => json!({"tools":[tool("get_record","Read your own public record.",false)]}),

@@ -3130,3 +3130,25 @@ async fn xrpc_revoke_session(
     store::delete_session(&app, &did, &inp.id).await.map_err(|e| XrpcError::internal(e.description))?;
     Ok(Json(json!({})))
 }
+
+// Auth has verified the DPoP proof. Recheck the same signed token and original
+// grant without consuming its proof twice (notably after a vault scan).
+#[cfg(feature = "mcp-vault-list")]
+pub(super) async fn vault_session(app: &App, headers: &HeaderMap, did: &str, client: &str, scope: &str) -> Option<()> {
+    let token = headers.get("authorization")?.to_str().ok()?.strip_prefix("DPoP ")?;
+    let jwt = super::authn::verify_access_token(&keys(app).server, token).ok()?;
+    let s = store::get_session(app, did, jwt.claim_str("sid")?).await.ok()??;
+    crate::agent_session_fence::login_guard(app, did).await.ok()?;
+    let now = now_secs();
+    (s.did == did
+        && s.client_id == client
+        && s.token_id == jwt.claim_str("jti")?
+        && s.scope == scope
+        && s.token_scope == scope
+        && matches!(s.client_auth, crate::oauth::client::ClientAuth::None)
+        && jwt.claim_str("sub")? == did
+        && jwt.claim_i64("exp")? > now
+        && now >= s.created_at
+        && now - s.created_at < 14 * 86400)
+        .then_some(())
+}

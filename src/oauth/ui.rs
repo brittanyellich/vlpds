@@ -697,6 +697,15 @@ fn lines_html(lines: &[Line]) -> String {
     b
 }
 
+#[cfg(feature = "mcp-vault-list")]
+fn vault_card(grant: &str) -> bool {
+    use crate::oauth::scopes::Permission;
+    let Some(Permission::Space(p)) = Permission::parse(grant) else { return false };
+    vlatproto::syntax::valid_did(&p.authority)
+        && p.skey != "*"
+        && grant == format!("space:ink.fieldnotes.vault?authority={}&skey={}&action=read", p.authority, p.skey)
+}
+
 /// One row: its checkbox (a hidden field when it has none), label, tier
 /// tag, summary and set chips. A row that isn't account control opens to
 /// its lines; an account-control row shows everything at once.
@@ -719,6 +728,11 @@ fn row_html(i: usize, r: &Row) -> String {
         String::new()
     } else {
         format!("<span class=\"rs\" id=\"{id}s\">{}</span>", e(&r.summary))
+    };
+    #[cfg(feature="mcp-vault-list")]
+    let summary = match r.scopes.as_slice(){
+        [grant] if vault_card(grant)=>format!("{summary}<span class=\"rs\">If allowed, this grants access to the whole vault, including channels and messages. This includes your General chat.</span>"),
+        _=>summary,
     };
     let head = format!("<span class=\"rl\" id=\"{id}l\">{}</span>{tag}{summary}", e(&r.label));
     let chips: String = r
@@ -963,6 +977,26 @@ mod tests {
         };
         let rows = rollup::rows(&Request { scope, sets, client_id, loopback: false, names });
         consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", &rows)
+    }
+
+    #[cfg(feature = "mcp-vault-list")]
+    #[test]
+    fn vault_list_consent() {
+        let page = page_for(
+            "atproto space:ink.fieldnotes.vault?authority=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa&skey=one&action=read",
+            &[],
+            None,
+        );
+        for suffix in ["&action=create", "&collection=ink.fieldnotes.page", "&manage=update"] {
+            let mixed=format!("atproto space:ink.fieldnotes.vault?authority=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa&skey=one&action=read{suffix}");
+            assert!(!page_for(&mixed, &[], None).contains("This includes your General chat."));
+        }
+        for broad in
+            ["authority=*&skey=one", "authority=self&skey=one", "authority=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa&skey=*"]
+        {
+            assert!(!vault_card(&format!("space:ink.fieldnotes.vault?{broad}&action=read")));
+        }
+        assert!(page.contains("whole vault, including channels and messages. This includes your General chat."));
     }
 
     fn posted(html: &str) -> Vec<String> {

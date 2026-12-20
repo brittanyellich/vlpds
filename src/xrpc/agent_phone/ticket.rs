@@ -12,6 +12,34 @@ use std::sync::Arc;
 
 pub(super) const KEY: &str = "agent-access/v1/chat-start-ticket";
 const TTL: u64 = 90;
+pub(super) const MINT_BUDGET: &str = "agent-access/v1/chat-ticket-mint";
+
+// A rolling minute per partition and operation. Never fall back to a
+// process-local counter on contention, invalid data or clock rollback.
+pub(super) async fn charge_budget(app: &App, did: &str, name: &str) -> XResult<bool> {
+    for _ in 0..4 {
+        let prior = app.get_private(did, name).await?;
+        let now = server::now_secs();
+        let mut attempts: Vec<u64> =
+            prior.as_deref().map(serde_json::from_slice).transpose().map_err(|_| deny())?.unwrap_or_default();
+        if attempts.iter().any(|at| *at > now) {
+            return Err(deny());
+        }
+        attempts.retain(|at| now - *at < 60);
+        if attempts.len() >= 12 {
+            return Ok(false);
+        }
+        attempts.push(now);
+        if app
+            .private_cas(did, vec![Cond::eq(name, prior)], vec![Op::put(name, Some(encode(&attempts)?))])
+            .await?
+            .applied
+        {
+            return Ok(true);
+        }
+    }
+    Err(deny())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +107,11 @@ impl Controller {
     ) -> XResult<[u8; 32]> {
         if active_owner(app, owner).await? != self.pilot.owner {
             return Err(deny());
+        }
+        // Charge every authenticated mint attempt, even if a ticket is pending.
+        // The owner partition is shared across devices, agents and peers.
+        if !charge_budget(app, &self.pilot.owner, MINT_BUDGET).await? {
+            return Err(crate::ratelimit::exceeded_error());
         }
         let (mut guards, t) = self.proposal(app, pickup, oauth).await?;
         let prior = app.get_private(&self.pilot.agent, KEY).await?;

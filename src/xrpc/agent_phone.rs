@@ -596,6 +596,23 @@ mod tests {
             c.clone().review_routes().with_state(app.clone()).oneshot(req)
         };
         assert!(!issue(&c.issuer).await.unwrap().status().is_success());
+        // Requests lacking a cookie still spend the IP budget before extraction.
+        let limited = c
+            .clone()
+            .review_routes()
+            .with_state(app.clone())
+            .layer(axum::middleware::from_fn_with_state(app.ratelimit.clone(), crate::ratelimit::layer));
+        let missing = || axum::http::Request::post("/account/chat/ticket").body(axum::body::Body::empty()).unwrap();
+        for _ in 0..30 {
+            let status = limited.clone().oneshot(missing()).await.unwrap().status();
+            assert!(status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS);
+        }
+        let exhausted = limited.oneshot(missing()).await.unwrap();
+        assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
+        let fixed = axum::body::to_bytes(exhausted.into_body(), 1024).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&fixed).unwrap();
+        assert_eq!(error["error"], "RateLimitExceeded");
+        assert!(app.get_private(&pilot.agent, ticket::KEY).await.map_err(|e| e.message).unwrap().is_none());
         let device = store::Device {
             id: "dev-example".into(),
             accounts: vec![store::DeviceAccount {
@@ -611,6 +628,24 @@ mod tests {
 
         assert!(!issue("https://other.example").await.unwrap().status().is_success());
         assert!(c.mint_ticket(app, &other, [1; 32], [2; 32]).await.is_err());
+        // The authenticated owner budget also holds without an IP middleware
+        // context, including for a newly constructed controller.
+        let set_budget = |v| app.private_cas(&pilot.owner, vec![], vec![Op::put(ticket::MINT_BUDGET, v)]);
+        assert!(set_budget(None).await.map_err(|e| e.message).unwrap().applied);
+        for _ in 0..12 {
+            // A zero commitment cannot create a ticket but still costs an attempt.
+            let err = c.mint_ticket(app, &owner, [0; 32], [4; 32]).await.unwrap_err();
+            assert_eq!(err.status, deny().status);
+        }
+        let fresh = config(hex::encode([9; 32])).controller(app).map_err(|e| e.message).unwrap();
+        let refused = fresh.mint_ticket(app, &owner, [3; 32], [4; 32]).await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        let exhausted = issue(&c.issuer).await.unwrap();
+        assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(axum::body::to_bytes(exhausted.into_body(), 1024).await.unwrap(), fixed);
+        assert!(app.get_private(&pilot.agent, ticket::KEY).await.map_err(|e| e.message).unwrap().is_none());
+        assert!(ticket::charge_budget(app, &pilot.agent, ticket::MINT_BUDGET).await.unwrap_or(false));
+        assert!(set_budget(None).await.map_err(|e| e.message).unwrap().applied);
         let issued = issue(&c.issuer).await.unwrap();
         assert_eq!(issued.status(), StatusCode::OK);
         assert_eq!(issued.headers()[header::CACHE_CONTROL], "no-store");

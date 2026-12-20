@@ -40,7 +40,6 @@ jobs:
           shared-key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo clippy --locked --features mcp-space-revision --lib --tests -- -D warnings
 
   test:
     name: build and test
@@ -60,7 +59,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bins
       - run: cargo test --locked --lib
-      - run: cargo test --locked --features mcp-space-revision --lib -- xrpc::repo::pilot
       # Every test boots an in-process server on the in-memory store, so the
       # suite needs no MinIO or docker.
       - name: Test sanitized integration reporter
@@ -109,6 +107,28 @@ jobs:
             echo "::error::Browser-to-agent Chat acceptance failed or did not run."
             exit 1
           fi
+
+  mcp-revision:
+    name: MCP revision and client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "26.15.1"
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: mcp-revision
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: tools/mcp-record-client
+      - run: npm test
+        working-directory: tools/mcp-record-client
+      - run: cargo clippy --locked --features mcp-space-revision --lib --tests -- -D warnings
+      - run: cargo test --locked --features mcp-space-revision --lib -- xrpc::repo::pilot
 
   agent-contact:
     name: Local agent contact pilot

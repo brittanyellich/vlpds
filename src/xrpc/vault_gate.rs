@@ -207,10 +207,9 @@ pub(super) async fn authorize(app: &App, s: &Session, path: &str, op: &str) -> b
         "list_vaults" | "get_vault_info" | "list_pages" => op,
         #[cfg(feature = "mcp-vault-page")]
         "read_page" => op,
-        _ if path == "/mcp" => return false,
         _ => "other",
     };
-    let allowed = path == "/mcp" && g.check(app, s).await.is_some();
+    let allowed = operation != "other" && path == "/mcp" && g.check(app, s).await.is_some();
     if g.append(app, s, allowed, operation).await.is_none() {
         alert(&g.private_alert, Alert::AuditFailure);
         return false;
@@ -422,7 +421,11 @@ mod tests {
         }
         #[cfg(not(feature = "mcp-vault-page"))]
         assert!(!authorize(&app, &s, "/mcp", "read_page").await);
-        assert!(app.get_private(&g.agent, AUDIT).await.ok().unwrap().is_none());
+        let rows = app.get_private(&g.agent, AUDIT).await.ok().unwrap().unwrap();
+        let rejected: Vec<Entry> = serde_json::from_slice(&rows).unwrap();
+        let mut minutes = std::collections::HashSet::new();
+        assert!(!rejected.is_empty());
+        assert!(rejected.iter().all(|r| !r.allowed && r.operation == "other" && minutes.insert(r.at / 60)));
         let valid_tool = if cfg!(feature = "mcp-vault-page") { "read_page" } else { "list_pages" };
         assert!(authorize(&app, &s, "/mcp", valid_tool).await);
         for op in ["getRecord", "listRecords", "sync", "export", "getDelegationToken", "authorizeSpaceSync"] {
@@ -482,6 +485,11 @@ mod tests {
             .ok()
             .unwrap();
         assert!(!authorize(&app, &s, "/mcp", valid_tool).await);
-        assert!(matches!(alerts.try_recv(), Ok(Alert::AuditFailure)));
+        // The loop may cross a minute boundary.
+        let mut event = alerts.try_recv();
+        while matches!(event, Ok(Alert::Denied)) {
+            event = alerts.try_recv();
+        }
+        assert!(matches!(event, Ok(Alert::AuditFailure)));
     }
 }

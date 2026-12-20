@@ -1640,6 +1640,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         agent_a2a,
         #[cfg(feature = "mcp-record-pilot")]
         mcp_read_did: args.mcp_read_did.clone(),
+        #[cfg(feature = "mcp-vault-list")]
+        vault_gate: None,
         agent_contact_pilot: args
             .agent_contact_pilot
             .as_deref()

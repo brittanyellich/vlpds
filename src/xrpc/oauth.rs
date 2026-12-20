@@ -424,6 +424,10 @@ async fn par_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<J, OAu
         return Err(OAuthError::invalid_request("code_challenge was already used"));
     }
     let id = store::new_local_request_id(app);
+    #[cfg(feature = "mcp-vault-list")]
+    super::vault_gate::par(app, &client.id, &params.scope, &params.dpop_jkt, &id)
+        .await
+        .ok_or_else(|| OAuthError::invalid_grant("Approval required"))?;
     let now = now_secs();
     let req = RequestData {
         client_id: client.id.clone(),
@@ -2104,6 +2108,8 @@ async fn code_grant(
         created_ip: ip.clone(),
         ip,
     };
+    #[cfg(feature = "mcp-vault-list")]
+    super::vault_gate::bind(app, &mut s).await.ok_or_else(|| OAuthError::invalid_grant("Approval required"))?;
     req.consumed = Some((did.clone(), s.id.clone()));
     store::put_request(app, &rid, Some(&req)).await?;
     super::cas::pause_point("oauth_code", &did).await;
@@ -2441,7 +2447,17 @@ pub(super) async fn verify_dpop_session(app: &App, token: &str, parts: &Parts) -
         return Err(super::takedown_error());
     }
     match s {
-        Some(s) if s.token_id == jti && s.client_id == client_id => {}
+        Some(s) if s.token_id == jti && s.client_id == client_id => {
+            if s.id.starts_with("ses-vault1-") {
+                #[cfg(not(feature = "mcp-vault-list"))]
+                return Err(dpop_fail("invalid_token", "Access denied"));
+                #[cfg(feature = "mcp-vault-list")]
+                if parts.uri.path() != "/mcp" || super::vault_gate::guard(app, &s).await.is_none() {
+                    let _ = super::vault_gate::authorize(app, &s, "denied", "").await;
+                    return Err(dpop_fail("invalid_token", "Access denied"));
+                }
+            }
+        }
         _ => return Err(dpop_fail("invalid_token", "Token has been revoked")),
     }
     // Session cleanup runs in a separate journal. Check the authoritative
@@ -3134,10 +3150,22 @@ async fn xrpc_revoke_session(
 // Auth has verified the DPoP proof. Recheck the same signed token and original
 // grant without consuming its proof twice (notably after a vault scan).
 #[cfg(feature = "mcp-vault-list")]
-pub(super) async fn vault_session(app: &App, headers: &HeaderMap, did: &str, client: &str, scope: &str) -> Option<()> {
+pub(super) async fn vault_session(
+    app: &App,
+    headers: &HeaderMap,
+    did: &str,
+    client: &str,
+    scope: &str,
+    operation: Option<&str>,
+) -> Option<()> {
     let token = headers.get("authorization")?.to_str().ok()?.strip_prefix("DPoP ")?;
     let jwt = super::authn::verify_access_token(&keys(app).server, token).ok()?;
     let s = store::get_session(app, did, jwt.claim_str("sid")?).await.ok()??;
+    if let Some(op) = operation {
+        super::vault_gate::authorize(app, &s, "/mcp", op).await.then_some(())?
+    } else {
+        super::vault_gate::guard(app, &s).await?;
+    }
     crate::agent_session_fence::login_guard(app, did).await.ok()?;
     let now = now_secs();
     (s.did == did

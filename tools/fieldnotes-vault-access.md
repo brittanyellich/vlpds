@@ -52,8 +52,7 @@ Start with the designated non-public-posting preview agent in a dedicated non-se
 
 ## Metadata pilot (off by default)
 
-Build only `mcp-vault-list`. Require the reviewed public client ID in
-`VLPDS_MCP_VAULT_CLIENT`, the exact canonical Space URI in `VLPDS_MCP_VAULT_URI`
+Build only `mcp-vault-list`. Require the reviewed public client ID, owner and exact vault key in server Config.vault_gate
 and the agent subject in `VLPDS_MCP_READ_DID`. Do not activate until the
 existing-grant check or explicit owner risk acceptance, independent client
 review, per-card approval and stored-log checks above. No deployment selector
@@ -82,8 +81,7 @@ Two bounded scans detect observed changes. They cannot give a transactional snap
 The separate `mcp-vault-page` build includes the metadata tools. It adds
 `read_page({"rkey":"<approved-key>"})` only for the operator-pinned
 `VLPDS_MCP_PAGE_RKEY`. The exact whole-vault read grant and public client
-checks still apply. This pin restricts the tool only. A vault token can
-still read channels directly. Never accept a URI, writer, collection,
+checks still apply. This pin restricts the tool only. Ordinary Space grants can read channels directly. The pilot session below refuses direct access. Never accept a URI, writer, collection,
 pagination cursor or an alternate vault from the caller.
 
 The authority and current writers must be local. Resolve competing page
@@ -116,3 +114,63 @@ raw record keys, credentials or proofs. Exercise success, denial, incomplete
 and revoke paths with synthetic markers. Verify stored client, edge, PDS,
 trace and audit records before any real page trial. Local trace tests alone
 do not clear this gate.
+
+## Server approval and audit pilot
+
+The embedding server may configure one dedicated public client and one exact
+agent, owner and vault. The standalone binary leaves the gate absent. The
+owner reads the actual key thumbprint directly from the isolated client,
+never from an agent. On a trusted computer, POST review to
+`/account/vault-read` with that thumbprint and absolute expiry. Compare every
+returned field and the whole-vault warning. Approval requires the account
+session, bound browser device, same origin, review CSRF, fresh password and
+TOTP. Revoke needs the session, device and a current review, without fresh
+factors. The browser UI and isolated client are separate work.
+
+One approval reserves one PAR and one session. A failed exchange may require
+a new approval. The issuer checks the proof key twice and conditions both
+the first session write and refresh on unchanged approval bytes. Replacing
+or revoking the approval invalidates the old session immediately. No refresh
+extends the original approval beyond 14 days. An agent password or public
+client ID alone cannot issue the card. Review other grants separately.
+
+Only /mcp accepts this session. Deny direct getRecord, listRecords, sync,
+export, getDelegationToken and authorizeSpaceSync before handlers run.
+No stream or derived credential is permitted. Any future stream must commit
+its receipt before the first byte. Each tool admission commits a private
+receipt before reading data. Admission does not imply a successful result.
+Recheck at release. No XRPC audit reader. Restrict storage inspection to
+administrators. Use a dedicated random 32-byte server HMAC key per pilot.
+Rotate at least every 90 days and on suspected exposure by stopping issuance,
+revoking the card, reconciling receipts, changing keys and consenting anew.
+Do not reuse signing, encryption or session secrets.
+
+Receipts contain time, fixed operation, admission decision and an HMAC of
+the unique session ID. Denials for authenticated cards aggregate by minute.
+Cap the pilot at 2048 admissions and 256 denial buckets. Purge after 90 days
+on append and hourly while enabled. Purge residual rows administratively
+when retiring the pilot. Failed audit writes block release. Connect the
+bounded alert sender to a private operator channel and test delivery before
+activation. Alerts carry only denial or audit failure. Reconcile each trial
+operation and unexplained extras against private evidence.
+
+### Remaining gates in order
+
+1. Separate standard service account per agent. Recheck no sudo. Install
+   root-created service-owned state (0700) and sock (0710, group
+   fnread-<agent>, sole connecting user) under a protected private path.
+   Use launchd Sockets with SockPathName and SockPathMode 0660 and check
+   getpeereid against the exact UID. No temporary paths. Keep DPoP keys and
+   tokens in memory only. Restart requires new consent.
+2. A shared runtime UID can call every socket it can reach. The audit
+   credits the socket's agent. Limit the first trial to one agent's own
+   vault. Before a shared owner vault or per-agent rollout, separate caller
+   UIDs or obtain explicit consent saying agents can read each other's vaults.
+3. Prove issuer rejection of access and refresh after grant and approval
+   revocation independently, refusal of delegated credentials, restart denial,
+   an unaffected unrelated grant and exact audit reconciliation.
+
+Future phone approval uses the same server entry. Display agent, owner,
+vault key, client, thumbprint, actions and expiry. Bind their canonical
+digest, a single-use server nonce and a short proof deadline to the proof.
+The channel may only narrow permissions. Any change requires a fresh review.

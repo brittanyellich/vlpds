@@ -257,6 +257,16 @@ pub async fn put_session_if(app: &App, s: &Session, guard: SessionGuard) -> Resu
         SessionGuard::Row(b) => vec![Cond::eq(&name, Some(b))],
         SessionGuard::New { auth_epoch } => vec![Cond::eq(&name, None), crate::xrpc::auth_epoch_cond(&auth_epoch)],
     };
+    if s.id.starts_with("ses-vault1-") {
+        #[cfg(not(feature = "mcp-vault-list"))]
+        return Ok(false);
+        #[cfg(feature = "mcp-vault-list")]
+        conds.push(
+            crate::xrpc::vault_gate::guard(app, s)
+                .await
+                .ok_or_else(|| OAuthError::invalid_grant("Approval required"))?,
+        );
+    }
     conds.push(crate::agent_session_fence::login_guard(app, &s.did).await?);
     put_if(app, &s.did, &name, Some(s), conds).await
 }

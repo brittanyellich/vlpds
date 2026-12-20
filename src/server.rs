@@ -19,6 +19,8 @@ pub struct Config {
     /// Single-DID, identity-only MCP read pilot. No mount by default.
     #[cfg(feature = "mcp-record-pilot")]
     pub mcp_read_did: Option<String>,
+    #[cfg(feature = "mcp-vault-list")]
+    pub vault_gate: Option<Arc<crate::xrpc::vault_gate::Gate>>,
     pub preview_oauth_client: Option<crate::oauth::client::PreviewClient>,
     /// Explicit dev-only loopback mount; None leaves contact routes absent.
     pub agent_contact_pilot: Option<crate::agent_contact_pilot::Mount>,
@@ -285,6 +287,8 @@ impl Default for Config {
             public_url: "http://localhost:2583".into(),
             #[cfg(feature = "mcp-record-pilot")]
             mcp_read_did: None,
+            #[cfg(feature = "mcp-vault-list")]
+            vault_gate: None,
             agent_contact_pilot: None,
             agent_a2a: None,
             agent_owner_consent: None,
@@ -417,6 +421,20 @@ async fn build_inner(cfg: Config, offline: bool) -> anyhow::Result<Arc<xrpc::App
                 && origin.scheme() == "https"
                 && origin.origin().ascii_serialization() == cfg.public_url.trim_end_matches('/'),
             "MCP read pilot requires a production HTTPS origin"
+        );
+    }
+    #[cfg(feature = "mcp-vault-list")]
+    if let Some(g) = &cfg.vault_gate {
+        anyhow::ensure!(
+            cfg.spaces
+                && cfg.mcp_read_did.as_ref() == Some(&g.agent)
+                && g.owner != g.agent
+                && vlatproto::syntax::valid_did(&g.owner)
+                && vlatproto::syntax::valid_rkey(&g.skey)
+                && !g.client.is_empty()
+                && g.audit_key != [0; 32]
+                && !g.private_alert.is_closed(),
+            "Invalid vault gate"
         );
     }
     anyhow::ensure!(cfg.agent_dispatch.is_none() || cfg.spaces, "MCP dispatch requires Spaces");
@@ -709,6 +727,8 @@ async fn build_inner(cfg: Config, offline: bool) -> anyhow::Result<Arc<xrpc::App
 }
 
 pub fn spawn_reporters(app: &Arc<xrpc::App>) {
+    #[cfg(feature = "mcp-vault-list")]
+    xrpc::vault_gate::start(app);
     xrpc::agent_history::start(app);
     stats::spawn_reporter(Duration::from_secs(5));
     let parts = app.partitions.clone();

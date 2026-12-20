@@ -184,6 +184,17 @@ async fn exercise(withdraw_approval: bool) {
         client: "http://localhost".into(),
     };
     let unrelated = seed(&app, &g, &control.sk, false).await;
+    // A broad ordinary grant is independently valid. It disqualifies this
+    // fixture for the trial, even if the approved card can later be closed.
+    use crate::oauth::scopes::{ScopeSet, SpaceAccess, SpaceTarget};
+    let target = SpaceTarget { space_type: "ink.fieldnotes.vault", authority: &g.owner, skey: &g.skey };
+    let reaches = |scope: &str| ScopeSet::new(scope).allows_space(&target, SpaceAccess::Read);
+    let existing = store::list_sessions(&app, &g.agent).await.unwrap();
+    assert_eq!(existing.len(), 1);
+    assert!(!existing.iter().any(|s| reaches(&s.scope)));
+    for broad in [crate::oauth::client::FIRST_PARTY_SCOPE, "atproto space:*?authority=*&action=read"] {
+        assert!(reaches(broad));
+    }
     let initial = seed(&app, &g, &client.sk, true).await;
     let trial_sid = store::parse_refresh_token(&initial).unwrap().session_id;
     let (status, tokens) = client.refresh(&initial, MOVED).await;
@@ -219,7 +230,7 @@ async fn exercise(withdraw_approval: bool) {
     assert_eq!(body["error"], "InvalidDelegationToken");
     assert!(body.get("credential").is_none());
     if withdraw_approval {
-        assert!(revoke(&app, &g, app.get_private(&g.agent, KEY).await.ok().unwrap()).await);
+        withdraw(&app, &g, &client.router).await;
     } else {
         assert_eq!(
             client
@@ -256,4 +267,47 @@ async fn exercise(withdraw_approval: bool) {
         .iter()
         .all(|r| !r.allowed && (r.operation == expected || (r.operation == "other" && buckets.insert(r.at / 60)))));
     assert!(!buckets.is_empty());
+}
+
+async fn withdraw(app: &App, g: &Gate, router: &Router) {
+    use crate::xrpc::server;
+    let (token, _) =
+        server::create_session_tokens(app, &g.owner, None, false, None, None, None).await.map_err(|e| e.error).unwrap();
+    let device = store::Device {
+        id: "dev-example".into(),
+        accounts: vec![store::DeviceAccount {
+            did: g.owner.clone(),
+            authenticated_at: now_secs(),
+            auth_epoch: server::auth_epoch(app, &g.owner).await.map_err(|e| e.error).unwrap(),
+            auth_cred: None,
+            app_handoff_until: 0,
+        }],
+        ..Default::default()
+    };
+    store::put_device(app, &device).await.unwrap();
+    let post = |body: &Value, site: &str, cookie: &str| {
+        router.clone().oneshot(
+            Request::post("/account/vault-read")
+                .header("authorization", format!("Bearer {token}"))
+                .header("cookie", cookie)
+                .header("origin", BASE)
+                .header("sec-fetch-site", site)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let a: Approval = serde_json::from_slice(&app.get_private(&g.agent, KEY).await.ok().unwrap().unwrap()).unwrap();
+    let mut body = json!({"action":"review","jkt":a.terms.jkt,"expires":a.terms.expires});
+    let cookie = "vlpds-device=dev-example";
+    assert_eq!(post(&body, "same-origin", "").await.unwrap().status(), 403);
+    assert_eq!(post(&body, "cross-site", cookie).await.unwrap().status(), 403);
+    let review = post(&body, "same-origin", cookie).await.unwrap();
+    assert_eq!(review.status(), 200);
+    let data: Value = serde_json::from_slice(&to_bytes(review.into_body(), 4096).await.unwrap()).unwrap();
+    body["action"] = json!("revoke");
+    assert_eq!(post(&body, "same-origin", cookie).await.unwrap().status(), 403);
+    body["csrf"] = data["csrf"].clone();
+    assert_eq!(post(&body, "same-origin", cookie).await.unwrap().status(), 204);
+    assert_eq!(post(&body, "same-origin", cookie).await.unwrap().status(), 403);
 }

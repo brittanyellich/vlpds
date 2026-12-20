@@ -76,10 +76,18 @@ function readQuota(quota: ProvisioningQuota | null | undefined) {
   const limit = count(quota.limit)
   const occupied = count(quota.occupied)
   const remaining = count(quota.remaining)
+  const reserved = count(quota.states.reserved)
+  const pending = count(quota.states.pending)
+  const ready = count(quota.states.ready)
   const needs = count(quota.states.needsReconciliation)
-  if (limit === null || occupied === null || remaining === null || needs === null) return null
-  // Never report more room than the counts support.
-  return { limit, occupied, remaining: Math.max(0, Math.min(remaining, limit - occupied)), needs }
+  if ([limit, occupied, remaining, reserved, pending, ready, needs].includes(null)) return null
+  // Every state holds a slot. Never report more room than the counts support.
+  const used = Math.max(occupied!, reserved! + pending! + ready! + needs!)
+  return {
+    limit: limit!, occupied: used, needs: needs!,
+    remaining: Math.max(0, Math.min(remaining!, limit! - used)),
+    breakdown: `reserved ${reserved}, pending ${pending}, ready ${ready}, needs reconciliation ${needs}`,
+  }
 }
 
 function vaultView(vault: VaultPlan, index: number, total: number): VaultView {
@@ -142,7 +150,7 @@ export function buildHirePreview(plan: HirePlan, quota?: ProvisioningQuota | nul
     capacity = 'Capacity unknown'
     if (slots) warnings.push({ level: 'pause', text: 'Capacity is unknown. Pause / check first.' })
   } else {
-    capacity = `${q.occupied} of ${q.limit} slots used, ${q.remaining} remaining`
+    capacity = `${q.occupied} of ${q.limit} slots used, ${q.remaining} remaining (${q.breakdown})`
     if (slots && q.remaining === 0) {
       warnings.push({ level: 'block', text: 'No provisioning slots remain. A new account cannot be created.' })
     }

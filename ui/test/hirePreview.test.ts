@@ -44,7 +44,7 @@ test('a new identity shows the proposed handle, one slot and a signup step', () 
   assert.equal(p.identity.signup, true)
   assert.match(p.identity.detail, /Proposed handle agent-a\.example\. Uses 1 provisioning slot/)
   assert.deepEqual(p.steps, ['Sign up agent-a.example (uses 1 slot)'])
-  assert.equal(p.capacity, '3 of 10 slots used, 7 remaining')
+  assert.equal(p.capacity, '3 of 10 slots used, 7 remaining (reserved 1, pending 0, ready 2, needs reconciliation 0)')
   assert.deepEqual(p.warnings, [])
   assert.equal(p.role, 'Researcher')
   assert.equal(p.host, 'host-a.example')
@@ -122,10 +122,12 @@ test('a full quota blocks a new identity', () => {
   assert.match(render(base, full), /role="alert"[^>]*>.*No provisioning slots remain/)
   // Inconsistent counts never show more room than occupancy allows.
   assert.equal(buildHirePreview(base, { ...room, occupied: 10, remaining: 4 }).blocked, true)
+  const states = { reserved: 6, pending: 2, ready: 1, needsReconciliation: 1 }
+  assert.equal(buildHirePreview(base, { ...room, occupied: 3, remaining: 7, states }).blocked, true)
 })
 
 test('unknown quota says unknown, never zero', () => {
-  for (const quota of [undefined, null, { ...room, remaining: Number.NaN }, { limit: 10 } as unknown as ProvisioningQuota]) {
+  for (const quota of [undefined, null, { ...room, remaining: Number.NaN }, { limit: 10 } as unknown as ProvisioningQuota, { ...room, states: { ...room.states, pending: -1 } }]) {
     const p = buildHirePreview(base, quota)
     assert.equal(p.capacity, 'Capacity unknown')
     assert.equal(p.blocked, false)

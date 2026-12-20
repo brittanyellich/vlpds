@@ -2507,6 +2507,7 @@ async fn list_writers(State(app): AppState, headers: HeaderMap, Query(q): Query<
 
 #[cfg(test)]
 mod tests {
+    mod fieldnotes_vault;
     use super::*;
 
     #[test]

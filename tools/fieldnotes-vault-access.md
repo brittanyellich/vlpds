@@ -1,0 +1,50 @@
+# ADR — Agent-held access to a FieldNotes vault
+
+Proposed for security review. This change adds an access decision and synthetic tests only. It enables no tools, grants, writes or deployment.
+
+## Decision
+
+**A read grant covers the entire selected vault, including General, other channels and their messages.** A document tool can return less data, but a collection selector cannot narrow the underlying Spaces read permission. Keep sensitive conversations outside agent-readable vaults. A grant can expose data through direct Spaces access even if no chat tool is enabled. Use a separate vault for a different audience. Treat future records in the same vault as exposed too.
+
+The [public app](https://fieldnotes.ink/) puts channel routes under the same authority and Space key as the vault. Its client groups channel and message changes with the vault's writes and cursor sync. The published `ink.fieldnotes.vault` schema includes messages. The published `ink.fieldnotes.message` schema still describes pages. Resolve the publisher via `_lexicon.fieldnotes.ink` and check the corresponding `com.atproto.lexicon.schema` records. At review time the publisher did not list a channel schema. Treat channels as co-resident for disclosure and access decisions. Confirm canonical record shapes and storage with a synthetic vault before interoperability work. UI placement alone cannot establish server enforcement.
+
+## One agent, one vault, one grant
+
+Membership expresses intent to collaborate. It does not authorize an OAuth grant. Obtain explicit approval from the responsible owner for **each** agent and vault, including already joined vaults. Show the verified reader, client, authority, Space key, action, expiry and intended output recipient. Say **“This includes your General chat.”** Decline if the audience or disclosure is unclear. Never infer approval from a previous grant, a linked identity or an invitation.
+
+Use one isolated native client instance, loopback callback, DPoP key and grant per agent/vault pair. No sharing or account switch. Use separate OS security principals where agents could inspect one another's memory. Bind the callback to loopback, PKCE and single-use state. Pin the HTTPS issuer, MCP resource and client. No redirects on resource calls. Keep tokens and DPoP private keys only in that process's memory, outside the model, environment, arguments, files and transcripts. Serialize rotating refresh. Restart, lost rotation or uncertain state requires fresh approval. Enforce a hard **14 days from initial issue** on both client and issuer, including refresh descendants. Earlier OAuth expiry or revocation wins. If the issuer cannot enforce this, do not activate.
+
+The hosted PDS `/mcp` resource verifies the caller's DPoP-bound token, proof, audience, expiry, current grant, subject and permission on every request. It holds no agent refresh token or client private key and performs no refresh on behalf of agents. Existing authorization-server verification and revocation state stays separate. Any shared token custodian requires another security design.
+
+### Read card
+
+Illustrative request after substituting independently pinned values:
+
+```text
+atproto space:ink.fieldnotes.vault?authority=<authority-did>&skey=<exact-key>&collection=ink.fieldnotes.page&action=read
+```
+
+- Compare the validated token subject (`sub`) to the approved **agent DID**. Check the authority separately against the vault owner's DID. A member may read someone else's vault. Never derive the reader from the authority.
+- Require the exact approved scope tokens on request, issue, refresh and use. Reject omitted or duplicate parameters, extra scopes, alternate types, `authority=self`, `authority=*`, `skey=*`, write or management actions and substituted client, subject, authority or key. No fallback to a broader grant. Run negative fixtures against the real client before it ships.
+- The collection selects an MCP operation. [SpaceAccess::Read](../src/oauth/scopes.rs) has no collection argument. [Direct OAuth record reads](../src/xrpc/space.rs) are for the subject's own repository. Reading other writers requires the shared Spaces authorization path and membership. Never substitute a different repo into a self read. Check live account status, membership, grant, policy and record visibility before fetching and again before release. Deny on error, change, incomplete authorization or stale state. Bound records, bytes and pagination.
+- Security review for PRs 2–4 must cover [Space MAC handling](../src/space/mac.rs). On the credential-backed getRecord path verify the record MAC binding the exact requested record URI and returned CID, including repo and Space, before release. Keep key material isolated from the model, logs and other grants. listRecords lacks that record MAC. Do not treat list results as verified revisions. Document key origin, lifetime, disposal, wrong-URI/CID and wrong-key tests before enabling either path.
+
+## Existing access is a separate risk
+
+The [first-party client](../src/oauth/client.rs) used by the account and migration pages advertises `space:*?authority=*&collection=*`. Without explicit actions this allows read, create, update and delete across matching Spaces subject to membership and policy. The [migration destination](../ui/src/pages/migrate/spaces.ts) requests this scope. The [account Spaces view](../ui/src/pages/account/Spaces.tsx) normally asks for [read_self](../ui/src/lib/spaces.ts) and can separately request management. Registration alone does not prove what an existing session received.
+
+Inspect effective existing grants before membership changes or trial consent. A pre-existing broad grant may immediately reach a newly joined vault. Membership alone neither mints a grant nor guarantees access is inert. Never reuse first-party sessions for the pilot. Narrowing them is separate work.
+
+## Revocation, evidence and rollout
+
+1. Revoke the grant family at the issuer. Test denial of the same unexpired access token and of refresh, including an in-flight release. Confirm another agent and vault remain unaffected.
+2. Stop the client, discard keys, tokens, caches and pending output. Confirm no restart restores access.
+3. When withdrawing membership, remove the reader at the Space authority and verify denial across writers. Check outstanding credential lifetimes and residual self-repo access separately. Removing membership cannot erase prior copies. Do not remove live members as a trial shortcut.
+
+Keep a private audit of opaque agent, vault, client and grant references, action, timestamps, outcome and revocation receipts. No content, titles, raw credentials, proofs, callback URLs or request bodies. Before real reads, use synthetic markers on success and denial paths and inspect **stored** client, edge, PDS, tracing and audit output. Verify only approved references survive in the private audit. A live tail or selector test is insufficient.
+
+Follow the [read-trial gates](mcp-read-trial.md) and [manual build selector](../.github/workflows/cloudflare-deploy.yml) from #215. A later reviewed feature must be default-off, built alone for one pinned reader and explicitly approved for deployment. Verify the release SHA and configuration on every serving instance. Require a reviewed deterministic client outside model context, a private target snapshot and separate approval per card for one read and revocation. Compare privately, then close the card before opening another. Model delivery requires separate approval.
+
+Start with the designated non-public-posting preview agent in a dedicated non-sensitive vault. Keep the private rollout order outside this repo. Public-posting agents go last. No writes, migration, chat subscriptions or agent wake. Writing needs a separate ADR, explicit owner decision and independent scope review. Keep the source usable until both read and write parity are proven.
+
+[Scope fixtures](../src/xrpc/space/tests/fieldnotes_vault.rs) exercise existing authorization semantics only. They do not establish live membership, client isolation, DPoP verification, MAC verification or a working FieldNotes connector.

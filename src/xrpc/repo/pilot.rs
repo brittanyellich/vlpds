@@ -65,6 +65,7 @@ pub(in crate::xrpc) async fn handle(
     let revision_only = false;
     #[cfg(any(
         feature = "mcp-document-read",
+        feature = "mcp-shared-document",
         feature = "mcp-chat-read",
         feature = "mcp-projects-read",
         feature = "mcp-planner-read"
@@ -76,6 +77,7 @@ pub(in crate::xrpc) async fn handle(
     };
     #[cfg(any(
         feature = "mcp-document-read",
+        feature = "mcp-shared-document",
         feature = "mcp-chat-read",
         feature = "mcp-projects-read",
         feature = "mcp-planner-read"
@@ -83,6 +85,7 @@ pub(in crate::xrpc) async fn handle(
     let content_only = content.is_some();
     #[cfg(not(any(
         feature = "mcp-document-read",
+        feature = "mcp-shared-document",
         feature = "mcp-chat-read",
         feature = "mcp-projects-read",
         feature = "mcp-planner-read"
@@ -119,6 +122,7 @@ pub(in crate::xrpc) async fn handle(
         }
         #[cfg(any(
             feature = "mcp-document-read",
+            feature = "mcp-shared-document",
             feature = "mcp-chat-read",
             feature = "mcp-projects-read",
             feature = "mcp-planner-read"
@@ -129,6 +133,7 @@ pub(in crate::xrpc) async fn handle(
         }
         #[cfg(any(
             feature = "mcp-document-read",
+            feature = "mcp-shared-document",
             feature = "mcp-chat-read",
             feature = "mcp-projects-read",
             feature = "mcp-planner-read"

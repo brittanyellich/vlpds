@@ -38,7 +38,7 @@ pub(in crate::xrpc) fn grant(creds: &Credentials) -> Option<Space> {
         (ROOM, MESSAGE, "read", SpaceAccess::Read)
     } else if cfg!(feature = "mcp-document-read") && owner == did {
         (KIND, COLLECTION, "read_self", SpaceAccess::ReadSelf)
-    } else if cfg!(feature = "mcp-shared-document") && vlatproto::syntax::valid_did(owner) {
+    } else if cfg!(feature = "mcp-shared-document") && owner != did && vlatproto::syntax::valid_did(owner) {
         (KIND, COLLECTION, "read", SpaceAccess::Read)
     } else {
         return None;

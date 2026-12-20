@@ -991,6 +991,7 @@ impl ScopeSet {
 
     #[cfg(any(
         feature = "mcp-document-read",
+        feature = "mcp-shared-document",
         feature = "mcp-chat-read",
         feature = "mcp-projects-read",
         feature = "mcp-planner-read"

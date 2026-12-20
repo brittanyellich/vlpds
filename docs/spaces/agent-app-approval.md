@@ -135,8 +135,8 @@ cancel an operation already authorized.
 
 ### Private ingress inventory and release checklist
 
-- Record a dedicated peer UID and a Unix socket in a protected directory. Only the trusted adapter may run under that UID. No shared proxy, TCP fallback or public mount. The PDS authenticates the kernel peer before HTTP. Owner authentication and host signatures still apply.
-- Use `ProofSocket::bind` with an absolute, symlink-free path ending in `proof.sock`. The service owns the directory, with no group or world write access. Grant only the adapter group traversal and socket access. A locked directory, inode marker and refused connection are required for stale recovery. Investigate unexpected files manually.
+- Record separate host and bridge UIDs, groups and Unix sockets in distinct protected directories. Only the assigned service may run under each UID. No shared proxy, TCP fallback or public mount. The PDS authenticates the kernel peer before HTTP. Owner authentication and host signatures still apply.
+- Use `ProofSocket::bind` with an absolute, symlink-free path ending in `proof.sock`. The service owns the directory, with no group or world write access. Grant traversal and socket access only to the matching peer group. A locked directory, inode marker and refused connection are required for stale recovery. Investigate unexpected files manually.
 - The adapter must use the exact stream returned by `ProofSocket::connect` with an independently configured server UID. Never reconnect by pathname after verification. Confirm both peer checks before enabling traffic.
 - Verify unauthorized peers cannot use either budget. Per agent and peer, start and proof each allow 12 attempts per rolling minute. The controller persists both limits in the agent partition across restarts.
 - Inventory the receipt pin as an independently reviewed literal SHA-256 SPKI digest. Before release compare the configured literal across both services. The PDS checks key separation only. Chat verifies the TLS leaf in `verifyReceiptPin`. Never derive the expected pin from that leaf during deployment.
@@ -144,7 +144,7 @@ cancel an operation already authorized.
 ### Opt-in account service
 
 On Unix, `PrivateProof::mount` returns an account router and a separate
-listener future. Supervise them together and shut down both on failure.
+future for both private listeners. Stop the service if either listener fails.
 The binary enables neither by default. The account client must carry a
 full session on both GET and POST plus the bound device cookie. A plain
 browser form alone cannot supply the session bearer. Never put it in the
@@ -172,11 +172,12 @@ and disabled rate limits prevent startup. Never put secrets in this object.
   on the same origin. Preserve the resource path.
 - `socket` names the canonical protected socket above. `adapter_uid` and
   `adapter_gid` identify the dedicated adapter user and its exclusive group.
-  Verify group membership and ACLs independently before activation.
+- `bridge_socket`, `bridge_uid` and `bridge_gid` identify the reservation
+  bridge. Use a distinct directory and a separate exclusive group.
+  Verify both group memberships and ACLs independently before activation.
 
 This enables the pilot retention timer and the account review endpoint.
-Only the private socket serves start and proof. The process supervises both
-listeners. Unsetting the variable and restarting disables the mount but
+Only the bridge socket serves start. Only the host socket serves proof. Unsetting the variable and restarting disables the mount but
 does not revoke previously issued grants. This configuration does not
 supply the Chat adapter, enrollment or pickup.
 

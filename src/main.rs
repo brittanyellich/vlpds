@@ -1850,7 +1850,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let app = server::build(cfg).await?;
     #[cfg(unix)]
     let review = match chat {
-        Some(s) => Some(s.proof.mount(app.clone(), &s.socket, s.adapter_uid, s.adapter_gid).await?),
+        Some(s) => {
+            use vlpds::xrpc::agent_phone::IngressPeer;
+            let host = IngressPeer { path: &s.socket, uid: s.adapter_uid, gid: s.adapter_gid };
+            let bridge = IngressPeer { path: &s.bridge_socket, uid: s.bridge_uid, gid: s.bridge_gid };
+            Some(s.proof.mount(app.clone(), host, bridge).await?)
+        }
         None => None,
     };
     if let Some(c) = app.node.shard_disk_cache() {

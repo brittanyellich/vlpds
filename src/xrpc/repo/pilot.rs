@@ -53,7 +53,17 @@ pub(in crate::xrpc) async fn handle(
         }
     };
     let Credentials::OAuth { did, scopes, .. } = &creds else { return StatusCode::FORBIDDEN.into_response() };
-    if allowed.is_some_and(|expected| expected != did || !scopes.identity_only()) {
+    #[cfg(feature = "mcp-space-revision")]
+    let private = if allowed == Some(did.as_str()) && app.config.spaces && !app.config.dev_mode {
+        scopes.exact_self_read_key(did, DOCUMENTS).map(|key| format!("at:space/{did}/{DOCUMENTS}/{key}"))
+    } else {
+        None
+    };
+    #[cfg(feature = "mcp-space-revision")]
+    let revision_only = private.is_some();
+    #[cfg(not(feature = "mcp-space-revision"))]
+    let revision_only = false;
+    if allowed.is_some_and(|expected| expected != did || (!scopes.identity_only() && !revision_only)) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let read_only = allowed.is_some() || !app.config.dev_mode;
@@ -71,6 +81,17 @@ pub(in crate::xrpc) async fn handle(
         "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},
             "serverInfo":{"name":"vlpds-record-pilot","version":env!("CARGO_PKG_VERSION")}}),
         "ping" => json!({}),
+        #[cfg(feature = "mcp-space-revision")]
+        "tools/list" if revision_only => json!({"tools":[{
+            "name":"get_own_document_cid","description":"Read one document revision identifier in your authorized Space.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["rkey"],
+                "properties":{"rkey":{"type":"string","pattern":"^[a-z2-7]{13}$"}}}
+        }]}),
+        #[cfg(feature = "mcp-space-revision")]
+        "tools/call" if revision_only => {
+            let Some(space) = private else { return StatusCode::FORBIDDEN.into_response() };
+            return revision(app, creds, space, id, &req["params"]).await;
+        }
         "tools/list" if read_only => json!({"tools":[tool("get_record","Read your own public record.",false)]}),
         "tools/list" => json!({"tools":[tool("get_record","Read your own public record.",false),
             tool("create_record","Create a public record in your repository. Reuse the same key on retry.",true)]}),
@@ -130,6 +151,28 @@ pub(in crate::xrpc) async fn handle(
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
+#[cfg(feature = "mcp-space-revision")]
+const DOCUMENTS: &str = "social.crate.experimental.documents";
+
+#[cfg(feature = "mcp-space-revision")]
+async fn revision(app: Arc<App>, creds: Credentials, space: String, id: &J, params: &J) -> Response {
+    let args = &params["arguments"];
+    let key = args["rkey"].as_str().unwrap_or_default();
+    if params["name"] != "get_own_document_cid"
+        || !args.as_object().is_some_and(|obj| obj.len() == 1)
+        || key.len() != 13
+        || !key.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b'2'..=b'7'))
+    {
+        return error(id, -32602, "Invalid revision arguments");
+    }
+    let result = match crate::xrpc::space::document_revision(app, creds, space, key.into()).await {
+        Some(cid) => json!({"content":[{"type":"text","text":cid}],"structuredContent":{"cid":cid}}),
+        None => json!({"isError":true,"content":[{"type":"text","text":"Revision unavailable."}]}),
+    };
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(json!({"jsonrpc":"2.0","id":id,"result":result})))
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +221,94 @@ mod tests {
         let (status, refused) = request(&app, DID, "atproto", "tools/call", write).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(refused["error"]["code"], -32602);
+    }
+
+    #[cfg(feature = "mcp-space-revision")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_revision_policy() {
+        let cfg = crate::server::Config {
+            dev_mode: false,
+            spaces: true,
+            public_url: "https://pds.example".into(),
+            mcp_read_did: Some(DID.into()),
+            ..Default::default()
+        };
+        let app = crate::server::build(cfg).await.unwrap();
+        let scope = format!("atproto space:{DOCUMENTS}?authority={DID}&skey=notes&action=read_self");
+        let other = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        for bad in [
+            scope.replace(DID, other),
+            scope.replace("notes", "*"),
+            scope.replace(DOCUMENTS, "*"),
+            scope.replace("read_self", "read"),
+            format!("{scope}&manage=update"),
+            format!("{scope} transition:generic"),
+            format!("{scope} atproto"),
+        ] {
+            assert_eq!(request(&app, DID, &bad, "tools/list", J::Null).await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            request(&app, other, &scope.replace(DID, other), "tools/list", J::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (_, list) = request(&app, DID, &scope, "tools/list", J::Null).await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "get_own_document_cid");
+        for params in [
+            json!({"name":"get_record","arguments":{"rkey":"aaaaaaaaaaaaa","collection":"app.bsky.feed.post"}}),
+            json!({"name":"get_own_document_cid","arguments":{"rkey":"aaaaaaaaaaaaa","space":"other"}}),
+            json!({"name":"get_own_document_cid","arguments":{"rkey":"../other"}}),
+        ] {
+            assert_eq!(request(&app, DID, &scope, "tools/call", params).await.1["error"]["code"], -32602);
+        }
+    }
+
+    #[cfg(feature = "mcp-space-revision")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_revision_returns_only_cid() {
+        let s = crate::agent_mounted_fixture::common::TestServer::spawn_with(|c| c.spaces = true).await;
+        let a = s.create_account("reader").await;
+        let space = s
+            .xrpc
+            .post(
+                "com.atproto.space.createSpace",
+                &json!({"spaceType":DOCUMENTS,"skey":"notes","policy":{"$type":"com.atproto.memberspace.policy"}}),
+                &a.auth(),
+            )
+            .await
+            .ok()["space"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let collection = "social.crate.experimental.document";
+        let key = "aaaaaaaaaaaaa";
+        let created=s.xrpc.post("com.atproto.space.createRecord",&json!({"repo":a.did,"space":space,"collection":collection,"rkey":key,"record":{"$type":collection,"text":"private-marker"},"validate":false}),&a.auth()).await.ok();
+        let scope = format!("atproto space:{DOCUMENTS}?authority={}&skey=notes&action=read_self", a.did);
+        for (target, ok) in [(space.clone(), true), (space.replace("/notes", "/other"), false)] {
+            let creds = Credentials::OAuth {
+                did: a.did.clone(),
+                client_id: "https://client.example/metadata".into(),
+                scopes: crate::oauth::ScopeSet::new(&scope),
+            };
+            let response = revision(
+                s.app.clone(),
+                creds,
+                target,
+                &json!(1),
+                &json!({"name":"get_own_document_cid","arguments":{"rkey":key}}),
+            )
+            .await;
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let reply: J = serde_json::from_slice(&bytes).unwrap();
+            assert!(!reply.to_string().contains("private-marker"));
+            if ok {
+                assert!(created["cid"].is_string());
+                assert_eq!(reply["result"]["structuredContent"], json!({"cid":created["cid"]}));
+            } else {
+                assert_eq!(reply["result"]["isError"], true);
+            }
+        }
     }
 }

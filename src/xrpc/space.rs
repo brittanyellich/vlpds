@@ -789,6 +789,25 @@ struct RecordQ {
     rkey: String,
 }
 
+// Reuse the XRPC authorization and record visibility checks. Refuse inactive
+// accounts and hidden Spaces even where self-read would permit them.
+#[cfg(feature = "mcp-space-revision")]
+pub(super) async fn document_revision(
+    app: Arc<App>,
+    creds: Credentials,
+    space: String,
+    rkey: String,
+) -> Option<String> {
+    let repo = creds.did()?.to_owned();
+    available(&app, &repo, false).await.ok()?;
+    assert_space_open(&app, &Space::parse(&space).ok()?, false).await.ok()?;
+    let q = RecordQ { space, repo, collection: "social.crate.experimental.document".into(), rkey };
+    let response = get_record(State(app), SpaceAuth(creds), HeaderMap::new(), Query(q)).await.ok()?;
+    let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await.ok()?;
+    let record: J = serde_json::from_slice(&bytes).ok()?;
+    Some(record["cid"].as_str()?.to_owned())
+}
+
 async fn get_record(
     State(app): AppState,
     SpaceAuth(creds): SpaceAuth,

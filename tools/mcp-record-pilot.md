@@ -136,3 +136,17 @@ pending browser prompt. Interrupted sign-out may require manual revocation.
 
 This is a local MCP wrapper over Space XRPC. It does not enable private reads
 on the hosted /mcp endpoint or grant the caller access to document bodies.
+
+## Optional private revision probe
+
+Compile with `mcp-space-revision` to opt in separately. This requires Spaces and the existing single-DID hosted HTTPS configuration. Discovery continues to advertise identity only. A client must explicitly request a separate grant for exactly one self-owned document Space:
+
+```
+atproto space:social.crate.experimental.documents?authority=<account-did>&skey=<space-key>&action=read_self
+```
+
+With this grant the only MCP tool is `get_own_document_cid`. Pass just `rkey` (13 lowercase base32 characters). The account, Space and collection come from the authenticated grant and server policy. The tool returns a revision CID. Missing and denied records share one error. An identity-only grant still exposes only the public read tool.
+
+The OAuth permission itself covers the account's own records in that Space through XRPC. The CID-only restriction applies at the MCP surface. Keep tokens in the trusted client and verify the target and expected CID there. This probe does not implement consent, shared reads or migration.
+
+Run `cargo test --locked --features mcp-space-revision --lib -- xrpc::repo::pilot` for the policy and synthetic record tests.

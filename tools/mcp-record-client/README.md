@@ -149,3 +149,30 @@ failures, socket disconnects and connection timeouts before the public profile
 GET receives headers. It does not retry automatically
 or return a cached profile. The next call verifies the grant and record again.
 Authorization failures and mismatched records still end the session.
+
+## Compare one self-owned revision via hosted MCP
+
+This optional one-shot check requires a server built with `mcp-space-revision`
+and the approved single-account hosted configuration. It is independent of
+the existing public profile check and does not register a new agent tool.
+
+On a trusted host, use a fresh, independently reviewed Crate snapshot in the
+`check-space` format with exactly one record. Verify the HTTPS origin, account
+DID, Space, document URI and CID before running
+`node revision-check.mjs < snapshot.json`. Keep the snapshot outside the
+checkout. The agent must own both the Space and the record.
+
+Open the local start link on the same device. Check the account and named
+Space on the consent page. **The read_self grant covers all records written
+by that account in that Space.** The probe sends only the pinned record key
+to the hosted tool, compares the returned revision against the snapshot and
+prints a status. It never requests a write or falls back to direct XRPC.
+
+Credentials live in memory. A fresh process requires consent again. Normal
+exit after login requests revocation, which the SDK treats as best effort.
+After interruption or an uncertain result check connected apps and revoke
+the grant there. No durable session store is enabled by this check.
+
+Run `npm test` for synthetic SDK coverage. The tests use simulated HTTP
+responses and an in-memory client restart. Live consent, server-side
+revocation and durable restart recovery require separate verification.

@@ -28,6 +28,15 @@ async fn csrf(page: axum::response::Response) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnect_denies_the_next_action() -> Result<(), String> {
+    exercise(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_takedown_denies_authorize_refresh_and_participant_oauth() -> Result<(), String> {
+    exercise(true).await
+}
+
+async fn exercise(takedown: bool) -> Result<(), String> {
     let plc = MockPlc::start().await;
     let data = Arc::new(object_store::memory::InMemory::new());
     let rotation = Arc::new(Keypair::generate());
@@ -224,6 +233,16 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
     assert!(c.authorize_session(app, &util::b64u([0; 32]), "history").await.is_err());
     assert!(c.authorize(app, grant.family, &grant.access, "join").await.is_err());
     assert!(c.authorize(app, grant.family, "wrong", "history").await.is_err());
+    if takedown {
+        crate::common::set_repo_takedown(&s, &agent.did, true).await;
+        assert!(check().await.is_err());
+        assert!(c.refresh(app, grant.family, &grant.refresh).await.is_err());
+        assert_eq!(direct(key, access).await, 401);
+        assert!(control().await.is_err());
+        assert_eq!(direct(other_key, other_access).await, 401);
+        vlpds::server::shutdown(app).await;
+        return Ok(());
+    }
     let action = Control::Disconnect(grant.family);
     let form = csrf(c.control_page(app, &auth, &headers, action).await.map_err(err)?).await;
     c.control(app, &auth, &headers, action, &form).await.map_err(err)?;

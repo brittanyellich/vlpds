@@ -295,3 +295,57 @@ one cache's `--cache-entries`. Budget details: [Configuration](configuration.md#
 
 It also has the [admin CLI](admin-console.md#admin-cli) mapping from `pdsadmin`, the serving limits
 table, and the [metric gaps](https://github.com/jazware/vlpds/blob/main/ops/RUNBOOK.md#metric-gaps).
+
+## Emergency stop for one enrolled agent
+
+This is a **single-node offline** recovery command for an operator who already
+controls the PDS storage. It interrupts service for every account on that node.
+Never run it beside another writer or against a shared multi-node deployment.
+Startup can reclaim the node lease. The confirmation flag is your assertion
+of exclusive access, not a lock. Do not give this command or service secrets
+to agents. No account page, review configuration, host adapter or socket is
+required. Disabling the review listener alone does not revoke grants.
+
+### Rehearse with a disposable account
+
+1. On an isolated persistent test PDS, enroll a disposable agent. Verify its
+   Chat history authorization, refresh and direct authenticated Spaces read.
+   Keep a second account as a control. Record only pass or fail.
+2. Confirm the target DID against the enrollment record. This stop is
+   terminal. Suspend automatic restarts, stop the PDS cleanly and verify
+   there are no other writers. Keep the original service environment,
+   node identity, storage configuration and key references. Leave review
+   unset and the adapter stopped. Do not pass secrets on the command line.
+3. From the service account on the host, invoke the same binary with the
+   normal persistent storage flags plus the two flags below. The example
+   assumes the service configuration is supplied through its environment.
+
+   ```sh
+   vlpds --emergency-stop-agent '<agent-did>' --confirm-pds-offline
+   ```
+
+4. Require exit zero and a JSON receipt with the requested agent DID,
+   status `stopped`, OAuth result `revoked` and a stable reference. Store
+   it privately. Repeat while offline and compare receipts. The reference
+   identifies the stopped enrollment and is not a signed attestation.
+   A failure can mean the barrier committed before OAuth cleanup. Keep
+   the service offline, correct the storage error and retry the same DID.
+   A missing enrollment must fail without creating a barrier.
+5. Restore normal startup without the maintenance flags. Verify the agent
+   cannot authorize, refresh, use its existing participant token for Spaces
+   or sign in directly. Check the control account still works. Restore the
+   restart policy only after verifying the results. For independent admin
+   takedown coverage, run `cargo test --test all ident_link_binding::chat_authorize`.
+   Takedown and emergency stop are separate actions.
+
+### Account access and logging gates
+
+The receipts endpoint is for the agent's own full account session. It
+refuses OAuth, app passwords and the owner's session. Chat does not consume
+it. Revocation needs a current owner session and matching device, without
+the recent sign-in required to enroll. Before activation inspect stored PDS
+and surrounding request traces for the review and enrollment password
+routes, `/account/chat/control/{target}` and `/account/chat/receipts`.
+Exercise synthetic malformed and denied requests as well as successes.
+Require redaction of family IDs, passwords, factors, tokens, cookies,
+proofs, CSRF values and receipt data. Do not publish trace samples.

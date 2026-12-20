@@ -26,6 +26,12 @@ mod exp711_preview;
                   `vlpds dashboards --help` (the Grafana dashboards as JSON)."
 )]
 struct Args {
+    /// Offline single-node maintenance only. Permanently stop an enrolled agent and exit.
+    #[arg(long, value_name="DID", requires="confirm_pds_offline", conflicts_with_all=["memory","memory_plan","generate_did_key","wrap_plc_rotation_key","peer_listen","exp711_preview_profile"])]
+    emergency_stop_agent: Option<String>,
+    /// Confirm the PDS and restart supervisor are stopped and storage is exclusive.
+    #[arg(long, requires = "emergency_stop_agent")]
+    confirm_pds_offline: bool,
     #[arg(long, env = "VLPDS_LISTEN", default_value = "0.0.0.0:2583")]
     listen: String,
     /// Boot an isolated EXP-711 PDS with a dedicated loopback S3 store and private recovery listener.
@@ -1204,6 +1210,9 @@ fn main() -> anyhow::Result<()> {
     let cmd = <Args as clap::CommandFactory>::command();
     let matches = cmd.clone().get_matches();
     let mut args = <Args as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let Some(agent) = &args.emergency_stop_agent {
+        anyhow::ensure!(vlatproto::syntax::valid_did(agent), "expected an enrolled agent DID");
+    }
     if args.generate_did_key {
         let key = vlatproto::crypto::Keypair::generate();
         println!("private key (hex): {}", hex::encode(key.to_bytes().as_slice()));
@@ -1603,7 +1612,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     };
     // An unset variable is the only off state. Never silently ignore
     // malformed operator input or include the supplied JSON in diagnostics.
-    let raw_chat = std::env::var_os("VLPDS_CHAT_REVIEW");
+    let raw_chat = if args.emergency_stop_agent.is_none() { std::env::var_os("VLPDS_CHAT_REVIEW") } else { None };
     #[cfg(not(unix))]
     if raw_chat.is_some() {
         anyhow::bail!("Chat review requires Unix peer authentication");
@@ -1827,6 +1836,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
             "lease TTL below 10 s: a store stall past TTL - skew - renew fail-stops the node (see --lease-ttl-ms)"
         );
     }
+    if let Some(agent) = args.emergency_stop_agent {
+        // The regular server boot joins storage and may reclaim a previous
+        // lease. This is an offline invocation, never a second live writer.
+        let app = server::build(cfg).await?;
+        let result = vlpds::agent_session_fence::operator_stop(&app, &agent).await;
+        server::shutdown(&app).await;
+        let receipt = result.map_err(|_| {
+            anyhow::anyhow!("agent stop unconfirmed; keep service offline and retry after checking storage")
+        })?;
+        println!("{}", serde_json::to_string(&receipt)?);
+        return Ok(());
+    }
     let listener = bind(&args.listen, args.listen_backlog).await?;
     if let Some(mount) = &cfg.agent_contact_pilot {
         mount.validate_listener(listener.local_addr()?)?;
@@ -1985,4 +2006,20 @@ async fn shutdown_signal() {
 /// Else the reference PDS's environment variable.
 fn flag_or_env(v: &Option<String>, k: &str) -> Option<String> {
     v.clone().filter(|v| !v.is_empty()).or_else(|| std::env::var(k).ok().filter(|v| !v.is_empty()))
+}
+
+#[cfg(test)]
+mod emergency_stop {
+    use super::*;
+    #[test]
+    fn requires_explicit_offline_acknowledgment_and_persistent_store() {
+        let base = ["vlpds", "--emergency-stop-agent", "did:web:agent.example"];
+        assert!(Args::try_parse_from(base).is_err());
+        let confirmed = base.into_iter().chain(["--confirm-pds-offline"]);
+        assert!(Args::try_parse_from(confirmed.clone()).is_ok());
+        for conflict in ["--memory", "--memory-plan", "--generate-did-key", "--wrap-plc-rotation-key"] {
+            assert!(Args::try_parse_from(confirmed.clone().chain([conflict])).is_err());
+        }
+        assert!(Args::try_parse_from(["vlpds", "--confirm-pds-offline"]).is_err());
+    }
 }

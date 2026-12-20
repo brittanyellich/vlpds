@@ -276,7 +276,7 @@ mod tests {
                 did: a.did.clone(),
                 client_id: "https://fixture.example/client".into(),
                 scopes: crate::oauth::ScopeSet::new(&format!(
-                    "atproto space:{DOCUMENTS}?collection={collection}&action=create&manage=create"
+                    "atproto space:{DOCUMENTS}?authority={}&skey=notes&collection={collection}&action=create&manage=create",a.did
                 )),
             })
         };

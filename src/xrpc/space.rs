@@ -800,14 +800,19 @@ pub(super) async fn document_revision(
 ) -> Option<String> {
     let repo = creds.did()?.to_owned();
     let parsed = Space::parse(&space).ok()?;
+    let collection = "social.crate.experimental.document";
+    let hidden = takedown_name(&parsed.sid, &format!("{collection}/{rkey}"));
     let visible = async || -> Option<()> {
         available(&app, &repo, false).await.ok()?;
         assert_space_open(&app, &parsed, false).await.ok()?;
         super::space_policy::live_space(&app, &parsed).await.ok()?;
+        if super::server::ctl(&app, &repo).await.ok()?.has_takedown(&hidden) {
+            return None;
+        }
         Some(())
     };
     visible().await?;
-    let q = RecordQ { space, repo: repo.clone(), collection: "social.crate.experimental.document".into(), rkey };
+    let q = RecordQ { space, repo: repo.clone(), collection: collection.into(), rkey };
     let response = get_record(State(app.clone()), SpaceAuth(creds), HeaderMap::new(), Query(q)).await.ok()?;
     let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await.ok()?;
     let record: J = serde_json::from_slice(&bytes).ok()?;

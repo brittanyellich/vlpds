@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub use transport::PrivateProof;
 #[cfg(unix)]
-pub use transport::{IngressPeer, ProofSocket};
+pub use transport::{HostTranslator, IngressPeer, ProofSocket};
 use vlatproto::xrpc::XrpcError;
 
 const SLOT: &str = "agent-access/v1/chat-review";

@@ -36,6 +36,16 @@ vlpds starts from the reference PDS's buckets and values and adds a few of its o
 a bucket gets 429 `RateLimitExceeded` with `RateLimit-*` headers and a `Retry-After`. The limits
 can be changed on a running cluster from the console, and the change is kept in the bucket.
 
+Private Chat ingress uses a separate durable limit. Each agent partition
+stores `agent-access/v1/ingress/{uid}/{op}` for the authenticated socket
+peer and operation. Each allows 12 attempts in a rolling 60 seconds.
+The bridge uses `start` and the host uses `prove`. Enrollment challenge
+and proof share the host proof budget when enabled. The authorization
+operation has its own budget when enabled. The limiter survives restarts
+and fails closed on contention, clock rollback or unreadable state.
+Check dispatch throughput before activation. Console bucket changes
+do not override these limits.
+
 The buckets vlpds adds are mostly about work the reference doesn't bound. Password guessing costs
 Argon2 CPU, so there's a per-IP cap on the OAuth sign-in form and a cross-IP cap per account
 (`oauth-sign-in-ip`, `sign-in-account`). `reserveSigningKey` is unauthenticated and costs a KMS wrap

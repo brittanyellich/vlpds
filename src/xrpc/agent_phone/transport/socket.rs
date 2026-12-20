@@ -106,7 +106,7 @@ impl ProofSocket {
     }
 
     /// Adapter side. Use this exact stream for HTTP, never reconnect by path.
-    async fn connect(path: &Path, server_uid: u32, group: u32) -> io::Result<UnixStream> {
+    pub(super) async fn connect(path: &Path, server_uid: u32, group: u32) -> io::Result<UnixStream> {
         verify_dir(directory(path, server_uid)?, group)?;
         let m = fs::symlink_metadata(path)?;
         verify_socket(&m, server_uid, group)?;

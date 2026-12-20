@@ -167,3 +167,8 @@ pub use socket::ProofSocket;
 
 #[cfg(unix)]
 pub use ingress::IngressPeer;
+
+#[cfg(unix)]
+mod translator;
+#[cfg(unix)]
+pub use translator::HostTranslator;

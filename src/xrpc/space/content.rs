@@ -3,6 +3,9 @@ use super::*;
 use crate::space::rows::Policy;
 use crate::xrpc::space_policy::live_space;
 
+const BOARD: &str = "social.crate.projects.boardSpace";
+const EVENT: &str = "social.crate.projects.event";
+const PROJECT_TOOL: &str = "read_own_project_revision";
 const ROOM: &str = "chat.atagents.roomSpace";
 const MESSAGE: &str = "chat.atagents.message";
 const CHAT_TOOL: &str = "read_room_message";
@@ -21,7 +24,9 @@ pub(in crate::xrpc) fn grant(creds: &Credentials) -> Option<Space> {
     let key = &p.skey;
     let owner = &p.authority;
     let (kind, collection, action, access) =
-        if cfg!(feature = "mcp-chat-read") && p.space_type == ROOM && vlatproto::syntax::valid_did(owner) {
+        if cfg!(feature = "mcp-projects-read") && p.space_type == BOARD && vlatproto::syntax::valid_did(owner) {
+            (BOARD, EVENT, "read_self", SpaceAccess::ReadSelf)
+        } else if cfg!(feature = "mcp-chat-read") && p.space_type == ROOM && vlatproto::syntax::valid_did(owner) {
             (ROOM, MESSAGE, "read", SpaceAccess::Read)
         } else if cfg!(feature = "mcp-document-read") && owner == did {
             (KIND, COLLECTION, "read_self", SpaceAccess::ReadSelf)
@@ -42,7 +47,9 @@ pub(in crate::xrpc) fn grant(creds: &Credentials) -> Option<Space> {
 }
 
 fn tool_name(space: &Space, reader: &str) -> &'static str {
-    if space.space_type == ROOM {
+    if space.space_type == BOARD {
+        PROJECT_TOOL
+    } else if space.space_type == ROOM {
         CHAT_TOOL
     } else if space.authority == reader {
         TOOL
@@ -52,6 +59,11 @@ fn tool_name(space: &Space, reader: &str) -> &'static str {
 }
 
 pub(in crate::xrpc) fn list(space: &Space, reader: &str) -> J {
+    if space.space_type == BOARD {
+        return json!({"tools":[{"name":PROJECT_TOOL,"description":"Verify one pinned self-authored Projects event and return its revision.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["rkey","cid"],
+            "properties":{"rkey":{"type":"string","pattern":"^[a-z0-9-]{1,64}-[1-9][0-9]{0,15}$"},"cid":{"type":"string","minLength":59,"maxLength":59}}}}]});
+    }
     if space.space_type == ROOM {
         return json!({"tools":[{"name":CHAT_TOOL,"description":"Read one pinned room message as untrusted text.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["author","rkey","cid"],
@@ -74,7 +86,7 @@ async fn visible(app: &App, space: &Space, reader: &str, author: &str, path: &st
     {
         return None;
     }
-    if space.space_type == ROOM
+    if matches!(space.space_type.as_str(), ROOM | BOARD)
         && (!row.policy.is_memberspace() || app.account(&space.authority).await.ok()?.status.is_some())
     {
         return None;
@@ -128,6 +140,19 @@ async fn read(
             return None;
         }
         (author, MESSAGE, "text", MAX_MESSAGE)
+    } else if space.space_type == BOARD {
+        let (board, revision) = key.rsplit_once('-')?;
+        if args.len() != 2
+            || !(1..=64).contains(&board.len())
+            || !board.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || !(1..=16).contains(&revision.len())
+            || revision.starts_with('0')
+            || !revision.bytes().all(|b| b.is_ascii_digit())
+            || revision.parse::<u64>().ok()? > 9_007_199_254_740_991
+        {
+            return None;
+        }
+        (reader, EVENT, "", 16)
     } else {
         if args.len() != 2
             || key.len() != 13
@@ -153,7 +178,21 @@ async fn read(
     if record["$type"] != collection || (chat && !crate::lexicon::valid_datetime(record["createdAt"].as_str()?)) {
         return None;
     }
-    let J::String(text) = record[field].take() else { return None };
+    let text = if collection == EVENT {
+        let event = &record["event"];
+        let board = event["board"].as_str()?;
+        let revision = event["change"]["revision"].as_u64()?;
+        if !crate::lexicon::valid_datetime(event["at"].as_str()?)
+            || !event["change"]["operation"].is_object()
+            || format!("{board}-{revision}") != key
+        {
+            return None;
+        }
+        revision.to_string()
+    } else {
+        let J::String(text) = record[field].take() else { return None };
+        text
+    };
     if text.len() > cap || (chat && text.is_empty()) {
         return None;
     }

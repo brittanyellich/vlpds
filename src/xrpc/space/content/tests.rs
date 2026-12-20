@@ -25,6 +25,8 @@ fn mcp_content_scope_is_disjoint() {
     assert_eq!(grant(&oauth(did, &s)).is_some(), cfg!(feature = "mcp-document-read"));
     let room = format!("atproto space:{ROOM}?authority={did}&skey=one&collection={MESSAGE}&action=read");
     assert_eq!(grant(&oauth(did, &room)).is_some(), cfg!(feature = "mcp-chat-read"));
+    let board = format!("atproto space:{BOARD}?authority={did}&skey=one&collection={EVENT}&action=read_self");
+    assert_eq!(grant(&oauth(did, &board)).is_some(), cfg!(feature = "mcp-projects-read"));
     for bad in [
         s.replace(&format!("&collection={COLLECTION}"), ""),
         s.replace(KIND, "ink.fieldnotes.vault"),
@@ -446,15 +448,123 @@ async fn chat_denial_matrix() {
             assert!(check().await == baseline);
         }
         let td = state::private_key(author, &format!("{TAKEDOWN}{}", takedown_name(&space.sid, &path)));
+        let reached = std::cell::Cell::new(false);
         let result = read(app, &creds, &space, &params, async {
             part.db.put(&td, b"{}".to_vec()).await.unwrap();
             ctl_changed(app, author);
+            reached.set(true);
         })
         .await;
-        assert!(result.is_none());
+        assert!(reached.get() && result.is_none());
         denied(check().await);
         part.db.delete(&td).await.unwrap();
         ctl_changed(app, author);
         assert!(check().await == baseline);
     }
+}
+
+#[cfg(feature = "mcp-projects-read")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projects_denial_matrix() {
+    use crate::xrpc::server::{ctl_changed, TAKEDOWN};
+    let s = TestServer::spawn_with(|c| c.spaces = true).await;
+    let owner = s.create_account("board").await.did;
+    let member = s.create_account("contributor").await.did;
+    let app = &s.app;
+    let space = seed_kind(app, &owner, BOARD).await;
+    let scope = format!("atproto space:{BOARD}?authority={owner}&skey=one&collection={EVENT}&action=read_self");
+    let creds = oauth(&member, &scope);
+    assert_eq!(grant(&creds).unwrap().uri, space.uri);
+    assert_eq!(list(&space, &member)["tools"][0]["name"], PROJECT_TOOL);
+    for bad in [
+        scope.replace("read_self", "read"),
+        scope.replace(BOARD, "ink.fieldnotes.vault"),
+        scope.replace(EVENT, "ink.fieldnotes.page"),
+        scope.replace(EVENT, "ink.fieldnotes.block"),
+        format!("{scope} transition:generic"),
+    ] {
+        assert!(grant(&oauth(&member, &bad)).is_none());
+    }
+    let authority = app.partition(&owner).ok().unwrap();
+    let author = app.partition(&member).ok().unwrap();
+    let membership = state::space_member_key(&owner, &space.sid, &member);
+    authority.db.put(&membership, crate::space::rows::MemberRow { read: true, write: true }.encode()).await.unwrap();
+    let event = |revision: u64| json!({"$type":EVENT,"event":{"board":"my-board","at":"2026-01-01T12:00:00Z","change":{"revision":revision,"operation":{"action":"set_profile","title":MARKER}}}});
+    let mut params = put(app, &space, &member, EVENT, "my-board-1", event(1)).await;
+    params["name"] = json!(PROJECT_TOOL);
+    let check = || run(app, &creds, &space, &params);
+    let baseline = check().await;
+    assert!(baseline == json!({"content":[{"type":"text","text":"1"}]}));
+    denied(run(app, &oauth(&owner, &scope), &space, &params).await);
+    denied(run(app, &oauth(&member, &scope.replace("one", "two")), &space, &params).await);
+    let mut bad = params.clone();
+    bad["arguments"]["author"] = json!(owner);
+    denied(run(app, &creds, &space, &bad).await);
+    let mut big = event(5);
+    big["event"]["change"]["operation"]["title"] = json!("x".repeat(32768));
+    for (key, value) in [
+        ("my-board-01", event(1)),
+        ("my-board-0", event(0)),
+        ("other-1", event(1)),
+        ("my-board-2", event(4)),
+        ("my-board-3", json!({"$type":EVENT,"catalog":{}})),
+        ("my-board-5", big),
+    ] {
+        let mut q = put(app, &space, &member, EVENT, key, value).await;
+        q["name"] = json!(PROJECT_TOOL);
+        denied(run(app, &creds, &space, &q).await);
+    }
+    let policy = state::space_key(&owner, &space.sid);
+    let mut row = crate::space::rows::SpaceRow::decode(&authority.db.get(&policy).await.unwrap().unwrap()).unwrap();
+    let Policy::Member { allowed_apps, .. } = &mut row.policy else { panic!("expected memberspace") };
+    *allowed_apps = Some(vec!["https://other.example/client".into()]);
+    let path = format!("{EVENT}/my-board-1");
+    let key = state::space_record_key(&member, &space.sid, &path);
+    let alt = author
+        .db
+        .get(state::space_record_key(&member, &space.sid, &format!("{EVENT}/my-board-2")))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut changes = vec![
+        (&owner, membership.clone(), None),
+        (&owner, membership, Some(b"bad".to_vec().into())),
+        (&owner, policy.clone(), Some(row.encode())),
+        (&owner, policy, Some(b"bad".to_vec().into())),
+        (&member, key, Some(alt)),
+    ];
+    for did in [&owner, &member] {
+        let k = state::account_key(did);
+        let raw = app.partition(did).ok().unwrap().db.get(&k).await.unwrap().unwrap();
+        for status in ["deactivated", "takendown"] {
+            let mut row: J = serde_json::from_slice(&raw).unwrap();
+            row["status"] = json!(status);
+            changes.push((did, k.clone(), Some(serde_json::to_vec(&row).unwrap().into())));
+        }
+    }
+    for (did, k, v) in changes {
+        let p = app.partition(did).ok().unwrap();
+        let old = p.db.get(&k).await.unwrap().unwrap();
+        let reached = std::cell::Cell::new(false);
+        let result = read(app, &creds, &space, &params, async {
+            if let Some(bytes) = v {
+                p.db.put(&k, bytes).await.unwrap();
+            } else {
+                p.db.delete(&k).await.unwrap();
+            }
+            reached.set(true);
+        })
+        .await;
+        assert!(reached.get() && result.is_none());
+        denied(check().await);
+        p.db.put(&k, old).await.unwrap();
+        assert!(check().await == baseline);
+    }
+    let td = state::private_key(&member, &format!("{TAKEDOWN}{}", takedown_name(&space.sid, &path)));
+    author.db.put(&td, b"{}".to_vec()).await.unwrap();
+    ctl_changed(app, &member);
+    denied(check().await);
+    author.db.delete(&td).await.unwrap();
+    ctl_changed(app, &member);
+    assert!(check().await == baseline);
 }

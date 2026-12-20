@@ -170,14 +170,14 @@ pub(super) async fn checked_snapshot(
     name: &str,
     session: impl std::future::Future<Output = Option<()>>,
 ) -> Option<J> {
-    let mut a = snapshot(app, s, did, name).await?;
+    let first = snapshot(app, s, did, name).await?;
     // Check the token after the scan, then revalidate all local visibility
     // and revisions, including changes during the session lookup.
     session.await?;
-    if a != snapshot(app, s, did, name).await? {
+    let mut a = snapshot(app, s, did, name).await?;
+    if a != first {
         return None;
     }
-    gate(app, s, did).await?;
     a.as_object_mut()?.remove("_snapshot");
     Some(a)
 }

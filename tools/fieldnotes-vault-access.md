@@ -74,3 +74,5 @@ page bodies, previews, chat tools, cursors or writes. Authorization or writer
 lookup errors stop the read. More than 32 member rows is refused. Over 64
 page versions or 32 KiB of assembled metadata yields an empty incomplete
 result. Stop on incomplete. Never infer absence from a partial result.
+
+Two bounded scans detect observed changes. They cannot give a transactional snapshot across repositories. There is no further I/O after the final comparison.

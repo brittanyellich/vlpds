@@ -502,7 +502,8 @@ pub const BUILTIN: [&Limit; 51] = [
 const OAUTH_IP_PATHS: [&str; 3] = ["/oauth/par", "/oauth/token", "/oauth/revoke"];
 
 /// Checked by the handler, which renders its own page on a 429.
-const OAUTH_FORM_PATHS: [&str; 3] = ["/oauth/authorize/sign-in", "/oauth/account/sign-in", "/oauth/authorize/sign-up"];
+const OAUTH_FORM_PATHS: [&str; 4] =
+    ["/account/chat/review", "/oauth/authorize/sign-in", "/oauth/account/sign-in", "/oauth/authorize/sign-up"];
 
 /// Third-party sign-in's pages, any method: also checked by the handler.
 const FEDERATED_PATHS: [&str; 3] = ["/oauth/federated/start", "/oauth/federated/signup", "/oauth/account/unlink"];

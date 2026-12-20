@@ -7,6 +7,7 @@ pub(crate) mod controls;
 pub use controls::Control;
 mod grants;
 mod participant;
+mod review;
 pub use participant::ParticipantSession;
 mod transport;
 use super::{
@@ -559,7 +560,7 @@ mod tests {
             .await
             .map_err(|e| e.message)
             .unwrap();
-        let response = start().bearer_auth(token).send().await.unwrap();
+        let response = start().bearer_auth(&token).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let packet: serde_json::Value = response.json().await.unwrap();
@@ -628,6 +629,44 @@ mod tests {
             assert!(auth("wrong").verify(app, &pilot.owner, &epoch, expected).await.is_err());
         })
         .await;
+        // Exercise the actual POST extractor, owner authentication and verifier.
+        use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || Sink(sink.clone()))
+            .finish();
+        let router = c.clone().review_routes().with_state(app.clone());
+        crate::ratelimit::test_request(async {
+            tracing::info!("capture-active");
+            for suffix in ["","&decision=deny"] {
+                let mut req=axum::http::Request::post("/account/chat/review")
+                    .body(axum::body::Body::from(format!("csrf={csrf}&digest={digest}&decision=approve&password=SYNTH-password&factor=SYNTH-factor{suffix}"))).unwrap();
+                *req.headers_mut()=headers.clone();
+                req.headers_mut().insert(header::AUTHORIZATION,format!("Bearer {token}").parse().unwrap());
+                req.headers_mut().insert(header::CONTENT_TYPE,"application/x-www-form-urlencoded".parse().unwrap());
+                let result=router.clone().oneshot(req).await.unwrap();
+                assert_eq!(result.status(),StatusCode::FORBIDDEN);
+                assert!(axum::body::to_bytes(result.into_body(),1024).await.unwrap().is_empty());
+            }
+        }.with_subscriber(subscriber)).await;
+        let logs = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("capture-active"));
+        for marker in ["SYNTH-password", "SYNTH-factor", csrf, digest, token.as_str()] {
+            assert!(!logs.contains(marker), "credential in review traces");
+        }
         let deny_form = || Decision { csrf, approve: false };
         let mut foreign = headers.clone();
         foreign.insert(header::ORIGIN, "https://other.example".parse().unwrap());

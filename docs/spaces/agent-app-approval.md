@@ -140,3 +140,20 @@ cancel an operation already authorized.
 - The adapter must use the exact stream returned by `ProofSocket::connect` with an independently configured server UID. Never reconnect by pathname after verification. Confirm both peer checks before enabling traffic.
 - Verify unauthorized peers cannot use either budget. Per agent and peer, start and proof each allow 12 attempts per rolling minute. The controller persists both limits in the agent partition across restarts.
 - Inventory the receipt pin as an independently reviewed literal SHA-256 SPKI digest. Before release compare the configured literal across both services. The PDS checks key separation only. Chat verifies the TLS leaf in `verifyReceiptPin`. Never derive the expected pin from that leaf during deployment.
+
+### Opt-in account service
+
+On Unix, `PrivateProof::mount` returns an account router and a separate
+listener future. Supervise them together and shut down both on failure.
+The binary enables neither by default. The account client must carry a
+full session on both GET and POST plus the bound device cookie. A plain
+browser form alone cannot supply the session bearer. Never put it in the
+URL or HTML. The service checks the exact origin, CSRF and request digest.
+
+Use a canonical socket path (on macOS use the physical path under
+`/private/` for temporary directories). Provision a dedicated service-owned
+directory with mode 0710 and a dedicated adapter group. Check that no ACL
+grants extra rights. The service must be able to set that group explicitly
+on the socket. Check mode 0660 and test denial from an unrelated account.
+The adapter calls `ProofSocket::submit_proof` on the pinned peer stream.
+Before enabling, check stored traces on both services using synthetic inputs.

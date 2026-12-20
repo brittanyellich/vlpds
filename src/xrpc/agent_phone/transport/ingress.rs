@@ -1,29 +1,50 @@
 //! Explicit embedding only. No default startup listener or proxy.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Peer {
+    Host,
+    Bridge,
+}
+
+#[derive(Clone, Copy)]
+pub struct IngressPeer<'a> {
+    pub path: &'a std::path::Path,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 impl PrivateProof {
     /// Return only the owner routes for the account service. The caller must
     /// supervise the separate local listener and stop serving on its failure.
     pub async fn mount(
         self,
         app: Arc<App>,
-        path: &std::path::Path,
-        adapter_uid: u32,
-        adapter_gid: u32,
+        host: IngressPeer<'_>,
+        bridge: IngressPeer<'_>,
     ) -> std::io::Result<(Router, impl std::future::Future<Output = std::io::Result<()>> + Send + 'static)> {
         let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid proof mount");
         let service = tokio::net::UnixStream::pair()?.0.peer_cred()?.uid();
-        if adapter_uid == service || adapter_uid == 0 || adapter_gid == 0 || !app.config.rate_limits_enabled {
+        if !app.config.rate_limits_enabled
+            || host.uid == bridge.uid
+            || host.gid == bridge.gid
+            || host.path.parent() == bridge.path.parent()
+            || [host, bridge].iter().any(|p| p.uid == service || p.uid == 0 || p.gid == 0)
+        {
             return Err(refused());
         }
         let c = Arc::new(self.controller(&app).map_err(|_| refused())?);
-        let socket = ProofSocket::bind(path, adapter_gid).await?;
-        let account = c
-            .clone()
-            .review_routes()
-            .with_state(app.clone())
-            .layer(axum::middleware::from_fn_with_state(app.ratelimit.clone(), crate::ratelimit::layer));
-        Ok((crate::server::public_boundary(account), c.serve_authenticated_proof(app, socket, adapter_uid)))
+        let proof = ProofSocket::bind(host.path, host.gid).await?;
+        let reservation = ProofSocket::bind(bridge.path, bridge.gid).await?;
+        let account = crate::server::public_boundary(c.clone().account_routes(&app));
+        let host_uid = host.uid;
+        let bridge_uid = bridge.uid;
+        Ok((account, async move {
+            tokio::select! {
+                result = c.clone().serve_authenticated_proof(app.clone(), proof, host_uid, Peer::Host) => result,
+                result = c.clone().serve_authenticated_proof(app.clone(), reservation, bridge_uid, Peer::Bridge) => result,
+            }
+        }))
     }
 }
 
@@ -50,33 +71,17 @@ impl axum::serve::Listener for PeerListener {
     }
 }
 impl Controller {
+    fn account_routes(self: Arc<Self>, app: &Arc<App>) -> Router {
+        self.review_routes()
+            .with_state(app.clone())
+            .layer(axum::middleware::from_fn_with_state(app.ratelimit.clone(), crate::ratelimit::layer))
+    }
+
     // Per configured peer and operation. The durable budget survives listener
     // and process restarts. Deny on storage errors, contention or clock rollback.
     async fn charge(&self, app: &App, uid: u32, prove: bool) -> XResult<bool> {
         let name = format!("agent-access/v1/ingress/{uid}/{}", if prove { "prove" } else { "start" });
-        let agent = &self.pilot.agent;
-        for _ in 0..4 {
-            let prior = app.get_private(agent, &name).await?;
-            let now = server::now_secs();
-            let mut attempts: Vec<u64> =
-                prior.as_deref().map(serde_json::from_slice).transpose().map_err(|_| deny())?.unwrap_or_default();
-            if attempts.iter().any(|at| *at > now) {
-                return Err(deny());
-            }
-            attempts.retain(|at| now - *at < 60);
-            if attempts.len() >= 12 {
-                return Ok(false);
-            }
-            attempts.push(now);
-            if app
-                .private_cas(agent, vec![Cond::eq(&name, prior)], vec![Op::put(&name, Some(encode(&attempts)?))])
-                .await?
-                .applied
-            {
-                return Ok(true);
-            }
-        }
-        Err(deny())
+        ticket::charge_budget(app, &self.pilot.agent, &name).await
     }
 
     /// The operator supplies a dedicated peer UID and a protected, already
@@ -86,15 +91,16 @@ impl Controller {
         app: Arc<App>,
         socket: ProofSocket,
         uid: u32,
+        peer: Peer,
     ) -> std::io::Result<()> {
         if app.config.legacy_pilot.as_ref() != Some(&self.pilot)
             || app.config.public_url.trim_end_matches('/') != self.issuer
         {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private listener required"));
         }
-        axum::serve(PeerListener { socket, uid }, self.peer_routes(app.clone(), uid).with_state(app)).await
+        axum::serve(PeerListener { socket, uid }, self.peer_routes(app.clone(), uid, peer).with_state(app)).await
     }
-    fn peer_routes(self: Arc<Self>, app: Arc<App>, uid: u32) -> Router<Arc<App>> {
+    fn peer_routes(self: Arc<Self>, app: Arc<App>, uid: u32, peer: Peer) -> Router<Arc<App>> {
         let limiter = self.clone();
         let private =
             axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -107,6 +113,9 @@ impl Controller {
                         (&axum::http::Method::POST, "/private/chat/start") => false,
                         _ => return next.run(request).await,
                     };
+                    if prove != (peer == Peer::Host) {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
                     if ["forwarded", "x-forwarded-host", "x-forwarded-proto"]
                         .iter()
                         .any(|h| request.headers().contains_key(*h))
@@ -121,12 +130,13 @@ impl Controller {
                     next.run(request).await
                 }
             });
-        Router::new()
-            .route("/private/chat/start", post(start))
-            .route("/private/chat/prove", post(prove))
-            .layer(DefaultBodyLimit::max(1024))
-            .layer(Extension(self))
-            .layer(private)
+        match peer {
+            Peer::Host => Router::new().route("/private/chat/prove", post(prove)),
+            Peer::Bridge => Router::new().route("/private/chat/start", post(start)),
+        }
+        .layer(DefaultBodyLimit::max(1024))
+        .layer(Extension(self))
+        .layer(private)
     }
 }
 
@@ -166,26 +176,22 @@ mod tests {
             resource: "https://chat.example".into(),
             redirect: "https://chat.example/callback".into(),
         };
-        assert!(config().mount(app.clone(), &path, uid, group).await.is_err());
-        assert!(!path.exists());
-        if group != 0 {
-            use tower::ServiceExt;
-            let peer = uid.wrapping_add(1);
-            let (account, listener) = config().mount(app.clone(), &path, peer, group).await.unwrap();
-            let get = |path: &str| axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
-            for path in ["/private/chat/start", "/private/chat/prove"] {
-                assert_eq!(account.clone().oneshot(get(path)).await.unwrap().status(), StatusCode::NOT_FOUND);
-            }
-            let public = crate::server::public_router(app).merge(account);
-            let spoofed = axum::http::Request::post("/private/chat/prove").body(axum::body::Body::empty()).unwrap();
-            assert_eq!(public.clone().oneshot(spoofed).await.unwrap().status(), StatusCode::NOT_FOUND);
-            let status = public.oneshot(get("/account/chat/review")).await.unwrap().status();
-            assert!(status.is_client_error() && status != StatusCode::NOT_FOUND);
-            let task = tokio::spawn(listener);
-            assert!(ProofSocket::submit_proof(&path, uid, group, [0; 32], [0; 64]).await.is_err());
-            task.abort();
-            let _ = task.await;
+        let second_dir = super::socket::test_dir();
+        let second = second_dir.join("proof.sock");
+        let host = IngressPeer { path: &path, uid: uid.wrapping_add(1), gid: group.max(1) };
+        let bridge = IngressPeer { path: &second, uid: uid.wrapping_add(2), gid: group.max(1).wrapping_add(1) };
+        for bad in [
+            IngressPeer { uid, ..bridge },
+            IngressPeer { uid: host.uid, ..bridge },
+            IngressPeer { gid: host.gid, ..bridge },
+            IngressPeer { path: &path, ..bridge },
+            IngressPeer { uid: 0, ..bridge },
+            IngressPeer { gid: 0, ..bridge },
+        ] {
+            assert!(config().mount(app.clone(), host, bad).await.is_err());
+            assert!(!path.exists() && !second.exists());
         }
+        std::fs::remove_dir_all(second_dir).unwrap();
         let root = "http://localhost/private/chat";
         let make = || {
             Arc::new(
@@ -201,7 +207,21 @@ mod tests {
                 .unwrap(),
             )
         };
-        let spawn = |peer, socket| tokio::spawn(make().serve_authenticated_proof(app.clone(), socket, peer));
+        {
+            use tower::ServiceExt;
+            let account = make().account_routes(app);
+            let get = |path: &str| axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
+            for path in ["/private/chat/start", "/private/chat/prove"] {
+                assert_eq!(account.clone().oneshot(get(path)).await.unwrap().status(), StatusCode::NOT_FOUND);
+            }
+            let public = crate::server::public_router(app).merge(crate::server::public_boundary(account));
+            let spoofed = axum::http::Request::post("/private/chat/prove").body(axum::body::Body::empty()).unwrap();
+            assert_eq!(public.clone().oneshot(spoofed).await.unwrap().status(), StatusCode::NOT_FOUND);
+            let status = public.oneshot(get("/account/chat/review")).await.unwrap().status();
+            assert!(status.is_client_error() && status != StatusCode::NOT_FOUND);
+        }
+        let spawn =
+            |peer, socket, role| tokio::spawn(make().serve_authenticated_proof(app.clone(), socket, peer, role));
         let http = reqwest::Client::builder()
             .unix_socket(path.clone())
             .no_proxy()
@@ -210,14 +230,17 @@ mod tests {
             .build()
             .unwrap();
         let post = |op: &str| http.post(format!("{root}/{op}")).json(&serde_json::json!({}));
-        let denied = spawn(uid.wrapping_add(1), ProofSocket::bind(&path, group).await.unwrap());
+        let denied = spawn(uid.wrapping_add(1), ProofSocket::bind(&path, group).await.unwrap(), Peer::Host);
         assert!(post("prove").send().await.is_err());
         denied.abort();
         let _ = denied.await;
-        let task = spawn(uid, ProofSocket::bind(&path, group).await.unwrap());
-        assert_eq!(http.get(format!("{root}/prove")).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(post("unknown").send().await.unwrap().status(), StatusCode::NOT_FOUND);
-        for op in ["start", "prove"] {
+        for (role, op, forbidden) in [(Peer::Bridge, "start", "prove"), (Peer::Host, "prove", "start")] {
+            let task = spawn(uid, ProofSocket::bind(&path, group).await.unwrap(), role);
+            assert_eq!(http.get(format!("{root}/{op}")).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(post("unknown").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+            for _ in 0..14 {
+                assert_eq!(post(forbidden).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+            }
             for h in ["forwarded", "x-forwarded-host", "x-forwarded-proto"] {
                 assert_eq!(post(op).header(h, "spoof").send().await.unwrap().status(), StatusCode::BAD_REQUEST);
             }
@@ -226,13 +249,15 @@ mod tests {
                 assert!(status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS);
             }
             assert_eq!(post(op).send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
-        }
-        task.abort();
-        let _ = task.await;
-        let restarted = spawn(uid, ProofSocket::bind(&path, group).await.unwrap());
-        for op in ["start", "prove"] {
+
+            task.abort();
+            let _ = task.await;
+            let restarted = spawn(uid, ProofSocket::bind(&path, group).await.unwrap(), role);
             assert_eq!(post(op).send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+            restarted.abort();
+            let _ = restarted.await;
         }
+        let restarted = spawn(uid, ProofSocket::bind(&path, group).await.unwrap(), Peer::Host);
         assert!(make().charge(app, uid.wrapping_add(1), true).await.unwrap_or(false));
         assert!(ProofSocket::submit_proof(&path, uid.wrapping_add(1), group, [0; 32], [0; 64]).await.is_err());
         assert_eq!(

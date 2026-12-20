@@ -138,3 +138,6 @@ mod ingress;
 mod socket;
 #[cfg(unix)]
 pub use socket::ProofSocket;
+
+#[cfg(unix)]
+pub use ingress::IngressPeer;

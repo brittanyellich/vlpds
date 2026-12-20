@@ -17,6 +17,9 @@ struct Settings {
     socket: PathBuf,
     adapter_uid: u32,
     adapter_gid: u32,
+    bridge_socket: PathBuf,
+    bridge_uid: u32,
+    bridge_gid: u32,
 }
 
 pub struct Startup {
@@ -25,6 +28,9 @@ pub struct Startup {
     pub socket: PathBuf,
     pub adapter_uid: u32,
     pub adapter_gid: u32,
+    pub bridge_socket: PathBuf,
+    pub bridge_uid: u32,
+    pub bridge_gid: u32,
 }
 
 fn digest(s: &str) -> XResult<[u8; 32]> {
@@ -42,6 +48,14 @@ impl Startup {
             || !vlatproto::plc::valid_plc_did(&s.agent)
             || s.adapter_uid == 0
             || s.adapter_gid == 0
+            || s.bridge_uid == 0
+            || s.bridge_gid == 0
+            || s.bridge_uid == s.adapter_uid
+            || s.bridge_gid == s.adapter_gid
+            || s.bridge_socket.parent() == s.socket.parent()
+            || !s.bridge_socket.is_absolute()
+            || s.bridge_socket.file_name() != Some("proof.sock".as_ref())
+            || s.bridge_socket.components().any(|c| matches!(c, std::path::Component::ParentDir))
             || !s.socket.is_absolute()
             || s.socket.file_name() != Some("proof.sock".as_ref())
             || s.socket.components().any(|c| matches!(c, std::path::Component::ParentDir))
@@ -76,6 +90,9 @@ impl Startup {
             socket: s.socket,
             adapter_uid: s.adapter_uid,
             adapter_gid: s.adapter_gid,
+            bridge_uid: s.bridge_uid,
+            bridge_gid: s.bridge_gid,
+            bridge_socket: s.bridge_socket,
         }))
     }
 }
@@ -102,13 +119,26 @@ mod tests {
             "redirect":"https://chat.example/return",
             "socket":"/run/example/proof.sock",
             "adapter_uid":1,
-            "adapter_gid":1
+            "adapter_gid":1,
+            "bridge_socket":"/run/bridge/proof.sock",
+            "bridge_uid":2,
+            "bridge_gid":2
         });
         let raw = config.to_string();
         assert!(matches!(parse(Some(&raw), true), Ok(Some(_))));
         assert!(parse(Some(&raw), false).is_err());
         assert!(parse(Some(""), true).is_err());
-        for field in ["adapter_uid", "adapter_gid"] {
+        for field in ["bridge_uid", "bridge_gid", "bridge_socket"] {
+            let mut bad = config.clone();
+            bad[field] = config[match field {
+                "bridge_uid" => "adapter_uid",
+                "bridge_gid" => "adapter_gid",
+                _ => "socket",
+            }]
+            .clone();
+            assert!(Startup::parse(Some(&bad.to_string()), "https://pds.example", true).is_err());
+        }
+        for field in ["adapter_uid", "adapter_gid", "bridge_uid", "bridge_gid"] {
             let mut bad = config.clone();
             bad[field] = 0.into();
             assert!(Startup::parse(Some(&bad.to_string()), "https://pds.example", true).is_err());

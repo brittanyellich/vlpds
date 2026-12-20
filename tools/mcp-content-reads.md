@@ -29,3 +29,13 @@ atproto space:chat.atagents.roomSpace?authority=<room-owner-did>&skey=<room-key>
 ```
 
 Call `read_room_message` with the local author's DID in `author`, one message ID in `rkey` and the expected `cid`. Pin these to the room in the trusted host. The result contains only the untrusted text of that exact revision (4 KiB UTF-8 maximum, 32 KiB stored CBOR maximum). There is no room listing, join, send or acknowledgement.
+
+## One Projects event revision
+
+Opt in with `mcp-projects-read` and an exact grant for one local board Space.
+
+```
+atproto space:social.crate.projects.boardSpace?authority=<authority-did>&skey=<space-key>&collection=social.crate.projects.event&action=read_self
+```
+
+Pin the internal board ID, event key and CID in the trusted client. The Space grant covers self-authored records in that Space, which may contain several board IDs. Call `read_own_project_revision` with one `rkey` (board ID, hyphen and positive safe integer revision) and its `cid`. Only the revision number is returned. No catalog, operation, other author's event or board listing is returned. Stored records are capped at 32 KiB. Active local accounts, unrestricted member policy, record visibility and explicit read membership for non-owners are checked before reading and again before release.

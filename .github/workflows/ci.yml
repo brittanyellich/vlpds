@@ -127,8 +127,9 @@ jobs:
         working-directory: tools/mcp-record-client
       - run: npm test
         working-directory: tools/mcp-record-client
-      - run: cargo clippy --locked --features mcp-space-revision,mcp-document-read,mcp-shared-document,mcp-chat-read --lib --tests -- -D warnings
-      - run: cargo test --locked --features mcp-space-revision,mcp-document-read,mcp-shared-document,mcp-chat-read --lib -- xrpc::repo::pilot xrpc::space::content
+      - run: cargo clippy --locked --features mcp-space-revision,mcp-document-read,mcp-shared-document,mcp-chat-read,mcp-projects-read --lib --tests -- -D warnings
+      - run: cargo test --locked --features mcp-space-revision,mcp-document-read,mcp-shared-document,mcp-chat-read,mcp-projects-read --lib -- xrpc::repo::pilot xrpc::space::content
+      - run: cargo test --locked --features mcp-projects-read --lib -- xrpc::space::content
       - run: cargo test --locked --features mcp-chat-read --lib -- xrpc::space::content
 
   agent-contact:

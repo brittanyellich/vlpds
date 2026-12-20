@@ -145,6 +145,8 @@ Compile with `mcp-space-revision` to opt in separately. This requires Spaces and
 atproto space:social.crate.experimental.documents?authority=<account-did>&skey=<space-key>&action=read_self
 ```
 
+As in the companion space-check client, the pilot accepts only 1–128 ASCII letters, digits, underscores or hyphens for the Space key. Other valid protocol keys are deliberately excluded.
+
 With this grant the only MCP tool is `get_own_document_cid`. Pass just `rkey` (13 lowercase base32 characters). The account, Space and collection come from the authenticated grant and server policy. The tool returns a revision CID. Missing and denied records share one error. An identity-only grant still exposes only the public read tool.
 
 The OAuth permission itself covers the account's own records in that Space through XRPC. The CID-only restriction applies at the MCP surface. Keep tokens in the trusted client and verify the target and expected CID there. This probe does not implement consent, shared reads or migration.

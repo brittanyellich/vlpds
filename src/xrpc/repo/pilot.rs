@@ -239,6 +239,7 @@ mod tests {
         for bad in [
             scope.replace(DID, other),
             scope.replace("notes", "*"),
+            scope.replace("notes", "other.notes"),
             scope.replace(DOCUMENTS, "*"),
             scope.replace("read_self", "read"),
             format!("{scope}&manage=update"),

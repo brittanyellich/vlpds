@@ -976,6 +976,8 @@ impl ScopeSet {
     }
 
     #[cfg(feature = "mcp-space-revision")]
+    // Deliberately restrict this pilot to the key subset in the companion
+    // space-check client. Other valid protocol keys remain out of scope.
     pub(crate) fn exact_self_read_key(&self, did: &str, kind: &str) -> Option<&str> {
         let [Permission::Space(p)] = self.perms.as_slice() else { return None };
         let key = p.skey.as_str();

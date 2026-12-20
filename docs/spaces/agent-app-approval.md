@@ -214,3 +214,20 @@ The PDS requires the matching device seal and live owner session, then consumes
 the approvals and rechecks the pinned participant row in the issuance transaction.
 A missing binding or a legacy completion without a device requires a new review.
 No HTTP route for binding or redemption is enabled by this change.
+
+### Private authorization check
+
+Only the bridge peer can POST to `/private/chat/authorize`. The request
+contains just `session` (32 random bytes in unpadded base64url) and `action`.
+Pass neither browser headers nor expected grant facts. The PDS indexes a
+hash of the session at issue and refresh. That index only locates a family.
+Every call checks the current access hash, participant session, owner and
+agent state, stop barrier and family marker. Expired index entries are
+purged separately. Rotation immediately invalidates the preceding handle.
+
+Compare the returned `did`, `family`, `digest`, `oauth` and `expiresAt`
+(Unix milliseconds) against the approved request and the current time.
+Chat still checks room membership and the authority lease before effects.
+Authorization has its own 12-attempt rolling minute budget per bridge peer
+and agent. Measure that limit against dispatch volume before activation.
+No public authorization or redemption endpoint is added.

@@ -57,6 +57,12 @@ struct PeerListener {
 // supervisor and stop accepting until it drops this listener.
 async fn accept_error(failure: &tokio::sync::mpsc::Sender<std::io::Error>, error: std::io::Error) {
     use std::io::ErrorKind::*;
+    // ENFILE and EMFILE can clear as existing connections close. Avoid
+    // restarting the entire service or spinning while descriptors are scarce.
+    if matches!(error.raw_os_error(), Some(23 | 24)) {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        return;
+    }
     if matches!(error.kind(), Interrupted | ConnectionAborted | ConnectionReset | WouldBlock) {
         tokio::task::yield_now().await;
         return;
@@ -92,8 +98,8 @@ impl Controller {
 
     // Per configured peer and operation. The durable budget survives listener
     // and process restarts. Deny on storage errors, contention or clock rollback.
-    async fn charge(&self, app: &App, uid: u32, prove: bool) -> XResult<bool> {
-        let name = format!("agent-access/v1/ingress/{uid}/{}", if prove { "prove" } else { "start" });
+    async fn charge(&self, app: &App, uid: u32, operation: &str) -> XResult<bool> {
+        let name = format!("agent-access/v1/ingress/{uid}/{operation}");
         ticket::charge_budget(app, &self.pilot.agent, &name).await
     }
 
@@ -127,12 +133,13 @@ impl Controller {
                 let app = app.clone();
                 async move {
                     use axum::response::IntoResponse;
-                    let prove = match (request.method(), request.uri().path()) {
-                        (&axum::http::Method::POST, "/private/chat/prove") => true,
-                        (&axum::http::Method::POST, "/private/chat/start") => false,
+                    let (allowed, operation) = match (request.method(), request.uri().path()) {
+                        (&axum::http::Method::POST, "/private/chat/prove") => (Peer::Host, "prove"),
+                        (&axum::http::Method::POST, "/private/chat/start") => (Peer::Bridge, "start"),
+                        (&axum::http::Method::POST, "/private/chat/authorize") => (Peer::Bridge, "authorize"),
                         _ => return next.run(request).await,
                     };
-                    if prove != (peer == Peer::Host) {
+                    if peer != allowed {
                         return StatusCode::NOT_FOUND.into_response();
                     }
                     if ["forwarded", "x-forwarded-host", "x-forwarded-proto"]
@@ -141,7 +148,7 @@ impl Controller {
                     {
                         return StatusCode::BAD_REQUEST.into_response();
                     }
-                    match limiter.charge(&app, uid, prove).await {
+                    match limiter.charge(&app, uid, operation).await {
                         Ok(true) => {}
                         Ok(false) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
                         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -151,7 +158,9 @@ impl Controller {
             });
         match peer {
             Peer::Host => Router::new().route("/private/chat/prove", post(prove)),
-            Peer::Bridge => Router::new().route("/private/chat/start", post(start)),
+            Peer::Bridge => Router::new()
+                .route("/private/chat/start", post(start))
+                .route("/private/chat/authorize", post(authorize)),
         }
         .layer(DefaultBodyLimit::max(1024))
         .layer(Extension(self))
@@ -163,6 +172,24 @@ impl Controller {
 mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
+
+    #[tokio::test]
+    async fn descriptor_exhaustion_backs_off_without_stopping_the_service() {
+        use tokio::time::{timeout, Duration, Instant};
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let retry = |code| {
+            let tx = &tx;
+            async move {
+                let start = Instant::now();
+                accept_error(tx, std::io::Error::from_raw_os_error(code)).await;
+                assert!(start.elapsed() >= Duration::from_millis(950));
+            }
+        };
+        timeout(Duration::from_secs(5), async { tokio::join!(retry(23), retry(24)) })
+            .await
+            .expect("descriptor exhaustion must retry");
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn fatal_accept_failure_reaches_supervisor() {
@@ -243,7 +270,9 @@ mod tests {
             use tower::ServiceExt;
             let account = make().account_routes(app);
             let get = |path: &str| axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
-            for path in ["/private/chat/start", "/private/chat/prove"] {
+            for path in
+                ["/private/chat/start", "/private/chat/prove", "/private/chat/authorize", "/private/chat/redeem"]
+            {
                 assert_eq!(account.clone().oneshot(get(path)).await.unwrap().status(), StatusCode::NOT_FOUND);
             }
             let public = crate::server::public_router(app).merge(crate::server::public_boundary(account));
@@ -269,6 +298,29 @@ mod tests {
         for (role, op, forbidden) in [(Peer::Bridge, "start", "prove"), (Peer::Host, "prove", "start")] {
             let task = spawn(uid, ProofSocket::bind(&path, group).await.unwrap(), role);
             assert_eq!(http.get(format!("{root}/{op}")).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(post("redeem").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+            if role == Peer::Host {
+                assert_eq!(post("authorize").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+            } else {
+                let response = http
+                    .post(format!("{root}/authorize"))
+                    .json(&serde_json::json!({
+                        "session":B64.encode([7;32]),"action":"history","family":"forged"
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert!(!response.text().await.unwrap().contains("forged"));
+                for _ in 1..12 {
+                    assert_eq!(post("authorize").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+                }
+                assert_eq!(post("authorize").send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(
+                    post("authorize").header("forwarded", "spoof").send().await.unwrap().status(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
             assert_eq!(post("unknown").send().await.unwrap().status(), StatusCode::NOT_FOUND);
             for _ in 0..14 {
                 assert_eq!(post(forbidden).send().await.unwrap().status(), StatusCode::NOT_FOUND);
@@ -290,7 +342,7 @@ mod tests {
             let _ = restarted.await;
         }
         let restarted = spawn(uid, ProofSocket::bind(&path, group).await.unwrap(), Peer::Host);
-        assert!(make().charge(app, uid.wrapping_add(1), true).await.unwrap_or(false));
+        assert!(make().charge(app, uid.wrapping_add(1), "prove").await.unwrap_or(false));
         assert!(ProofSocket::submit_proof(&path, uid.wrapping_add(1), group, [0; 32], [0; 64]).await.is_err());
         assert_eq!(
             ProofSocket::submit_proof(&path, uid, group, [0; 32], [0; 64]).await.unwrap(),

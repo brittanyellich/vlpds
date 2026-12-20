@@ -132,6 +132,30 @@ async fn prove(
 }
 
 #[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authorize {
+    session: String,
+    action: String,
+}
+
+#[cfg(unix)]
+async fn authorize(
+    State(app): State<Arc<App>>,
+    Extension(c): Extension<Arc<Controller>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Result<Json<Authorize>, axum::extract::rejection::JsonRejection>,
+) -> XResult<impl axum::response::IntoResponse> {
+    if uri.query().is_some() || headers.contains_key(header::AUTHORIZATION) || headers.contains_key(header::COOKIE) {
+        return Err(deny());
+    }
+    let Json(input) = body.map_err(|_| deny())?;
+    let facts = c.authorize_session(&app, &input.session, &input.action).await.map_err(|_| deny())?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(facts)))
+}
+
+#[cfg(unix)]
 mod ingress;
 
 #[cfg(unix)]

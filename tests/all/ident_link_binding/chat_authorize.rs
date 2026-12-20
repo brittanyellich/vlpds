@@ -200,17 +200,28 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
         let grant = c.redeem(app, signed.0, pickup, commitment).await.map_err(err)?;
         assert!(c.redeem(app, signed.0, pickup, commitment).await.is_err());
 
-        families.push((grant, commitment, key, access));
+        let facts =
+            serde_json::to_value(c.authorize_session(app, &grant.access, "history").await.map_err(err)?).unwrap();
+        assert_eq!(facts["family"], format!("{:032x}", grant.family));
+        assert_eq!(facts["digest"], util::b64u(signed.0));
+        assert_eq!(facts["did"], agent.did);
+        assert_eq!(facts["expiresAt"], grant.expires_at * 1000);
+        let rotated = c.refresh(app, grant.family, &grant.refresh).await.map_err(err)?;
+        assert!(c.authorize_session(app, &grant.access, "history").await.is_err());
+        assert!(c.authorize_session(app, &rotated.access, "history").await.is_ok());
+        families.push((rotated, commitment, key, access));
     }
     let [(grant, first, key, access), (other, second, other_key, other_access)] = families.as_slice() else { panic!() };
     assert_ne!(first, second);
-    let control = || c.authorize(app, other.family, &other.access, "history");
+    let control = || c.authorize_session(app, &other.access, "history");
     let direct = |key, token| spaces_status(&s, key, token);
     assert_eq!(direct(key, access).await, 200);
     assert_eq!(direct(other_key, other_access).await, 200);
     assert_eq!(serde_json::to_value(control().await.map_err(err)?).unwrap()["oauth"], util::b64u(second));
-    let check = || c.authorize(app, grant.family, &grant.access, "history");
+    let check = || c.authorize_session(app, &grant.access, "history");
     assert_eq!(serde_json::to_value(check().await.map_err(err)?).unwrap()["oauth"], util::b64u(first));
+    assert!(c.authorize_session(app, &grant.access, "join").await.is_err());
+    assert!(c.authorize_session(app, &util::b64u([0; 32]), "history").await.is_err());
     assert!(c.authorize(app, grant.family, &grant.access, "join").await.is_err());
     assert!(c.authorize(app, grant.family, "wrong", "history").await.is_err());
     let action = Control::Disconnect(grant.family);

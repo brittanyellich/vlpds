@@ -1,3 +1,4 @@
+import { AgentStop } from "./AgentStop"
 import { useState } from 'react'
 import { QR } from '../../components/QR'
 import { Confirm, CopyText, Empty, ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner, Status } from '../../components/ui'
@@ -11,10 +12,12 @@ import { SignInSecurity } from './SignIns'
 import { Passkeys, RecoveryCodes, SavedCodes } from './Passkeys'
 
 export function Security() {
+  const session = useSession()!
   const [ver, setVer] = useState(0)
   return (
     <>
       <PageHead title="Security" desc="Passkeys and two-factor sign-in, where you've signed in, your recovery key, passwords for apps, and the apps you've connected." />
+      <AgentStop key={session.did} owner={session.did} />
       <Passkeys onChange={() => setVer((v) => v + 1)} />
       <Totp onChange={() => setVer((v) => v + 1)} />
       <RecoveryCodes ver={ver} />

@@ -186,9 +186,9 @@ impl Controller {
     pub async fn redeem(
         &self,
         app: &App,
-        device: &str,
+        digest: [u8; 32],
         pickup_secret: [u8; 32],
-        participant: ParticipantSession,
+        oauth: [u8; 32],
     ) -> XResult<ChatTokens> {
         let agent = &self.pilot.agent;
         let raw = app.get_private(agent, SLOT).await?.ok_or_else(deny)?;
@@ -199,34 +199,30 @@ impl Controller {
             || !t.current()
             || pickup_secret == [0; 32]
             || Sha256::digest(pickup_secret)[..] != t.pickup
-            || !store::valid_device_id(device)
+            || t.digest()? != digest
+            || t.oauth_request != oauth
         {
             return Err(deny());
         }
         let guards = self.authority(app, t).await?;
-        self.consume(app, device, raw, review, guards, participant).await
+        self.consume(app, raw, review, guards).await
     }
 
-    async fn consume(
-        &self,
-        app: &App,
-        device: &str,
-        raw: Bytes,
-        review: Review,
-        mut guards: Vec<Cond>,
-        participant: ParticipantSession,
-    ) -> XResult<ChatTokens> {
+    async fn consume(&self, app: &App, raw: Bytes, review: Review, mut guards: Vec<Cond>) -> XResult<ChatTokens> {
         let t = &review.terms;
+        let participant = review.participant.ok_or_else(deny)?;
         guards.push(participant.guard(app, self, t.oauth_request).await?);
         let name = format!("agent-access/v1/used/{}", hex::encode(t.digest()?));
         let owner = &self.pilot.owner;
         let agent = &self.pilot.agent;
         let seal = "agent-access/v1/chat-seal";
+        let completed = app.get_private(owner, &name).await?.ok_or_else(deny)?;
+        let (state, expiry, device): (&str, u64, &str) = serde_json::from_slice(&completed).map_err(|_| deny())?;
+        if state != "completed" || expiry != t.expires || !store::valid_device_id(device) {
+            return Err(deny());
+        }
         let partition = format!("oauth:dev:{device}");
-        let completed = encode(&("completed", t.expires))?;
-        if app.get_private(&partition, seal).await?.as_ref() != Some(&raw)
-            || app.get_private(owner, &name).await?.as_ref() != Some(&completed)
-        {
+        if app.get_private(&partition, seal).await?.as_ref() != Some(&raw) {
             return Err(deny());
         }
         let (browser, snapshot) = store::get_device_raw(app, device).await.map_err(|_| deny())?.ok_or_else(deny)?;
@@ -535,24 +531,22 @@ mod tests {
         app.private_cas(did, vec![], vec![Op::put(store::session_key(&row.id), Some(encode(&row).map_err(err)?))])
             .await
             .map_err(err)?;
-        let review = Review { terms: t, ready: true, proposed: Some(true) };
+        let review = Review { terms: t, ready: true, proposed: Some(true), participant: Some(participant.clone()) };
         let raw = encode(&review).map_err(err)?;
         app.private_cas(&agent, vec![], vec![Op::put(SLOT, Some(raw.clone()))]).await.map_err(err)?;
         let attempt = || async {
             let guard = review_barrier(app, &agent, &owner).await?.0;
             c.consume(
                 app,
-                "dev-test",
                 raw.clone(),
                 serde_json::from_slice(&raw).unwrap(),
                 vec![guard, server::auth_epoch_cond(&review.terms.agent_epoch)],
-                participant.clone(),
             )
             .await
         };
         assert!(attempt().await.is_err());
         c.consume_owner(app, &review.terms).await.map_err(err)?;
-        c.complete_owner(app, &review.terms).await.map_err(err)?;
+        c.complete_owner(app, &review.terms, "dev-test").await.map_err(err)?;
         assert!(attempt().await.is_err());
         app.private_cas("oauth:dev:dev-test", vec![], vec![Op::put("agent-access/v1/chat-seal", Some(raw.clone()))])
             .await

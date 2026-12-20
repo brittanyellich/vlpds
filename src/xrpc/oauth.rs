@@ -2373,6 +2373,12 @@ pub fn access_token_sub(app: &App, token: &str) -> Option<String> {
 pub const RESEND_REFUSED: &str = "ResendRefused";
 
 pub async fn verify_dpop(app: &App, token: &str, parts: &Parts) -> XResult<Credentials> {
+    Ok(verify_dpop_session(app, token, parts).await?.0)
+}
+
+// Keep the session locator inside the PDS. Only expose it after the full
+// proof, replay, revocation and stop checks have succeeded.
+pub(super) async fn verify_dpop_session(app: &App, token: &str, parts: &Parts) -> XResult<(Credentials, String)> {
     let k = keys(app);
     let jwt = super::authn::verify_access_token(&k.server, token).map_err(|e| dpop_fail("invalid_token", &e))?;
     let now = now_secs();
@@ -2451,7 +2457,7 @@ pub async fn verify_dpop(app: &App, token: &str, parts: &Parts) -> XResult<Crede
     if !scopes.has("atproto") {
         return Err(dpop_fail("invalid_token", "OAuth token does not have \"atproto\" scope"));
     }
-    Ok(Credentials::OAuth { did: did.to_string(), client_id: client_id.to_string(), scopes })
+    Ok((Credentials::OAuth { did: did.to_string(), client_id: client_id.to_string(), scopes }, sid.to_owned()))
 }
 
 pub(super) fn redirect_to(path: &str) -> Response {

@@ -80,6 +80,8 @@ struct Review {
     ready: bool,
     // Never authority by itself. Issuance also needs the matching device seal.
     proposed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    participant: Option<ParticipantSession>,
 }
 
 /// Server configuration only. The client, resource and redirect are exact
@@ -219,7 +221,7 @@ impl Controller {
         let (guards, terms) = self.proposal(app, pickup, oauth_request).await?;
         let permit = self.permit(app, secret, &terms).await?;
         let digest = terms.digest()?;
-        let review = Review { terms, ready: false, proposed: None };
+        let review = Review { terms, ready: false, proposed: None, participant: None };
         let ops = vec![Op::put(SLOT, Some(encode(&review)?))];
         let terms = encode(&review.terms)?;
         let challenge = self.host.start_ticket(app, permit, digest, guards, ops).await?;
@@ -325,16 +327,20 @@ impl Controller {
         {
             return Err(deny());
         }
-        let (mut review, raw, guards) = self.load(app).await?;
+        let (mut review, raw, mut guards) = self.load(app).await?;
         if self.browser(app, owner, headers, &review).await? != form.csrf {
             return Err(deny());
         }
         let p = &self.pilot;
         if form.approve {
+            // A delayed participant proof must leave the request open for retry.
+            // Refusal remains available even without a participant.
+            let participant = review.participant.as_ref().ok_or_else(deny)?;
             auth.verify(app, &p.owner, &review.terms.owner_epoch, review.terms.digest()?).await?;
             if !matches!(observe(app, &p.agent, &p.owner).await.status, PairStatus::Verified { .. }) {
                 return Err(deny());
             }
+            guards.push(participant.guard(app, self, review.terms.oauth_request).await?);
             self.consume_owner(app, &review.terms).await?;
         }
         review.proposed = Some(form.approve);
@@ -362,17 +368,20 @@ impl Controller {
         self.store(app, guards, raw, &review, host).await?;
         if review.proposed == Some(true) {
             Self::seal(app, &id, snapshot, &review).await?;
-            self.complete_owner(app, &review.terms).await?;
+            self.complete_owner(app, &review.terms, &id).await?;
         }
         Ok(())
     }
 
     // Only a completed owner proof plus the matching device seal and agent
     // proposal may be redeemed. Never issue from any individual partition.
-    async fn complete_owner(&self, app: &App, t: &Terms) -> XResult<()> {
+    async fn complete_owner(&self, app: &App, t: &Terms, device: &str) -> XResult<()> {
+        if !store::valid_device_id(device) {
+            return Err(deny());
+        }
         let name = format!("agent-access/v1/used/{}", hex::encode(t.digest()?));
         let guards = vec![server::auth_epoch_cond(&t.owner_epoch), Cond::eq(&name, Some(encode(&t.expires)?))];
-        let ops = vec![Op::put(name, Some(encode(&("completed", t.expires))?))];
+        let ops = vec![Op::put(name, Some(encode(&("completed", t.expires, device))?))];
         if !t.current() || !app.private_cas(&self.pilot.owner, guards, ops).await?.applied {
             return Err(deny());
         }
@@ -832,7 +841,7 @@ mod tests {
         assert!(store::put_device(app, &device).await.is_ok());
         let (mut next, raw, guards) = c.load(app).await.map_err(|e| e.message).unwrap();
         app.private_cas(&pilot.owner, vec![], vec![server::new_auth_epoch_op()]).await.map_err(|e| e.message).unwrap();
-        assert!(c.complete_owner(app, &next.terms).await.is_err());
+        assert!(c.complete_owner(app, &next.terms, &device.id).await.is_err());
         next.proposed = Some(true);
         assert!(c.finish(app, &owner, &headers, next, raw.clone(), guards).await.is_err());
         assert_eq!(app.get_private(&pilot.agent, SLOT).await.map_err(|e| e.message).unwrap(), Some(raw));

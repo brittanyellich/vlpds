@@ -7,7 +7,7 @@ use vlpds::{
     oauth::{store, util},
     xrpc::{
         agent_legacy::Pilot,
-        agent_phone::{Control, Controller, Decision, OwnerAuthentication, ParticipantSession},
+        agent_phone::{Control, Controller, Decision, OwnerAuthentication},
         authn::Credentials,
         cas::Op,
         App, XResult,
@@ -166,7 +166,6 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
             ]))
             .unwrap(),
         );
-        let participant = ParticipantSession::new(connection.clone(), row.id).map_err(err)?;
         let pickup = util::sha256(&connection);
 
         let challenge = c.start(app, &auth, util::sha256(pickup), commitment).await.map_err(err)?;
@@ -174,9 +173,32 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
             serde_json::from_value(serde_json::from_slice::<J>(&challenge).unwrap()["commitment"].clone()).unwrap(),
         );
         c.verify_host(app, host.sign(&challenge).as_ref()).await.map_err(err)?;
+        // Missing proof cannot burn owner consent. The same review remains usable.
+        let early = csrf(c.page(app, &auth, &headers).await.map_err(err)?).await;
+        assert!(c.decide(app, &auth, &headers, Decision { csrf: &early, approve: true }, &signed).await.is_err());
+        // Obtain a nonce from a real request on this exact connection.
+        assert_eq!(spaces_status(&s, &key, &access).await, 200);
+        let bind = |digest: &[u8; 32]| {
+            let path = format!("/account/chat/participant/{}", util::b64u(digest));
+            axum::http::Request::post(&path)
+                .header("authorization", format!("DPoP {access}"))
+                .header("dpop", key.proof("POST", &format!("https://pds.example{path}"), Some(&access)))
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        assert!(c.bind_participant(app, &bind(&[0; 32]), connection.clone()).await.is_err());
+        assert!(c.bind_participant(app, &bind(&signed.0), random_id("iris:", 32)).await.is_err());
+        c.bind_participant(app, &bind(&signed.0), connection.clone()).await.map_err(err)?;
+        assert!(c.bind_participant(app, &bind(&signed.0), connection.clone()).await.is_err());
         let proof = csrf(c.page(app, &auth, &headers).await.map_err(err)?).await;
         c.decide(app, &auth, &headers, Decision { csrf: &proof, approve: true }, &signed).await.map_err(err)?;
-        let grant = c.redeem(app, &device.id, pickup, participant).await.map_err(err)?;
+        assert!(c.redeem(app, [0; 32], pickup, commitment).await.is_err());
+        assert!(c.redeem(app, signed.0, pickup, [0; 32]).await.is_err());
+        assert!(c.redeem(app, signed.0, [0; 32], commitment).await.is_err());
+        let grant = c.redeem(app, signed.0, pickup, commitment).await.map_err(err)?;
+        assert!(c.redeem(app, signed.0, pickup, commitment).await.is_err());
 
         families.push((grant, commitment, key, access));
     }

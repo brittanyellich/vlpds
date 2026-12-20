@@ -741,8 +741,7 @@ impl Cluster {
                 Ok(_) => break,
                 Err(e) if is_conflict(&e) => {
                     // Only retry against the exact lease this join just wrote.
-                    // A lost CAS goes through read_own_lease, which refuses
-                    // any pre-existing row in offline mode before fencing.
+                    // Offline admission stops if that conditional update loses.
                     let own = c.lease_etag.read().clone();
                     anyhow::ensure!(!offline || own.is_some(), "missing offline lease ETag");
                     mode = if_match(own);
@@ -806,6 +805,11 @@ impl Cluster {
                     }
                     Stored::Ours(None) | Stored::Gone | Stored::Theirs => {}
                 }
+            }
+            // A failed confirmation retry must not become a fresh create
+            // if another process removed our lease in the meantime.
+            if offline && matches!(mode, PutMode::Update(_)) {
+                return Err(e);
             }
             if !(moved || in_transit) || retries == JOIN_LEASE_RETRIES {
                 return Err(e);
@@ -3314,6 +3318,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_join_does_not_recreate_a_lease_lost_during_confirmation() {
+        let stalls = Arc::new(Stalls::default());
+        let store = Store { raw: stalls.clone(), ..Store::memory(None) };
+        stalls.arm("conflict-update", "writers/");
+        stalls.arm("delete-before-update", "nodes/");
+        assert!(Cluster::join_offline(cfg("offline-lost"), store).await.is_err());
+        assert_eq!(stalls.stalled.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn offline_join_refuses_an_apparently_expired_lease_that_renews() {
         let store = Store::memory(None);
         let id = "offline-renew";
@@ -4085,6 +4099,9 @@ mod tests {
             }
             if self.take("put", location.as_ref()) {
                 tokio::time::sleep(STALL).await;
+            }
+            if matches!(&opts.mode, PutMode::Update(_)) && self.take("delete-before-update", location.as_ref()) {
+                self.inner.delete(location).await?;
             }
             if self.take("conflict", location.as_ref())
                 || (matches!(&opts.mode, PutMode::Update(_)) && self.take("conflict-update", location.as_ref()))

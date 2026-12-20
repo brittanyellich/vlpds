@@ -295,7 +295,7 @@ mod tests {
             "record":{"$type":collection,"text":"private-marker"},"validate":false});
         let input = RecordBody::new("com.atproto.space.createRecord", body.to_string().into_bytes());
         let Json(created) =
-            crate::ratelimit::test_request(crate::xrpc::space::create_record(State(s.app.clone()), writer(), input))
+            crate::ratelimit::test_request(crate::xrpc::space::seed_revision(State(s.app.clone()), writer(), input))
                 .await
                 .map_err(|e| e.error)
                 .unwrap();

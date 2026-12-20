@@ -40,6 +40,7 @@ jobs:
           shared-key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --locked --features mcp-space-revision --lib --tests -- -D warnings
 
   test:
     name: build and test
@@ -59,6 +60,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bins
       - run: cargo test --locked --lib
+      - run: cargo test --locked --features mcp-space-revision --lib -- xrpc::repo::pilot
       # Every test boots an in-process server on the in-memory store, so the
       # suite needs no MinIO or docker.
       - name: Test sanitized integration reporter

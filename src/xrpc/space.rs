@@ -235,7 +235,12 @@ fn write_result(op: &str, r: &XResult<impl Sized>) {
     metrics::space_write(op, result);
 }
 
-pub(super) async fn create_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -> XResult<Json<J>> {
+#[cfg(all(test, feature = "mcp-space-revision"))]
+pub(super) async fn seed_revision(app: AppState, auth: Auth, body: RecordBody) -> XResult<Json<J>> {
+    create_record(app, auth, body).await
+}
+
+async fn create_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -> XResult<Json<J>> {
     let r = create_record_inner(&app, &creds, body).await;
     write_result("createRecord", &r);
     r

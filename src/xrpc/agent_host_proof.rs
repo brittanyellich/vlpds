@@ -97,7 +97,7 @@ fn deny() -> XrpcError {
 fn encode(value: &impl Serialize) -> XResult<Bytes> {
     serde_json::to_vec(value).map(Bytes::from).map_err(XrpcError::from_err)
 }
-fn spki(key: &[u8; 32]) -> [u8; 44] {
+pub(super) fn spki(key: &[u8; 32]) -> [u8; 44] {
     let mut result = [0; 44];
     result[..12].copy_from_slice(PREFIX);
     result[12..].copy_from_slice(key);

@@ -156,6 +156,8 @@ async fn authorize(
 }
 
 #[cfg(unix)]
+pub(super) mod enrollment;
+#[cfg(unix)]
 mod ingress;
 
 #[cfg(unix)]

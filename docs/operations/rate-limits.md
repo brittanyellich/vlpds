@@ -93,7 +93,7 @@ the start of the next. The names are what the console, the config and the metric
 | `com.atproto.server.requestEmailUpdate-1` | DID | 1 h | 5 | the same | 429 |
 | `repo-write-hour` | DID | 1 h | 5,000 | `createRecord`, `putRecord`, `deleteRecord`, `applyWrites` | 429 |
 | `repo-write-day` | DID | 1 day | 35,000 | the same | 429 |
-| `chat-ticket-ip` | IP | 1 min | 30 | `POST /account/chat/ticket` before cookie extraction or device lookup | 429 · no ticket issued |
+| `chat-ticket-ip` | IP | 1 min | 30 | `POST /account/chat/ticket` and `POST /account/chat/enrollment` before cookie extraction or device lookup | 429 · no ticket issued |
 | `oauth-sign-in-ip` | IP | 5 min | 100 | OAuth sign-in form posts (`/oauth/authorize/sign-in`, `/oauth/account/sign-in`), and third-party sign-in's start and callback (`/oauth/federated/*`) | the sign-in page shows an error (429) |
 | `sign-in-account` | DID | 1 h | 100 | `server.createSession` and OAuth sign-in (both steps), from any IP · the account page's password re-checks (passkeys, TOTP off, recovery codes) | 429 · the sign-in page shows an error |
 | `oauth-ip` | IP | 5 min | 3,000 | POST `/oauth/par`, `/oauth/token`, `/oauth/revoke` (in place of `global-ip`) | 429 `rate_limit_exceeded` (OAuth error JSON) |

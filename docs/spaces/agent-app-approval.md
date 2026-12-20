@@ -231,3 +231,19 @@ Chat still checks room membership and the authority lease before effects.
 Authorization has its own 12-attempt rolling minute budget per bridge peer
 and agent. Measure that limit against dispatch volume before activation.
 No public authorization or redemption endpoint is added.
+
+### Existing account enrollment
+
+With the review listener enabled, the signed-in owner uses the same PDS
+device for GET and both same-origin POSTs to `/account/chat/enrollment`.
+Display the configured owner, agent and approval-key digest before beginning.
+Submit the returned CSRF with decision `begin`. Keep the new confirmation
+CSRF in memory. Only the authenticated host peer can POST to
+`/private/chat/enrollment/challenge` and sign those original bytes, then
+POST the base64url signature to `/private/chat/enrollment/prove`.
+Only after proof, submit decision `confirm` with the second CSRF, the
+agent password and applicable factor directly to the PDS. Never retry
+credentials automatically. The final attempt consumes the local slot.
+After restart or failure, wait up to five minutes for the durable fence.
+Enrollment grants no Chat access. Check stored traces for credential
+redaction before enabling any account form.

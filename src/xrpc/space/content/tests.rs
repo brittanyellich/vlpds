@@ -89,14 +89,10 @@ async fn mcp_content_read_is_bounded_and_silent() {
     let text = format!("{MARKER}{}", "a".repeat(MAX_TEXT - MARKER.len()));
     let params = put(app, &space, &did, COLLECTION, KEY, doc(text.clone())).await;
     assert!(run(app, &creds, &space, &params).await == json!({"content":[{"type":"text","text":text}]}));
+    denial_matrix(app, &space, &creds, &params).await;
     let large = put(app, &space, &did, COLLECTION, "bbbbbbbbbbbbb", doc(text + "x")).await;
     denied(run(app, &creds, &space, &large).await);
-    for (field, value) in [
-        ("cid", json!("z".repeat(59))),
-        ("rkey", json!([KEY, KEY])),
-        ("collection", json!("ink.fieldnotes.page")),
-        ("collection", json!("ink.fieldnotes.block")),
-    ] {
+    for (field, value) in [("cid", json!("z".repeat(59))), ("rkey", json!([KEY, KEY]))] {
         let mut bad = params.clone();
         bad["arguments"][field] = value;
         denied(run(app, &creds, &space, &bad).await);
@@ -135,5 +131,85 @@ async fn mcp_content_surface_is_read_only() {
         } else {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
+    }
+}
+
+// Exercise the real stored row and the final re-read with valid argument shapes.
+// Restore each fixture and prove it still works before testing the next denial.
+async fn denial_matrix(app: &Arc<App>, space: &Space, creds: &Credentials, params: &J) {
+    use crate::xrpc::server::{ctl_changed, TAKEDOWN};
+    let owner = &space.authority;
+    let p = app.partition(owner).ok().unwrap();
+    let baseline = run(app, creds, space, params).await;
+    assert!(baseline["content"][0]["text"].as_str().unwrap().starts_with(MARKER));
+    let mut accounts = vec![owner.as_str()];
+    if creds.did() != Some(owner.as_str()) {
+        accounts.push(creds.did().unwrap());
+    }
+    for did in accounts {
+        let part = app.partition(did).ok().unwrap();
+        let key = state::account_key(did);
+        let original = part.db.get(&key).await.unwrap().unwrap();
+        for status in ["deactivated", "takendown"] {
+            let mut account: J = serde_json::from_slice(&original).unwrap();
+            account["status"] = json!(status);
+            part.db.put(&key, serde_json::to_vec(&account).unwrap()).await.unwrap();
+            denied(run(app, creds, space, params).await);
+            part.db.put(&key, original.clone()).await.unwrap();
+            assert!(run(app, creds, space, params).await == baseline);
+        }
+    }
+    let path = format!("{COLLECTION}/{KEY}");
+    let td = state::private_key(owner, &format!("{TAKEDOWN}{}", takedown_name(&space.sid, &path)));
+    p.db.put(&td, b"{}".to_vec()).await.unwrap();
+    ctl_changed(app, owner);
+    denied(run(app, creds, space, params).await);
+    p.db.delete(&td).await.unwrap();
+    ctl_changed(app, owner);
+    assert!(run(app, creds, space, params).await == baseline);
+
+    let policy_key = state::space_key(owner, &space.sid);
+    let original = p.db.get(&policy_key).await.unwrap().unwrap();
+    let mut row = crate::space::rows::SpaceRow::decode(&original).unwrap();
+    let Policy::Member { allowed_apps, .. } = &mut row.policy else { panic!("expected memberspace") };
+    *allowed_apps = Some(vec!["https://other.example/client".into()]);
+    p.db.put(&policy_key, row.encode()).await.unwrap();
+    denied(run(app, creds, space, params).await);
+    p.db.put(&policy_key, original).await.unwrap();
+    assert!(run(app, creds, space, params).await == baseline);
+
+    let record_key = state::space_record_key(owner, &space.sid, &path);
+    let document = p.db.get(&record_key).await.unwrap().unwrap();
+    let alt = "ddddddddddddd";
+    put(app, space, owner, COLLECTION, alt, json!({"$type":COLLECTION,"markdown":"changed"})).await;
+    let replacement =
+        p.db.get(state::space_record_key(owner, &space.sid, &format!("{COLLECTION}/{alt}"))).await.unwrap().unwrap();
+    let changed = std::cell::Cell::new(false);
+    let result = read(app, creds, space, params, async {
+        p.db.put(&record_key, replacement).await.unwrap();
+        changed.set(true);
+    })
+    .await;
+    assert!(changed.get() && result.is_none());
+    p.db.put(&record_key, document.clone()).await.unwrap();
+    assert!(run(app, creds, space, params).await == baseline);
+
+    // A real FieldNotes row under its own collection must be inaccessible.
+    // Also inject its matching CID and bytes under the expected document path
+    // to reach the stored $type check, even with a valid Markdown field.
+    for collection in ["ink.fieldnotes.page", "ink.fieldnotes.block"] {
+        let foreign = put(app, space, owner, collection, KEY, json!({"$type":collection,"markdown":MARKER})).await;
+        let bytes =
+            p.db.get(state::space_record_key(owner, &space.sid, &format!("{collection}/{KEY}")))
+                .await
+                .unwrap()
+                .unwrap();
+        let mut request = params.clone();
+        request["arguments"]["cid"] = foreign["arguments"]["cid"].clone();
+        denied(run(app, creds, space, &request).await);
+        p.db.put(&record_key, bytes).await.unwrap();
+        denied(run(app, creds, space, &request).await);
+        p.db.put(&record_key, document.clone()).await.unwrap();
+        assert!(run(app, creds, space, params).await == baseline);
     }
 }

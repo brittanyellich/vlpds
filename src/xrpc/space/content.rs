@@ -46,7 +46,13 @@ async fn visible(app: &App, space: &Space, author: &str, path: &str) -> Option<(
     Some(())
 }
 
-async fn read(app: &App, creds: &Credentials, space: &Space, params: &J) -> Option<String> {
+async fn read(
+    app: &App,
+    creds: &Credentials,
+    space: &Space,
+    params: &J,
+    #[cfg(test)] before_release: impl std::future::Future<Output = ()>,
+) -> Option<String> {
     let args = params["arguments"].as_object()?;
     let key = args.get("rkey")?.as_str()?;
     let expected = args.get("cid")?.as_str()?;
@@ -80,6 +86,8 @@ async fn read(app: &App, creds: &Credentials, space: &Space, params: &J) -> Opti
     if text.len() > MAX_TEXT {
         return None;
     }
+    #[cfg(test)]
+    before_release.await;
     if p.db.get(&db_key).await.ok()?? != raw {
         return None;
     }
@@ -88,7 +96,16 @@ async fn read(app: &App, creds: &Credentials, space: &Space, params: &J) -> Opti
 }
 
 pub(in crate::xrpc) async fn call(app: &App, creds: &Credentials, space: &Space, id: &J, params: &J) -> Response {
-    let result = match read(app, creds, space, params).await {
+    let result = match read(
+        app,
+        creds,
+        space,
+        params,
+        #[cfg(test)]
+        std::future::ready(()),
+    )
+    .await
+    {
         Some(text) => json!({"content":[{"type":"text","text":text}]}),
         None => json!({"isError":true,"content":[{"type":"text","text":"Read unavailable."}]}),
     };

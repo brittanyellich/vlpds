@@ -176,3 +176,19 @@ the grant there. No durable session store is enabled by this check.
 Run `npm test` for synthetic SDK coverage. The tests use simulated HTTP
 responses and an in-memory client restart. Live consent, server-side
 revocation and durable restart recovery require separate verification.
+
+### Offline single-wake contract
+
+Run `node --test offline-wake.test.mjs` or the regular `npm test`. The test file contains the entire model. There is no runtime entry point, polling loop, live adapter, account access or sign-in. Only explicit test opt-in attaches a listener.
+
+A fake SSE source supplies complete synthetic frames. The trusted fixture pins the source, account, session, room, sender, time window and test message. The host receives a constant instruction and verifies the message against a separate local fixture. A temporary SQLite database claims one slot per trial before dispatch. A denied check consumes the slot. An ambiguous handoff stays claimed for manual review. Neither outcome triggers an automatic retry. The test closes and reopens the database to simulate listener restart.
+
+This establishes at-most-once dispatch in the model. It cannot prove real SSE authentication or framing, live authorization, host isolation, process crash durability, automatic session wake or end-to-end delivery. A live trial requires separate review and approval.
+
+#### Proposed one-turn trial gates
+
+1. Require separate approval for a proposed `chat:events` grant scoped to one room and only `/mcp/events`. The current Chat bearer can send messages and must never be used as a fallback. A PDS read grant alone cannot subscribe. The proposed server must reject this credential on every other endpoint, reverify it per delivery and return only sender DID, room, rkey and CID. No tools, text, message creation, acknowledgements or cursor writes. Keep other rooms’ mention defaults unchanged. This PR does not implement that scope.
+2. Pin the reader, room, sender DID and one idle session independently of SSE. Use no write tools, automatic approvals or pending permissions. Stop on unsafe or unknown state, refresh or reconnect. A fixed prompt and target constrain listener behavior only. Verify host isolation separately.
+3. At arm, generate a fresh random nonce on the verifier side. Give it out of band to the designated sender to post once. The listener has neither nonce nor message reader. During the 30-minute window, the first well-formed hint for the pinned room and sender consumes the one turn. Atomically deduplicate the author, key and CID tuple, unsubscribe, recheck authorization, revoke the listener grant and require evidence of revocation. Keep a kill switch and independent expiry timer.
+4. Wake once with a constant instruction and pass identifiers separately. Only the woken agent uses its separate read-only room grant for `read_room_message(author, rkey, cid)`. The server checks the pinned author's record and write authority. Exact nonce equality proves freshness. Author-set `createdAt` is untrusted and unused. A wrong sender in the hint causes zero wakes. A forged hint claiming the pinned sender can consume the one wake, but an inconsistent record or nonce produces only a local “no match” receipt. No reply or retry. Review uncertain handoffs manually.
+5. Stop the listener process, unload any job and verify neither remains. Destroy the nonce, retain the non-reusable trial tombstone and verify restart cannot re-arm. Record only IDs, timestamps and outcomes privately, including revocation and teardown evidence. The fixture models these boundaries in memory with local SQLite. It cannot establish real isolation, credential revocation or job teardown.

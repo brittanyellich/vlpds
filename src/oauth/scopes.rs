@@ -989,6 +989,12 @@ impl ScopeSet {
         .then_some(key)
     }
 
+    #[cfg(feature = "mcp-document-read")]
+    pub(crate) fn single_space_permission(&self) -> Option<&SpacePermission> {
+        let [Permission::Space(p)] = self.perms.as_slice() else { return None };
+        (self.raw.len() == 2 && self.has("atproto")).then_some(p)
+    }
+
     pub fn has(&self, scope: &str) -> bool {
         self.raw.iter().any(|s| s == scope)
     }

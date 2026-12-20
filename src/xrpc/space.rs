@@ -27,6 +27,9 @@ use base64::Engine;
 use vlatproto::cbor::JsonValue;
 use vlatproto::tid::Tid;
 
+#[cfg(feature = "mcp-document-read")]
+pub(super) mod content;
+
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/xrpc/com.atproto.space.createRecord", post(create_record))

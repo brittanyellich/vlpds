@@ -63,7 +63,17 @@ pub(in crate::xrpc) async fn handle(
     let revision_only = private.is_some();
     #[cfg(not(feature = "mcp-space-revision"))]
     let revision_only = false;
-    if allowed.is_some_and(|expected| expected != did || (!scopes.identity_only() && !revision_only)) {
+    #[cfg(feature = "mcp-document-read")]
+    let content = if allowed == Some(did.as_str()) && app.config.spaces && !app.config.dev_mode {
+        crate::xrpc::space::content::grant(&creds)
+    } else {
+        None
+    };
+    #[cfg(feature = "mcp-document-read")]
+    let content_only = content.is_some();
+    #[cfg(not(feature = "mcp-document-read"))]
+    let content_only = false;
+    if allowed.is_some_and(|expected| expected != did || (!scopes.identity_only() && !revision_only && !content_only)) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let read_only = allowed.is_some() || !app.config.dev_mode;
@@ -91,6 +101,13 @@ pub(in crate::xrpc) async fn handle(
         "tools/call" if revision_only => {
             let Some(space) = private else { return StatusCode::FORBIDDEN.into_response() };
             return revision(app, creds, space, id, &req["params"]).await;
+        }
+        #[cfg(feature = "mcp-document-read")]
+        "tools/list" if content_only => crate::xrpc::space::content::list(),
+        #[cfg(feature = "mcp-document-read")]
+        "tools/call" if content_only => {
+            let Some(space) = content else { return StatusCode::FORBIDDEN.into_response() };
+            return crate::xrpc::space::content::call(&app, &creds, &space, id, &req["params"]).await;
         }
         "tools/list" if read_only => json!({"tools":[tool("get_record","Read your own public record.",false)]}),
         "tools/list" => json!({"tools":[tool("get_record","Read your own public record.",false),

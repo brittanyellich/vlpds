@@ -27,8 +27,10 @@ facts:
 Use the dedicated host adapter identity only. Never use a reservation
 bridge identity, an owner session or a public account listener. Supply
 the private service certificate and key, client trust anchor, independently
-reviewed client certificate DER SHA-256 pin and canonical socket settings
-to `HostTranslator::new`. The client separately pins the server SPKI.
+reviewed SHA-256 pin of the agent host's client certificate DER and
+canonical socket settings to `HostTranslator::new`. Only the agent host
+holds the mTLS client credential. Neither Chat nor the bridge may hold
+it. The agent host separately pins the server SPKI.
 The embedding supervisor must bound concurrent connections and alert
 on persistent listener errors. Pass each accepted TCP stream to
 `serve_one` once. This library opens no listener by default.

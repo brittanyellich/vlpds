@@ -62,10 +62,24 @@ impl ParticipantSession {
         ))?)
         .into())
     }
-    async fn read(&self, app: &App, c: &Controller, expected: [u8; 32], disconnect: bool) -> XResult<Cond> {
+    // Local consistency check only. The shared OAuth commitment omits the PDS SID.
+    pub(super) fn pickup_pin(&self, family: u128, oauth: [u8; 32]) -> XResult<[u8; 32]> {
+        Ok(Sha256::digest(encode(&("chat-pickup/v1", family, oauth, self))?).into())
+    }
+    async fn read(
+        &self,
+        app: &App,
+        c: &Controller,
+        expected: [u8; 32],
+        disconnect: bool,
+        allow_absent: bool,
+    ) -> XResult<Cond> {
         let key = self.key()?;
         let agent = &c.pilot.agent;
         let row = store::get_session_raw(app, agent, &self.sid).await.map_err(|_| deny())?;
+        if row.is_none() && disconnect && allow_absent {
+            return Ok(Cond::eq(key, None));
+        }
         let (s, raw) = row.ok_or_else(deny)?;
         if &s.did != agent
             || s.client_id != c.client
@@ -81,15 +95,27 @@ impl ParticipantSession {
     }
     /// Include this in the agent CAS at pickup and every refresh and use.
     pub async fn guard(&self, app: &App, c: &Controller, expected: [u8; 32]) -> XResult<Cond> {
-        self.read(app, c, expected, false).await
+        self.read(app, c, expected, false, false).await
     }
     /// Append to the authorized disconnect CAS. A conflicting journal or
     /// rotation must fail the entire write, never delete a successor.
-    pub async fn disconnect_ops(&self, app: &App, c: &Controller, expected: [u8; 32]) -> XResult<([Cond; 2], Op)> {
+    pub(super) async fn disconnect_ops(
+        &self,
+        app: &App,
+        c: &Controller,
+        expected: [u8; 32],
+        pickup: Option<(u128, [u8; 32])>,
+    ) -> XResult<([Cond; 2], Op)> {
         let key = self.key()?;
-        let guard = self.read(app, c, expected, true).await?;
-        let Cond::Eq { val: Some(raw), .. } = &guard else { return Err(deny()) };
-        let journal = OwnerJournal::closed_browser_guard(app, &c.pilot.agent, &key, raw).await?;
+        if let Some((id, pin)) = pickup {
+            if self.pickup_pin(id, expected)? != pin {
+                return Err(deny());
+            }
+        }
+        let guard = self.read(app, c, expected, true, pickup.is_some()).await?;
+        let Cond::Eq { val: raw, .. } = &guard;
+        let journal =
+            OwnerJournal::closed_browser_guard(app, &c.pilot.agent, &key, &raw.clone().unwrap_or_default()).await?;
         Ok(([guard, journal], Op::put(key, None)))
     }
 }
@@ -235,14 +261,14 @@ mod tests {
         .map_err(err)?;
         assert!(bind.guard(app, &c, independent).await.is_err());
         let missing = ParticipantSession::new(bind.connection.clone(), random_id("ses-", 16)).map_err(err)?;
-        assert!(missing.disconnect_ops(app, &c, digest).await.is_err());
-        assert!(control.disconnect_ops(app, &c, digest).await.is_err());
+        assert!(missing.disconnect_ops(app, &c, digest, None).await.is_err());
+        assert!(control.disconnect_ops(app, &c, digest, None).await.is_err());
         assert!(app.get_private(did, "test/tombstone").await.map_err(err)?.is_none());
         bind.guard(app, &c, digest).await.map_err(err)?;
         OwnerJournal::closed_browser_guard(app, did, &name, &encode(&row).map_err(err)?).await.map_err(err)?;
         OwnerJournal::close_browser_enrollment(app, did, &name).await.map_err(err)?;
         assert!(app.get_private(did, &OwnerJournal::browser_journal_key(&name)).await.map_err(err)?.is_some());
-        let (guards, op) = bind.disconnect_ops(app, &c, digest).await.map_err(err)?;
+        let (guards, op) = bind.disconnect_ops(app, &c, digest, None).await.map_err(err)?;
         row.refresh_gen += 1;
         app.private_cas(did, vec![], vec![Op::put(&name, Some(encode(&row).map_err(err)?))]).await.map_err(err)?;
         let commit = |guards: [Cond; 2], op| {
@@ -250,9 +276,19 @@ mod tests {
         };
         assert!(!commit(guards, op).await.map_err(err)?.applied);
         assert!(app.get_private(did, "test/tombstone").await.map_err(err)?.is_none());
-        let (guards, op) = bind.disconnect_ops(app, &c, digest).await.map_err(err)?;
+        let (guards, op) = bind.disconnect_ops(app, &c, digest, None).await.map_err(err)?;
         assert!(commit(guards, op).await.map_err(err)?.applied);
         assert!(bind.guard(app, &c, digest).await.is_err());
+        let pin = Some((1, bind.pickup_pin(1, digest).map_err(err)?));
+        let (guards, op) = bind.disconnect_ops(app, &c, digest, pin).await.map_err(err)?;
+        // A row reappearing after the absence read must defeat the CAS.
+        row.expires_at = 0;
+        app.private_cas(did, vec![], vec![Op::put(&name, Some(encode(&row).map_err(err)?))]).await.map_err(err)?;
+        assert!(!commit(guards, op).await.map_err(err)?.applied);
+        assert!(bind.guard(app, &c, digest).await.is_err());
+        let (guards, op) = bind.disconnect_ops(app, &c, digest, pin).await.map_err(err)?;
+        assert!(commit(guards, op).await.map_err(err)?.applied);
+        assert!(app.get_private(did, &name).await.map_err(err)?.is_none());
         control.guard(app, &c, independent).await.map_err(err)?;
         Ok(())
     }

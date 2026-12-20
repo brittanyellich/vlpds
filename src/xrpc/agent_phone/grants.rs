@@ -23,6 +23,8 @@ struct Family {
     // Old unbound rows are readable only to retire them. Never infer a session by DID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     participant: Option<ParticipantSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pickup_pin: Option<[u8; 32]>,
     #[serde(default)]
     withheld: bool,
     terms: Terms,
@@ -134,7 +136,9 @@ impl Controller {
         guards.extend([Cond::eq(&marker, Some(prior)), Cond::eq(path(id), Some(raw))]);
         let mut ops = vec![Op::put(marker, Some(Bytes::new()))];
         if let Some(participant) = row.participant.take() {
-            let (session, delete) = participant.disconnect_ops(app, self, row.terms.oauth_request).await?;
+            let (session, delete) = participant
+                .disconnect_ops(app, self, row.terms.oauth_request, row.pickup_pin.take().map(|pin| (id, pin)))
+                .await?;
             guards.extend(session);
             ops.push(delete);
             // A completed transaction retires the mapping. A retry never
@@ -255,6 +259,7 @@ impl Controller {
         }
         let id = rand::random();
         let mut row = Family {
+            pickup_pin: Some(participant.pickup_pin(id, t.oauth_request)?),
             participant: Some(participant),
             withheld: true,
             terms: review.terms,
@@ -414,6 +419,7 @@ mod tests {
             assert!(participant(action));
         }
         let mut row = Family {
+            pickup_pin: None,
             participant: Some(
                 ParticipantSession::new(
                     crate::oauth::util::random_id("iris:", 32),
@@ -465,6 +471,13 @@ mod tests {
 
     #[tokio::test]
     async fn matched_records_consumed_once() -> Result<(), String> {
+        exercise_disconnect(false).await
+    }
+    #[tokio::test]
+    async fn disconnect_after_external_deletion() -> Result<(), String> {
+        exercise_disconnect(true).await
+    }
+    async fn exercise_disconnect(deleted: bool) -> Result<(), String> {
         let s = TestServer::spawn().await;
         let app = &s.app;
         let mut t = terms();
@@ -579,6 +592,20 @@ mod tests {
         )
         .await
         .map_err(err)?;
+        if deleted {
+            app.private_cas(did, vec![], vec![Op::put(store::session_key(&row.id), None)]).await.map_err(err)?;
+            assert!(app.get_private(did, &store::session_key(&row.id)).await.map_err(err)?.is_none());
+            let mut legacy: Family = serde_json::from_slice(&issued).unwrap();
+            legacy.pickup_pin = None;
+            app.private_cas(did, vec![], vec![Op::put(path(tokens.family), Some(encode(&legacy).map_err(err)?))])
+                .await
+                .map_err(err)?;
+            assert!(c.disconnect(app, tokens.family).await.is_err());
+            fence::check(app, did, tokens.family).await.map_err(err)?;
+            app.private_cas(did, vec![], vec![Op::put(path(tokens.family), Some(issued.clone()))])
+                .await
+                .map_err(err)?;
+        }
         let before = review_barrier(app, &agent, &owner).await.map_err(err)?.1;
         c.disconnect(app, tokens.family).await.map_err(err)?;
         c.disconnect(app, tokens.family).await.map_err(err)?;
@@ -596,6 +623,7 @@ mod tests {
         let mut pending: Family = serde_json::from_slice(&issued).unwrap();
         pending.withheld = true;
         let id = rand::random();
+        pending.pickup_pin = Some(participant.pickup_pin(id, pending.terms.oauth_request).map_err(err)?);
         let mut unrelated = row.clone();
         unrelated.id = random_id("ses-", 16);
         unrelated.dpop_jkt = B64.encode([9; 32]);

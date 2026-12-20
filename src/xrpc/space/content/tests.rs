@@ -3,6 +3,7 @@ use crate::agent_mounted_fixture::common::TestServer;
 use crate::ratelimit::test_request;
 
 const MARKER: &str = "private-canary";
+#[cfg(feature = "mcp-document-read")]
 const KEY: &str = "aaaaaaaaaaaaa";
 
 fn oauth(did: &str, scope: &str) -> Credentials {
@@ -21,7 +22,9 @@ fn scope(did: &str) -> String {
 fn mcp_content_scope_is_disjoint() {
     let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
     let s = scope(did);
-    assert!(grant(&oauth(did, &s)).is_some());
+    assert_eq!(grant(&oauth(did, &s)).is_some(), cfg!(feature = "mcp-document-read"));
+    let room = format!("atproto space:{ROOM}?authority={did}&skey=one&collection={MESSAGE}&action=read");
+    assert_eq!(grant(&oauth(did, &room)).is_some(), cfg!(feature = "mcp-chat-read"));
     for bad in [
         s.replace(&format!("&collection={COLLECTION}"), ""),
         s.replace(KIND, "ink.fieldnotes.vault"),
@@ -35,9 +38,14 @@ fn mcp_content_scope_is_disjoint() {
     }
 }
 
+#[cfg(feature = "mcp-document-read")]
 async fn seed(app: &Arc<App>, did: &str) -> Space {
-    let writer = oauth(did, &format!("atproto space:{KIND}?authority={did}&skey=one&action=read_self&manage=create"));
-    let input = json!({"spaceType":KIND,"skey":"one","policy":{"$type":"com.atproto.memberspace.policy"}});
+    seed_kind(app, did, KIND).await
+}
+
+async fn seed_kind(app: &Arc<App>, did: &str, kind: &str) -> Space {
+    let writer = oauth(did, &format!("atproto space:{kind}?authority={did}&skey=one&action=read_self&manage=create"));
+    let input = json!({"spaceType":kind,"skey":"one","policy":{"$type":"com.atproto.memberspace.policy"}});
     let Json(row) =
         test_request(crate::xrpc::space_policy::create_space(State(app.clone()), Auth(writer), Json(input)))
             .await
@@ -49,7 +57,10 @@ async fn seed(app: &Arc<App>, did: &str) -> Space {
 async fn put(app: &Arc<App>, space: &Space, did: &str, collection: &str, key: &str, record: J) -> J {
     let writer = oauth(
         did,
-        &format!("atproto space:{KIND}?authority={}&skey=one&collection={collection}&action=create", space.authority),
+        &format!(
+            "atproto space:{}?authority={}&skey=one&collection={collection}&action=create",
+            space.space_type, space.authority
+        ),
     );
     let body =
         json!({"space":space.uri,"repo":did,"collection":collection,"rkey":key,"record":record,"validate":false});
@@ -77,6 +88,7 @@ fn denied(result: J) {
     );
 }
 
+#[cfg(feature = "mcp-document-read")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_content_read_is_bounded_and_silent() {
     let s = TestServer::spawn_with(|c| c.spaces = true).await;
@@ -102,6 +114,7 @@ async fn mcp_content_read_is_bounded_and_silent() {
     denied(run(app, &creds, &space, &params).await);
 }
 
+#[cfg(feature = "mcp-document-read")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_content_surface_is_read_only() {
     let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -136,6 +149,7 @@ async fn mcp_content_surface_is_read_only() {
 
 // Exercise the real stored row and the final re-read with valid argument shapes.
 // Restore each fixture and prove it still works before testing the next denial.
+#[cfg(feature = "mcp-document-read")]
 async fn denial_matrix(app: &Arc<App>, space: &Space, creds: &Credentials, params: &J) {
     use crate::xrpc::server::{ctl_changed, TAKEDOWN};
     let owner = &space.authority;
@@ -263,5 +277,87 @@ async fn mcp_content_shared_rechecks_membership_and_fails_closed() {
         denied(run(app, &creds, &space, &params).await);
     }
     p.db.delete(&k).await.unwrap();
+    denied(run(app, &creds, &space, &params).await);
+}
+
+#[cfg(feature = "mcp-chat-read")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_content_chat_checks_room_membership_and_returns_only_one_message() {
+    let s = TestServer::spawn_with(|c| c.spaces = true).await;
+    let owner = s.create_account("host").await.did;
+    let member = s.create_account("reader").await.did;
+    let sender = s.create_account("writer").await.did;
+    let app = &s.app;
+    let space = seed_kind(app, &owner, ROOM).await;
+    let scope = format!("atproto space:{ROOM}?authority={owner}&skey=one&collection={MESSAGE}&action=read");
+    let creds = oauth(&member, &scope);
+    assert_eq!(grant(&creds).unwrap().uri, space.uri);
+    assert_eq!(list(&space, &member)["tools"][0]["name"], CHAT_TOOL);
+    let p = app.partition(&owner).ok().unwrap();
+    let k = state::space_member_key(&owner, &space.sid, &member);
+    let membership = crate::space::rows::MemberRow { read: true, write: false }.encode();
+    let writer = crate::space::rows::MemberRow { read: true, write: true }.encode();
+    let sender_key = state::space_member_key(&owner, &space.sid, &sender);
+    p.db.put(&sender_key, writer.clone()).await.unwrap();
+    let message = |text: String| json!({"$type":MESSAGE,"text":text,"createdAt":"2026-01-01T12:00:00Z","extra":MARKER});
+    let args = |mut q: J| {
+        q["name"] = json!(CHAT_TOOL);
+        q["arguments"]["author"] = json!(sender);
+        q
+    };
+    let text = format!("{MARKER}{}", "x".repeat(MAX_MESSAGE - MARKER.len()));
+    let params = args(put(app, &space, &sender, MESSAGE, "msg1", message(text.clone())).await);
+    denied(run(app, &creds, &space, &params).await);
+    p.db.put(&k, membership.clone()).await.unwrap();
+    assert!(run(app, &creds, &space, &params).await == json!({"content":[{"type":"text","text":text}]}));
+    p.db.delete(&sender_key).await.unwrap();
+    denied(run(app, &creds, &space, &params).await);
+    p.db.put(&sender_key, membership.clone()).await.unwrap();
+    denied(run(app, &creds, &space, &params).await);
+    p.db.put(&sender_key, writer).await.unwrap();
+    let big = args(put(app, &space, &sender, MESSAGE, "msg2", message(text.clone() + "x")).await);
+    denied(run(app, &creds, &space, &big).await);
+    // Keep all three arguments valid, including the matching CID. Only the
+    // stored type should distinguish this row from a readable Chat message.
+    let author_partition = app.partition(&sender).ok().unwrap();
+    let db = &author_partition.db;
+    let message_key = state::space_record_key(&sender, &space.sid, &format!("{MESSAGE}/msg1"));
+    let original = db.get(&message_key).await.unwrap().unwrap();
+    for collection in ["ink.fieldnotes.page", "ink.fieldnotes.block"] {
+        let mut record = message(MARKER.into());
+        record["$type"] = json!(collection);
+        let foreign = args(put(app, &space, &sender, collection, "msg1", record).await);
+        let key = state::space_record_key(&sender, &space.sid, &format!("{collection}/msg1"));
+        let bytes = db.get(key).await.unwrap().unwrap();
+        db.put(&message_key, bytes).await.unwrap();
+        denied(run(app, &creds, &space, &foreign).await);
+        db.put(&message_key, original.clone()).await.unwrap();
+        assert!(run(app, &creds, &space, &params).await["content"][0]["text"] == text);
+    }
+    for (field, value) in [("rkey", json!(["msg1", "msg2"])), ("author", json!(owner)), ("space", json!("other"))] {
+        let mut bad = params.clone();
+        bad["arguments"][field] = value;
+        denied(run(app, &creds, &space, &bad).await);
+    }
+    denied(run(app, &oauth(&member, &scope.replace("one", "two")), &space, &params).await);
+    for invalid in [
+        scope.replace(ROOM, "ink.fieldnotes.vault"),
+        scope.replace(MESSAGE, "ink.fieldnotes.block"),
+        format!("{scope}&manage=update"),
+    ] {
+        assert!(grant(&oauth(&member, &invalid)).is_none());
+    }
+    let removed = std::cell::Cell::new(false);
+    let result = read(app, &creds, &space, &params, async {
+        p.db.delete(&k).await.unwrap();
+        removed.set(true);
+    })
+    .await;
+    assert!(removed.get() && result.is_none());
+    denied(run(app, &creds, &space, &params).await);
+    p.db.put(&k, b"corrupt".to_vec()).await.unwrap();
+    denied(run(app, &creds, &space, &params).await);
+    p.db.put(&k, membership).await.unwrap();
+    p.db.put(state::space_key(&owner, &space.sid), b"corrupt".to_vec()).await.unwrap();
     denied(run(app, &creds, &space, &params).await);
 }

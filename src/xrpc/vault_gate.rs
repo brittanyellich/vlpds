@@ -186,11 +186,14 @@ impl Gate {
 }
 pub(super) async fn authorize(app: &App, s: &Session, path: &str, op: &str) -> bool {
     let Some(g) = &app.config.vault_gate else { return false };
-    let allowed = path == "/mcp" && g.check(app, s).await.is_some();
     let operation = match op {
-        "list_vaults" | "get_vault_info" | "list_pages" | "read_page" => op,
+        "list_vaults" | "get_vault_info" | "list_pages" => op,
+        #[cfg(feature = "mcp-vault-page")]
+        "read_page" => op,
+        _ if path == "/mcp" => return false,
         _ => "other",
     };
+    let allowed = path == "/mcp" && g.check(app, s).await.is_some();
     if g.append(app, s, allowed, operation).await.is_none() {
         let _ = g.private_alert.try_send(Alert::AuditFailure);
         return false;
@@ -385,7 +388,15 @@ mod tests {
         s.dpop_jkt = jkt.clone();
         bind(&app, &mut s).await.unwrap();
         assert!(bind(&app, &mut s).await.is_none());
-        assert!(authorize(&app, &s, "/mcp", "read_page").await);
+        // More attempts than the entire admission budget must leave every slot free.
+        for _ in 0..2049 {
+            assert!(!authorize(&app, &s, "/mcp", "unknown_tool").await);
+        }
+        #[cfg(not(feature = "mcp-vault-page"))]
+        assert!(!authorize(&app, &s, "/mcp", "read_page").await);
+        assert!(app.get_private(&g.agent, AUDIT).await.ok().unwrap().is_none());
+        let valid_tool = if cfg!(feature = "mcp-vault-page") { "read_page" } else { "list_pages" };
+        assert!(authorize(&app, &s, "/mcp", valid_tool).await);
         for op in ["getRecord", "listRecords", "sync", "export", "getDelegationToken", "authorizeSpaceSync"] {
             assert!(!authorize(&app, &s, &format!("/xrpc/com.atproto.space.{op}"), "").await);
         }
@@ -416,7 +427,7 @@ mod tests {
         assert!(current().await.is_some());
         let stale = guard(&app, &s).await.unwrap();
         assert!(revoke(&app, &g, app.get_private(&g.agent, KEY).await.ok().unwrap()).await);
-        assert!(!authorize(&app, &s, "/mcp", "read_page").await);
+        assert!(!authorize(&app, &s, "/mcp", valid_tool).await);
         assert!(guard(&app, &s).await.is_none());
         assert!(current().await.is_none());
         assert!(now_secs() < s.expires_at);
@@ -435,14 +446,14 @@ mod tests {
         replacement.issued = true;
         replacement.request = s.request_id.clone();
         g.replace(&app, app.get_private(&g.agent, KEY).await.ok().unwrap(), &replacement).await.unwrap();
-        assert!(!authorize(&app, &s, "/mcp", "read_page").await);
+        assert!(!authorize(&app, &s, "/mcp", valid_tool).await);
         s.id = replacement.sid;
         assert!(guard(&app, &s).await.is_some());
         app.private_cas(&g.agent, vec![], vec![Op::put(AUDIT, Some(Bytes::from_static(b"broken")))])
             .await
             .ok()
             .unwrap();
-        assert!(!authorize(&app, &s, "/mcp", "read_page").await);
+        assert!(!authorize(&app, &s, "/mcp", valid_tool).await);
         assert!(matches!(alerts.try_recv(), Ok(Alert::AuditFailure)));
     }
 }

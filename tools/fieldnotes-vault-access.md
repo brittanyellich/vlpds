@@ -21,12 +21,12 @@ The hosted PDS `/mcp` resource verifies the caller's DPoP-bound token, proof, au
 Illustrative request after substituting independently pinned values:
 
 ```text
-atproto space:ink.fieldnotes.vault?authority=<authority-did>&skey=<exact-key>&collection=ink.fieldnotes.page&action=read
+atproto space:ink.fieldnotes.vault?authority=<authority-did>&skey=<exact-key>&action=read
 ```
 
 - Compare the validated token subject (`sub`) to the approved **agent DID**. Check the authority separately against the vault owner's DID. A member may read someone else's vault. Never derive the reader from the authority.
 - Require the exact approved scope tokens on request, issue, refresh and use. Reject omitted or duplicate parameters, extra scopes, alternate types, `authority=self`, `authority=*`, `skey=*`, write or management actions and substituted client, subject, authority or key. No fallback to a broader grant. Run negative fixtures against the real client before it ships.
-- The collection selects an MCP operation. [SpaceAccess::Read](../src/oauth/scopes.rs) has no collection argument. [Direct OAuth record reads](../src/xrpc/space.rs) are for the subject's own repository. Reading other writers requires the shared Spaces authorization path and membership. Never substitute a different repo into a self read. Check live account status, membership, grant, policy and record visibility before fetching and again before release. Deny on error, change, incomplete authorization or stale state. Bound records, bytes and pagination.
+- The MCP tool selects the collection internally. The card omits collection selectors. [SpaceAccess::Read](../src/oauth/scopes.rs) has no collection argument. [Direct OAuth record reads](../src/xrpc/space.rs) are for the subject's own repository. Reading other writers requires the shared Spaces authorization path and membership. Never substitute a different repo into a self read. Check live account status, membership, grant, policy and record visibility before fetching and again before release. Deny on error, change, incomplete authorization or stale state. Bound records, bytes and pagination.
 - Security review for PRs 2–4 must cover [Space MAC handling](../src/space/mac.rs). On the credential-backed getRecord path verify the record MAC binding the exact requested record URI and returned CID, including repo and Space, before release. Keep key material isolated from the model, logs and other grants. listRecords lacks that record MAC. Do not treat list results as verified revisions. Document key origin, lifetime, disposal, wrong-URI/CID and wrong-key tests before enabling either path.
 
 ## Existing access is a separate risk
@@ -48,3 +48,29 @@ Follow the [read-trial gates](mcp-read-trial.md) and [manual build selector](../
 Start with the designated non-public-posting preview agent in a dedicated non-sensitive vault. Keep the private rollout order outside this repo. Public-posting agents go last. No writes, migration, chat subscriptions or agent wake. Writing needs a separate ADR, explicit owner decision and independent scope review. Keep the source usable until both read and write parity are proven.
 
 [Scope fixtures](../src/xrpc/space/tests/fieldnotes_vault.rs) exercise existing authorization semantics only. They do not establish live membership, client isolation, DPoP verification, MAC verification or a working FieldNotes connector.
+
+
+## Metadata pilot (off by default)
+
+Build only `mcp-vault-list`. Require the reviewed public client ID in
+`VLPDS_MCP_VAULT_CLIENT`, the exact canonical Space URI in `VLPDS_MCP_VAULT_URI`
+and the agent subject in `VLPDS_MCP_READ_DID`. Do not activate until the
+existing-grant check or explicit owner risk acceptance, independent client
+review, per-card approval and stored-log checks above. No deployment selector
+is added here.
+
+The [public client session lifetime](../src/oauth/client.rs) is 14 days.
+In [the issuer](../src/xrpc/oauth.rs), `refresh_grant` checks the original
+session's `created_at` on rotation and `issue_tokens` clips access expiry to
+that same deadline. The separate idle check uses `updated_at`. The MCP
+rechecks the original request and issued scope, public client, current token,
+absolute deadline and stop barrier before lookup and release.
+
+Call `list_vaults`, `get_vault_info` or `list_pages` with an empty arguments
+object. Only the assigned vault is listed. An absent authority info/self name
+is unknown. Titles are untrusted. This local-only member-space pilot scans
+the authority and current local writers. No cross-PDS reads, Space MAC keys,
+page bodies, previews, chat tools, cursors or writes. Authorization or writer
+lookup errors stop the read. More than 32 member rows is refused. Over 64
+page versions or 32 KiB of assembled metadata yields an empty incomplete
+result. Stop on incomplete. Never infer absence from a partial result.

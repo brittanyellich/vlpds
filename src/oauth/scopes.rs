@@ -994,7 +994,8 @@ impl ScopeSet {
         feature = "mcp-shared-document",
         feature = "mcp-chat-read",
         feature = "mcp-projects-read",
-        feature = "mcp-planner-read"
+        feature = "mcp-planner-read",
+        feature = "mcp-vault-list"
     ))]
     pub(crate) fn single_space_permission(&self) -> Option<&SpacePermission> {
         let [Permission::Space(p)] = self.perms.as_slice() else { return None };

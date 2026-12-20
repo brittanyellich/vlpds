@@ -766,6 +766,14 @@ pub fn consent(br: &Brand, ctx: &Ctx, did: &str, handle: &str, rows: &[Row]) -> 
         hidden(ctx),
         e(did)
     );
+    #[cfg(feature = "mcp-vault-list")]
+    if rows
+        .iter()
+        .flat_map(|r| &r.scopes)
+        .any(|s| s.starts_with("space:ink.fieldnotes.vault?") && s.split(['?', '&']).any(|part| part == "action=read"))
+    {
+        b.push_str("<li>Read the whole vault, including channels and messages. This includes your General chat.</li>");
+    }
     for (i, r) in rows.iter().enumerate() {
         b.push_str(&row_html(i, r));
     }
@@ -963,6 +971,17 @@ mod tests {
         };
         let rows = rollup::rows(&Request { scope, sets, client_id, loopback: false, names });
         consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", &rows)
+    }
+
+    #[cfg(feature = "mcp-vault-list")]
+    #[test]
+    fn vault_list_consent() {
+        let page = page_for(
+            "atproto space:ink.fieldnotes.vault?authority=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa&skey=one&action=read",
+            &[],
+            None,
+        );
+        assert!(page.contains("whole vault, including channels and messages. This includes your General chat."));
     }
 
     fn posted(html: &str) -> Vec<String> {

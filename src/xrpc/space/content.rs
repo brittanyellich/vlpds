@@ -3,6 +3,9 @@ use super::*;
 use crate::space::rows::Policy;
 use crate::xrpc::space_policy::live_space;
 
+#[cfg(feature = "mcp-vault-list")]
+pub(in crate::xrpc) mod vault;
+
 const NOTEBOOK: &str = "social.crate.planner.notebook";
 const TASK: &str = "social.crate.planner.task";
 const PLANNER_TOOL: &str = "read_own_task_cid";
@@ -69,6 +72,10 @@ fn tool_name(space: &Space, reader: &str) -> &'static str {
 }
 
 pub(in crate::xrpc) fn list(space: &Space, reader: &str) -> J {
+    #[cfg(feature = "mcp-vault-list")]
+    if space.space_type == vault::KIND {
+        return vault::tools();
+    }
     if space.space_type == NOTEBOOK {
         return json!({"tools":[{"name":PLANNER_TOOL,"description":"Verify one pinned task in your personal notebook and return its CID only.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["rkey","cid"],

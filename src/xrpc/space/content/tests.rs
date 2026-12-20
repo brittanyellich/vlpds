@@ -361,3 +361,90 @@ async fn mcp_content_chat_checks_room_membership_and_returns_only_one_message() 
     p.db.put(state::space_key(&owner, &space.sid), b"corrupt".to_vec()).await.unwrap();
     denied(run(app, &creds, &space, &params).await);
 }
+
+#[cfg(feature = "mcp-chat-read")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_denial_matrix() {
+    use crate::xrpc::server::{ctl_changed, TAKEDOWN};
+    let s = TestServer::spawn_with(|c| c.spaces = true).await;
+    let owner = s.create_account("authority").await.did;
+    let reader = s.create_account("member").await.did;
+    let writer = s.create_account("author").await.did;
+    let app = &s.app;
+    let space = seed_kind(app, &owner, ROOM).await;
+    let creds =
+        oauth(&reader, &format!("atproto space:{ROOM}?authority={owner}&skey=one&collection={MESSAGE}&action=read"));
+    let authority = app.partition(&owner).ok().unwrap();
+    let db = &authority.db;
+    let reader_key = state::space_member_key(&owner, &space.sid, &reader);
+    let writer_key = state::space_member_key(&owner, &space.sid, &writer);
+    for (key, write) in [(&reader_key, false), (&writer_key, true)] {
+        db.put(key, crate::space::rows::MemberRow { read: true, write }.encode()).await.unwrap();
+    }
+    let message = |text: &str| json!({"$type":MESSAGE,"text":text,"createdAt":"2026-01-01T12:00:00Z"});
+    for author in [&writer, &owner] {
+        // The authority has no explicit writer row. Its messages still require reader access.
+        let mut params = put(app, &space, author, MESSAGE, "msg1", message(MARKER)).await;
+        params["name"] = json!(CHAT_TOOL);
+        params["arguments"]["author"] = json!(author);
+        let check = || run(app, &creds, &space, &params);
+        let baseline = check().await;
+        assert!(baseline["content"][0]["text"] == MARKER);
+        let part = app.partition(author).ok().unwrap();
+        let path = format!("{MESSAGE}/msg1");
+        let record = state::space_record_key(author, &space.sid, &path);
+        put(app, &space, author, MESSAGE, "alt", message("replacement")).await;
+        let alt =
+            part.db.get(state::space_record_key(author, &space.sid, &format!("{MESSAGE}/alt"))).await.unwrap().unwrap();
+        let policy = state::space_key(&owner, &space.sid);
+        let mut row = crate::space::rows::SpaceRow::decode(&db.get(&policy).await.unwrap().unwrap()).unwrap();
+        let Policy::Member { allowed_apps, .. } = &mut row.policy else { panic!("expected memberspace") };
+        *allowed_apps = Some(vec!["https://other.example/client".into()]);
+        let mut changes =
+            vec![(&owner, reader_key.clone(), None), (&owner, policy, Some(row.encode())), (author, record, Some(alt))];
+        if author != &owner {
+            changes.push((&owner, writer_key.clone(), None));
+        }
+        for did in [&owner, &writer] {
+            if did != &owner && did != author {
+                continue;
+            }
+            let key = state::account_key(did);
+            let raw = app.partition(did).ok().unwrap().db.get(&key).await.unwrap().unwrap();
+            for status in ["deactivated", "takendown"] {
+                let mut account: J = serde_json::from_slice(&raw).unwrap();
+                account["status"] = json!(status);
+                changes.push((did, key.clone(), Some(serde_json::to_vec(&account).unwrap().into())));
+            }
+        }
+        for (did, key, value) in changes {
+            let p = app.partition(did).ok().unwrap();
+            let original = p.db.get(&key).await.unwrap().unwrap();
+            let reached = std::cell::Cell::new(false);
+            let result = read(app, &creds, &space, &params, async {
+                if let Some(bytes) = value {
+                    p.db.put(&key, bytes).await.unwrap();
+                } else {
+                    p.db.delete(&key).await.unwrap();
+                }
+                reached.set(true);
+            })
+            .await;
+            assert!(reached.get() && result.is_none());
+            denied(check().await);
+            p.db.put(&key, original).await.unwrap();
+            assert!(check().await == baseline);
+        }
+        let td = state::private_key(author, &format!("{TAKEDOWN}{}", takedown_name(&space.sid, &path)));
+        let result = read(app, &creds, &space, &params, async {
+            part.db.put(&td, b"{}".to_vec()).await.unwrap();
+            ctl_changed(app, author);
+        })
+        .await;
+        assert!(result.is_none());
+        denied(check().await);
+        part.db.delete(&td).await.unwrap();
+        ctl_changed(app, author);
+        assert!(check().await == baseline);
+    }
+}

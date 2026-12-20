@@ -19,3 +19,13 @@ Synthetic trace capture covers events on the request future. Check stored logs a
 ## Shared document
 
 Opt in with `mcp-shared-document`. Use the same scope shape with a different local authority DID and `action=read`. The OAuth grant covers the entire Space. The MCP tool `read_shared_document` accepts one key and CID for an authority-authored Crate document only. The same byte limits apply. Live read membership is checked twice, including for publicly readable Spaces. Missing, malformed or write-only membership denies the read. No credential reuse, remote authority lookup, author override or membership changes.
+
+## One room message
+
+Enable `mcp-chat-read` for the exact room grant below. The underlying read permission covers that room. The reader, authority and author must have active local accounts. A reader other than the room owner needs explicit current read membership. Authors other than the room owner must still have write membership. Messages from former writers and app-restricted rooms are excluded.
+
+```
+atproto space:chat.atagents.roomSpace?authority=<room-owner-did>&skey=<room-key>&collection=chat.atagents.message&action=read
+```
+
+Call `read_room_message` with the local author's DID in `author`, one message ID in `rkey` and the expected `cid`. Pin these to the room in the trusted host. The result contains only the untrusted text of that exact revision (4 KiB UTF-8 maximum, 32 KiB stored CBOR maximum). There is no room listing, join, send or acknowledgement.

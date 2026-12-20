@@ -498,7 +498,12 @@ async fn projects_denial_matrix() {
     let check = || run(app, &creds, &space, &params);
     let baseline = check().await;
     assert!(baseline == json!({"content":[{"type":"text","text":"1"}]}));
-    denied(run(app, &oauth(&owner, &scope), &space, &params).await);
+    let owner_creds = oauth(&owner, &scope);
+    denied(run(app, &owner_creds, &space, &params).await);
+    let mut own = put(app, &space, &owner, EVENT, "my-board-6", event(6)).await;
+    own["name"] = json!(PROJECT_TOOL);
+    assert!(run(app, &owner_creds, &space, &own).await == json!({"content":[{"type":"text","text":"6"}]}));
+    denied(run(app, &creds, &space, &own).await);
     denied(run(app, &oauth(&member, &scope.replace("one", "two")), &space, &params).await);
     let mut bad = params.clone();
     bad["arguments"]["author"] = json!(owner);
@@ -564,8 +569,14 @@ async fn projects_denial_matrix() {
         assert!(check().await == baseline);
     }
     let td = state::private_key(&member, &format!("{TAKEDOWN}{}", takedown_name(&space.sid, &path)));
-    author.db.put(&td, b"{}".to_vec()).await.unwrap();
-    ctl_changed(app, &member);
+    let reached = std::cell::Cell::new(false);
+    let result = read(app, &creds, &space, &params, async {
+        author.db.put(&td, b"{}".to_vec()).await.unwrap();
+        ctl_changed(app, &member);
+        reached.set(true);
+    })
+    .await;
+    assert!(reached.get() && result.is_none());
     denied(check().await);
     author.db.delete(&td).await.unwrap();
     ctl_changed(app, &member);

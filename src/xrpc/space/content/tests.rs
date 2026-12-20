@@ -448,12 +448,14 @@ async fn chat_denial_matrix() {
             assert!(check().await == baseline);
         }
         let td = state::private_key(author, &format!("{TAKEDOWN}{}", takedown_name(&space.sid, &path)));
+        let reached = std::cell::Cell::new(false);
         let result = read(app, &creds, &space, &params, async {
             part.db.put(&td, b"{}".to_vec()).await.unwrap();
             ctl_changed(app, author);
+            reached.set(true);
         })
         .await;
-        assert!(result.is_none());
+        assert!(reached.get() && result.is_none());
         denied(check().await);
         part.db.delete(&td).await.unwrap();
         ctl_changed(app, author);

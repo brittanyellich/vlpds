@@ -11,6 +11,7 @@ mod review;
 pub use participant::ParticipantSession;
 #[cfg(unix)]
 pub mod startup;
+pub(super) mod ticket;
 mod transport;
 use super::{
     agent_binding::{observe, PairStatus},
@@ -171,18 +172,13 @@ impl Controller {
         pickup: [u8; 32],
         oauth_request: [u8; 32],
     ) -> XResult<Bytes> {
-        Ok(self.reserve(app, owner, pickup, oauth_request).await?.0)
+        let ticket = self.mint_ticket(app, owner, pickup, oauth_request).await?;
+        Ok(self.reserve(app, ticket, pickup, oauth_request).await?.0)
     }
 
-    async fn reserve(
-        &self,
-        app: &App,
-        owner: &Credentials,
-        pickup: [u8; 32],
-        oauth_request: [u8; 32],
-    ) -> XResult<(Bytes, Bytes)> {
+    async fn proposal(&self, app: &App, pickup: [u8; 32], oauth_request: [u8; 32]) -> XResult<(Vec<Cond>, Terms)> {
         let p = &self.pilot;
-        if active_owner(app, owner).await? != p.owner || pickup == [0; 32] || oauth_request == [0; 32] {
+        if pickup == [0; 32] || oauth_request == [0; 32] {
             return Err(deny());
         }
         let (mut guards, incarnation) = self.binding(app).await?;
@@ -211,11 +207,22 @@ impl Controller {
         };
         guards.push(Cond::eq(SLOT, prior));
         guards.push(server::auth_epoch_cond(&terms.agent_epoch));
+        Ok((guards, terms))
+    }
+    async fn reserve(
+        &self,
+        app: &App,
+        secret: [u8; 32],
+        pickup: [u8; 32],
+        oauth_request: [u8; 32],
+    ) -> XResult<(Bytes, Bytes)> {
+        let (guards, terms) = self.proposal(app, pickup, oauth_request).await?;
+        let permit = self.permit(app, secret, &terms).await?;
         let digest = terms.digest()?;
         let review = Review { terms, ready: false, proposed: None };
         let ops = vec![Op::put(SLOT, Some(encode(&review)?))];
         let terms = encode(&review.terms)?;
-        let challenge = self.host.start_guarded(app, owner, Purpose::ChatParticipant, digest, guards, ops).await?;
+        let challenge = self.host.start_ticket(app, permit, digest, guards, ops).await?;
         Ok((challenge, terms))
     }
 
@@ -572,16 +579,65 @@ mod tests {
         let root = format!("http://{}/private/chat", listener.local_addr().unwrap());
         let task = tokio::spawn(controller.clone().serve_private(app.clone(), listener));
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let start = || {
-            http.post(format!("{root}/start"))
-                .json(&serde_json::json!({"pickup":B64.encode([1;32]),"oauth":B64.encode([2;32])}))
-        };
-        assert!(!start().send().await.unwrap().status().is_success());
         let (token, _) = server::create_session_tokens(app, &pilot.owner, None, false, None, None, None)
             .await
             .map_err(|e| e.message)
             .unwrap();
-        let response = start().bearer_auth(&token).send().await.unwrap();
+        let issue = |origin: &str| {
+            let req = axum::http::Request::post("/account/chat/ticket")
+                .header("authorization", format!("Bearer {token}"))
+                .header("origin", origin)
+                .header("cookie", "vlpds-device=dev-example")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"pickup":B64.encode([1;32]),"oauth":B64.encode([2;32])}).to_string(),
+                ))
+                .unwrap();
+            c.clone().review_routes().with_state(app.clone()).oneshot(req)
+        };
+        assert!(!issue(&c.issuer).await.unwrap().status().is_success());
+        let device = store::Device {
+            id: "dev-example".into(),
+            accounts: vec![store::DeviceAccount {
+                did: pilot.owner.clone(),
+                authenticated_at: crate::oauth::util::now_secs(),
+                auth_epoch: server::auth_epoch(app, &pilot.owner).await.map_err(|e| e.message).unwrap(),
+                auth_cred: None,
+                app_handoff_until: 0,
+            }],
+            ..Default::default()
+        };
+        assert!(store::put_device(app, &device).await.is_ok());
+
+        assert!(!issue("https://other.example").await.unwrap().status().is_success());
+        assert!(c.mint_ticket(app, &other, [1; 32], [2; 32]).await.is_err());
+        let issued = issue(&c.issuer).await.unwrap();
+        assert_eq!(issued.status(), StatusCode::OK);
+        assert_eq!(issued.headers()[header::CACHE_CONTROL], "no-store");
+        let packet: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(issued.into_body(), 1024).await.unwrap()).unwrap();
+        let ticket = packet["ownerTicket"].as_str().unwrap();
+        let secret = transport::bytes(ticket).map_err(|e| e.message).unwrap();
+        let raw = app.get_private(&pilot.agent, ticket::KEY).await.map_err(|e| e.message).unwrap().unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(stored.as_object().unwrap().len(), 2);
+        assert_ne!(stored["hash"], serde_json::json!(secret));
+        assert!(!issue(&c.issuer).await.unwrap().status().is_success());
+        assert!(c.reserve(app, secret, [3; 32], [2; 32]).await.is_err());
+        assert!(c.reserve(app, secret, [1; 32], [3; 32]).await.is_err());
+        let (_, mut changed) = c.proposal(app, [1; 32], [2; 32]).await.map_err(|e| e.message).unwrap();
+        changed.incarnation[0] ^= 1;
+        assert!(c.permit(app, secret, &changed).await.is_err());
+        let start = || {
+            http.post(format!("{root}/start"))
+                .json(&serde_json::json!({"ownerTicket":ticket,"pickup":B64.encode([1;32]),"oauth":B64.encode([2;32])}))
+        };
+        assert!(!start().bearer_auth(&token).send().await.unwrap().status().is_success());
+        let (first, second) = tokio::join!(start().send(), start().send());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first.status().is_success(), second.status().is_success());
+        let response = if first.status().is_success() { first } else { second };
+        assert!(app.get_private(&pilot.agent, ticket::KEY).await.map_err(|e| e.message).unwrap().is_none());
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let packet: serde_json::Value = response.json().await.unwrap();
@@ -620,19 +676,6 @@ mod tests {
         assert_eq!(prove(&digest, &key).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
         task.abort();
         assert!(c.page(app, &other, &headers).await.is_err());
-        assert!(c.page(app, &owner, &headers).await.is_err());
-        let device = store::Device {
-            id: "dev-example".into(),
-            accounts: vec![store::DeviceAccount {
-                did: pilot.owner.clone(),
-                authenticated_at: crate::oauth::util::now_secs(),
-                auth_epoch: server::auth_epoch(app, &pilot.owner).await.map_err(|e| e.message).unwrap(),
-                auth_cred: None,
-                app_handoff_until: 0,
-            }],
-            ..Default::default()
-        };
-        assert!(store::put_device(app, &device).await.is_ok());
         let page = c.page(app, &owner, &headers).await.map_err(|e| e.message).unwrap();
         assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(page.headers()[header::X_FRAME_OPTIONS], "DENY");
@@ -734,6 +777,7 @@ mod tests {
             .unwrap()
             .is_none());
         app.private_cas(&pilot.agent, vec![], vec![Op::put(SLOT, None)]).await.map_err(|e| e.message).unwrap();
+        assert!(c.reserve(app, secret, [1; 32], [2; 32]).await.is_err());
         let challenge = c.start(app, &owner, [3; 32], [4; 32]).await.map_err(|e| e.message).unwrap();
         c.verify_host(app, host.sign(&challenge).as_ref()).await.map_err(|e| e.message).unwrap();
         let (mut next, raw, guards) = c.load(app).await.map_err(|e| e.message).unwrap();

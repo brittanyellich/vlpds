@@ -134,13 +134,35 @@ impl HostPolicy {
         auth: &Credentials,
         purpose: Purpose,
         commitment: [u8; 32],
+        guards: Vec<Cond>,
+        ops: Vec<Op>,
+    ) -> XResult<Bytes> {
+        if active_owner(app, auth).await? != self.owner {
+            return Err(deny());
+        }
+        self.commit_start(app, purpose, commitment, guards, ops, None).await
+    }
+
+    pub(super) async fn start_ticket(
+        &self,
+        app: &App,
+        permit: super::agent_phone::ticket::Permit,
+        commitment: [u8; 32],
+        guards: Vec<Cond>,
+        ops: Vec<Op>,
+    ) -> XResult<Bytes> {
+        self.commit_start(app, Purpose::ChatParticipant, commitment, guards, ops, Some(permit)).await
+    }
+    async fn commit_start(
+        &self,
+        app: &App,
+        purpose: Purpose,
+        commitment: [u8; 32],
         mut guards: Vec<Cond>,
         mut ops: Vec<Op>,
+        permit: Option<super::agent_phone::ticket::Permit>,
     ) -> XResult<Bytes> {
-        if active_owner(app, auth).await? != self.owner
-            || commitment == [0; 32]
-            || internal::account_anywhere(app, &self.agent).await?.status.is_some()
-        {
+        if commitment == [0; 32] || internal::account_anywhere(app, &self.agent).await?.status.is_some() {
             return Err(deny());
         }
         let barrier = if purpose == Purpose::ChatParticipant {
@@ -173,6 +195,11 @@ impl HostPolicy {
         guards.push(Cond::eq(SLOT, prior));
         guards.extend(barrier);
         ops.push(Op::put(SLOT, Some(slot)));
+        if let Some(permit) = permit {
+            let (guard, op) = permit.consume(&self.owner, &self.agent)?;
+            guards.push(guard);
+            ops.push(op);
+        }
         if !app.private_cas(&self.agent, guards, ops).await?.applied {
             return Err(deny());
         }

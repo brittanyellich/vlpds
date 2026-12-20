@@ -233,18 +233,17 @@ mod tests {
                 r#"{"verified":true}"#
             };
             let respond = async {
-                let (mut stream, _) = backend.listener.accept().await.unwrap();
-                let mut raw = vec![0; 4096];
-                let n = stream.read(&mut raw).await.unwrap();
-                assert!(raw[..n].starts_with(format!("POST /private/chat/{route} HTTP/1.1").as_bytes()));
-                stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status} Result\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
-                            payload.len()
-                        )
-                        .as_bytes(),
+                let (stream, _) = backend.listener.accept().await.unwrap();
+                let service = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    assert_eq!(req.uri().path(), format!("/private/chat/{route}"));
+                    let _body = to_bytes(Body::new(req.into_body()), 1024).await.unwrap();
+                    Ok::<_, std::convert::Infallible>(
+                        axum::http::Response::builder().status(status).body(Body::from(payload)).unwrap(),
                     )
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                     .await
                     .unwrap();
             };
@@ -254,7 +253,7 @@ mod tests {
             .await
             .unwrap();
             result.unwrap();
-            assert_eq!(reply.contains("\"verified\":true"), status == 204);
+            assert_eq!(reply.contains("\"verified\":true"), status == 204, "{route} {status} {reply:?}");
             if route == "prove" {
                 assert!(reply.contains(&digest))
             }

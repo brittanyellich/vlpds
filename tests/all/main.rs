@@ -114,6 +114,7 @@ mod oauth_replay_durable;
 mod objstore_pressure;
 mod ops_metrics;
 mod owner_agent_provisioning;
+mod owner_agent_provisioning_quota;
 mod owner_agent_reservations;
 mod passkeys;
 mod peer_tls;

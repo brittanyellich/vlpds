@@ -144,6 +144,7 @@ function fixture(card, fault = '') {
     seen.add(proof.jti)
     if (url.pathname === '/mcp') {
       assert.equal(req.url, base + '/mcp')
+      assert.equal(req.headers.has("origin"), false)
       assert.equal(req.headers.get('authorization'), 'DPoP fixture-access')
       assert.equal(proof.ath, hash('fixture-access'))
       const { id, method, params } = await req.json()

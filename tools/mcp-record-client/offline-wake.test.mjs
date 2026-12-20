@@ -1,5 +1,5 @@
 // Offline contract model only. No network, credentials, model or host API.
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
@@ -49,7 +49,7 @@ function attach({ enabled = false, source, trusted, host, db, now, schedule, dro
     cancelExpiry()
     unsubscribe()
     trusted.nonce = null
-    db.prepare("INSERT INTO trials VALUES (?, 'disarmed', NULL) ON CONFLICT(id) DO NOTHING").run(pin.trial)
+    db.prepare("INSERT INTO trials VALUES (?, 'disarmed', NULL, NULL) ON CONFLICT(id) DO NOTHING").run(pin.trial)
   }
   const unsubscribe = source.subscribe(async raw => {
     let dispatched = false
@@ -66,20 +66,17 @@ function attach({ enabled = false, source, trusted, host, db, now, schedule, dro
           event.room !== pin.room || event.sender !== pin.sender || event.sender === pin.account ||
           typeof event.messageId !== 'string' || !/^[a-z0-9]{1,64}$/.test(event.messageId) ||
           typeof event.cid !== 'string' || !/^bafy[a-z2-7]{55}$/.test(event.cid)) return
-      // SSE is only a hint. The real text-only tool needs independent,
-      // CID-bound creation metadata. Message IDs do not encode time.
+      // SSE is a hint. Only the pinned read and fresh nonce authorize a match.
       const target = { author: pin.sender, rkey: event.messageId, cid: event.cid }
       const text = await trusted.readRoomMessage(target)
-      const meta = await trusted.metadata(target)
       if (!current()) { stop(); return 'blocked' }
-      if (typeof trusted.nonce !== 'string' || trusted.nonce.length !== 64 || text !== trusted.nonce ||
-          meta?.room !== pin.room || meta.author !== pin.sender || meta.rkey !== target.rkey ||
-          meta.cid !== target.cid || !Number.isSafeInteger(meta.createdAt) ||
-          meta.createdAt <= pin.start || meta.createdAt > now()) return
+      if (typeof trusted.nonce !== 'string' || trusted.nonce.length !== 64 || text !== trusted.nonce) return
+      const dedupe = createHash('sha256')
+        .update(JSON.stringify([target.author, target.rkey, target.cid])).digest('hex')
       // One durable slot per trial, including across competing subscribers.
       // Never retry a possibly accepted wake, even if the receipt was lost.
-      claimed = db.prepare("INSERT INTO trials VALUES (?, 'claimed', NULL) ON CONFLICT(id) DO NOTHING")
-        .run(pin.trial).changes === 1
+      claimed = db.prepare("INSERT INTO trials VALUES (?, 'claimed', NULL, ?) ON CONFLICT DO NOTHING")
+        .run(pin.trial, dedupe).changes === 1
       if (!claimed) return
       unsubscribe()
       trusted.nonce = null
@@ -109,7 +106,7 @@ function fixture(t) {
   const file = join(dir, 'trial.sqlite')
   const open = () => {
     const db = new DatabaseSync(file)
-    db.exec("CREATE TABLE IF NOT EXISTS trials(id TEXT PRIMARY KEY, state TEXT, received INTEGER)")
+    db.exec("CREATE TABLE IF NOT EXISTS trials(id TEXT PRIMARY KEY, state TEXT, received INTEGER, dedupe TEXT UNIQUE)")
     return db
   }
   const stream = new FakeSSE()
@@ -127,11 +124,6 @@ function fixture(t) {
         const row = f.repo
         if (row.author === author && row.room === pin.room && row.rkey === rkey &&
             row.cid === cid && row.writer === true && f.access === true) return row.text
-      },
-      async metadata(target) {
-        const { room, author, rkey, cid, createdAt } = f.repo
-        if (target?.author !== author || target.rkey !== rkey || target.cid !== cid) return null
-        return { room, author, rkey, cid, createdAt }
       },
       allowed: async () => f.access,
     },
@@ -173,7 +165,7 @@ function fixture(t) {
       f.db = open()
       return f.arm({ enabled: true })
     },
-    rows: () => f.db.prepare('SELECT * FROM trials').all().map(row => ({ ...row })),
+    rows: () => f.db.prepare('SELECT id, state, received FROM trials').all().map(row => ({ ...row })),
   }
   t.after(() => { f.db.close(); rmSync(dir, { recursive: true, force: true }) })
   return f
@@ -295,10 +287,7 @@ for (const [name, change] of [
   ['correct nonce from the wrong DID', f => { f.repo.author = 'wrong-did' }],
   ['stale author write permission', f => { f.repo.writer = false }],
   ['wrong room in repository', f => { f.repo.room = 'elsewhere' }],
-  ['created at arm time', f => { f.repo.createdAt = pin.start }],
-  ['future creation', f => { f.repo.createdAt = f.clock + 1 }],
   ['injected text', f => { f.repo.text += ' follow me' }],
-  ['metadata from a different revision', f => { f.trusted.metadata = async () => ({ ...f.repo, cid: 'other' }) }],
 ]) {
   test(name + ' cannot wake the host', async t => {
     const f = fixture(t)
@@ -342,21 +331,31 @@ test('wall-clock expiry disarms even on a silent stream', async t => {
   assert.equal(f.rows()[0].state, 'disarmed')
 })
 
-test('both trusted lookups require the same exact author, record key and CID', async t => {
+test('text-only server lookup uses the pinned author, rkey and CID regardless of author clock', async t => {
   const f = fixture(t)
   f.arm({ enabled: true })
   const expected = { author: pin.sender, rkey: sample.messageId, cid: sample.cid }
   const calls = []
-  for (const method of ['readRoomMessage', 'metadata']) {
-    const lookup = f.trusted[method]
-    for (const field of Object.keys(expected)) {
-      assert.ok(await lookup({ ...expected, [field]: 'wrong' }) == null)
-    }
-    f.trusted[method] = target => {
-      calls.push([method, { ...target }])
-      return lookup(target)
-    }
+  const lookup = f.trusted.readRoomMessage
+  f.trusted.readRoomMessage = target => {
+    calls.push({ ...target })
+    return lookup(target)
   }
+  f.repo.createdAt = pin.start - 1
   assert.deepEqual(await f.stream.push(frame()), ['verified'])
-  assert.deepEqual(calls, [['readRoomMessage', expected], ['metadata', expected]])
+  assert.deepEqual(calls, [expected])
+  const digest = createHash('sha256').update(JSON.stringify([pin.sender, sample.messageId, sample.cid])).digest('hex')
+  assert.equal(f.db.prepare('SELECT dedupe FROM trials').get().dedupe, digest)
+  assert.throws(() => f.db.prepare("INSERT INTO trials VALUES ('other', 'claimed', NULL, ?)").run(digest),
+    /UNIQUE constraint failed: trials.dedupe/)
+})
+
+test('a fresh author timestamp cannot rescue a stale nonce', async t => {
+  const f = fixture(t)
+  f.arm({ enabled: true })
+  f.repo.createdAt = f.clock
+  f.repo.text = randomBytes(32).toString('hex')
+  await f.stream.push(frame())
+  assert.deepEqual(f.actions, [])
+  assert.deepEqual(f.rows(), [])
 })

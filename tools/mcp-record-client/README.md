@@ -176,3 +176,11 @@ the grant there. No durable session store is enabled by this check.
 Run `npm test` for synthetic SDK coverage. The tests use simulated HTTP
 responses and an in-memory client restart. Live consent, server-side
 revocation and durable restart recovery require separate verification.
+
+### Offline single-wake contract
+
+Run `node --test offline-wake.test.mjs` or the regular `npm test`. The test file contains the entire model. There is no runtime entry point, polling loop, live adapter, account access or sign-in. Only explicit test opt-in attaches a listener.
+
+A fake SSE source supplies complete synthetic frames. The trusted fixture pins the source, account, session, room, sender, time window and test message. The host receives a constant instruction and verifies the message against a separate local fixture. A temporary SQLite database claims one slot per trial before dispatch. A denied check consumes the slot. An ambiguous handoff stays claimed for manual review. Neither outcome triggers an automatic retry. The test closes and reopens the database to simulate listener restart.
+
+This establishes at-most-once dispatch in the model. It cannot prove real SSE authentication or framing, live authorization, host isolation, process crash durability, automatic session wake or end-to-end delivery. A live trial requires separate review and approval.

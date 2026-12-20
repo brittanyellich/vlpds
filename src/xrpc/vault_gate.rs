@@ -497,7 +497,9 @@ mod tests {
         assert!(!authorize(&app, &s, "/mcp", "read_page").await);
         let rows = app.get_private(&g.agent, AUDIT).await.ok().unwrap().unwrap();
         let rejected: Vec<Entry> = serde_json::from_slice(&rows).unwrap();
-        assert!(!rejected.is_empty() && rejected.iter().all(|r| !r.allowed && r.operation == "other"));
+        let mut minutes = std::collections::HashSet::new();
+        assert!(!rejected.is_empty());
+        assert!(rejected.iter().all(|r| !r.allowed && r.operation == "other" && minutes.insert(r.at / 60)));
         let valid_tool = if cfg!(feature = "mcp-vault-page") { "read_page" } else { "list_pages" };
         assert!(authorize(&app, &s, "/mcp", valid_tool).await);
         for op in ["getRecord", "listRecords", "sync", "export", "getDelegationToken", "authorizeSpaceSync"] {

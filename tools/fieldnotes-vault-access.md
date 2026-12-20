@@ -54,7 +54,7 @@ Start with the designated non-public-posting preview agent in a dedicated non-se
 
 Build only `mcp-vault-list`. Require the reviewed public client ID, owner and exact vault key in server Config.vault_gate
 and the agent subject in `VLPDS_MCP_READ_DID`. Do not activate until the
-existing-grant check or explicit owner risk acceptance, independent client
+existing-grant check confirms no ordinary Space access to this vault, independent client
 review, per-card approval and stored-log checks above. No deployment selector
 is added here.
 

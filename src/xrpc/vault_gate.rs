@@ -20,7 +20,7 @@ use axum::{
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 const KEY: &str = "vault-read/v1/approval";
 const AUDIT: &str = "vault-read/v1/audit";
 const TTL: i64 = 14 * 86400;
@@ -34,6 +34,23 @@ pub struct Gate {
     pub audit_key: [u8; 32],
     pub private_alert: tokio::sync::mpsc::Sender<Alert>,
 }
+static DROPPED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
+    prometheus::register_int_counter!("vlpds_vault_alerts_dropped_total", "Undelivered vault alerts").unwrap()
+});
+
+fn alert(tx: &tokio::sync::mpsc::Sender<Alert>, event: Alert) {
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    static NEXT: AtomicI64 = AtomicI64::new(0);
+    if tx.try_send(event).is_err() {
+        DROPPED.inc();
+        let now = now_secs();
+        let next = NEXT.load(Relaxed);
+        if now >= next && NEXT.compare_exchange(next, now + 60, Relaxed, Relaxed).is_ok() {
+            tracing::warn!(parent: None, "vault alert dropped");
+        }
+    }
+}
+
 pub enum Alert {
     Denied,
     AuditFailure,
@@ -162,7 +179,7 @@ impl Gate {
             return Some(());
         }
         if !allowed {
-            let _ = self.private_alert.try_send(Alert::Denied);
+            alert(&self.private_alert, Alert::Denied);
         }
         if rows.iter().filter(|r| r.allowed == allowed).count() >= if allowed { 2048 } else { 256 } {
             return None;
@@ -195,7 +212,7 @@ pub(super) async fn authorize(app: &App, s: &Session, path: &str, op: &str) -> b
     };
     let allowed = path == "/mcp" && g.check(app, s).await.is_some();
     if g.append(app, s, allowed, operation).await.is_none() {
-        let _ = g.private_alert.try_send(Alert::AuditFailure);
+        alert(&g.private_alert, Alert::AuditFailure);
         return false;
     }
     allowed
@@ -211,7 +228,7 @@ pub(crate) fn start(app: &Arc<App>) {
             let Some(app) = weak.upgrade() else { break };
             let Some(g) = &app.config.vault_gate else { break };
             if g.purge(&app).await.is_none() {
-                let _ = g.private_alert.try_send(Alert::AuditFailure);
+                alert(&g.private_alert, Alert::AuditFailure);
             }
             drop(app);
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
@@ -333,6 +350,17 @@ async fn revoke(app: &App, g: &Gate, old: Option<Bytes>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn counts_full_and_closed_alert_drops() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let before = DROPPED.get();
+        alert(&tx, Alert::Denied);
+        alert(&tx, Alert::AuditFailure);
+        drop(rx);
+        alert(&tx, Alert::Denied);
+        assert_eq!(DROPPED.get(), before + 2);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn vault_gate_issuance_paths_and_immediate_revocation() {
         let (tx, mut alerts) = tokio::sync::mpsc::channel(8);

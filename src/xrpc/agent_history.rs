@@ -90,11 +90,17 @@ impl History {
                 Some(purge_due(serde_json::from_slice(value).ok()?, now))
             }
             Self::Grants if hex(key, 32) => super::agent_phone::expired_grant(did, value, now),
-            Self::Proofs if hex(key, 64) && value.len() <= 64 => {
-                let expires = serde_json::from_slice::<u64>(value).ok().or_else(|| {
-                    let (state, expiry) = serde_json::from_slice::<(String, u64)>(value).ok()?;
-                    (state == "completed").then_some(expiry)
-                })?;
+            Self::Proofs if hex(key, 64) && value.len() <= 128 => {
+                let expires = serde_json::from_slice::<u64>(value)
+                    .ok()
+                    .or_else(|| {
+                        let (state, expiry) = serde_json::from_slice::<(String, u64)>(value).ok()?;
+                        (state == "completed").then_some(expiry)
+                    })
+                    .or_else(|| {
+                        let (state, expiry, device) = serde_json::from_slice::<(&str, u64, &str)>(value).ok()?;
+                        (state == "completed" && crate::oauth::store::valid_device_id(device)).then_some(expiry)
+                    })?;
                 Some(now >= expires)
             }
             _ => None,
@@ -227,6 +233,10 @@ mod tests {
         assert_eq!(History::Spent.due("a", &key, b"42", 42 + WINDOW), Some(true));
         assert_eq!(History::Spent.due("a", "barrier", b"42", 42 + WINDOW), None);
         let name = "a".repeat(64);
+        let completed = br#"["completed",42,"dev-test"]"#;
+        assert_eq!(History::Proofs.due("a", &name, completed, 41), Some(false));
+        assert_eq!(History::Proofs.due("a", &name, completed, 42), Some(true));
+        assert_eq!(History::Proofs.due("a", &name, br#"["completed",42,"invalid"]"#, 42), None);
         assert_eq!(History::Proofs.due("a", &name, b"42", 41), Some(false));
         assert_eq!(History::Proofs.due("a", &name, br#"["completed",42]"#, 42), Some(true));
     }

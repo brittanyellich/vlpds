@@ -195,3 +195,22 @@ incarnation, authentication epochs, app terms and both commitments. The
 challenge transaction consumes that exact row. A ticket cannot approve a
 grant. Host proof and fresh owner approval are still required. Keep the
 pilot disabled until the bridge and host have separate authenticated ingress.
+
+### Participant binding and pickup contract (unmounted)
+
+After host proof and before owner approval, the trusted Chat runtime must
+prove the selected participant connection directly to the PDS. Use the
+existing participant DPoP session with a POST proof for
+`/account/chat/participant/<base64url-request-digest>`. Send the per-approval
+connection identifier. The PDS obtains the session ID from the verified
+access token, checks the exact Chat client, account, scopes and commitment,
+and conditionally pins it once in the pending review. No session lookup by
+account is permitted. This requires a dedicated Chat client implementation
+before activation. Keep the Spaces operation allowlist unchanged.
+
+Only the PDS records the approving device, in the owner's private completion
+row. The bridge supplies just the digest, pickup verifier and OAuth commitment.
+The PDS requires the matching device seal and live owner session, then consumes
+the approvals and rechecks the pinned participant row in the issuance transaction.
+A missing binding or a legacy completion without a device requires a new review.
+No HTTP route for binding or redemption is enabled by this change.

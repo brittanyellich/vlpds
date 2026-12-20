@@ -1,5 +1,5 @@
 //! Private adapter only. Resolve an exact OAuth session, never scan by DID.
-//! The trusted Chat adapter supplies the connection namespace and PDS sid.
+//! The PDS extracts the session ID from a verified direct participant proof.
 //! A binding is not authentication: the family and owner guards are mandatory.
 use super::*;
 use crate::xrpc::agent_chat::write_ordering::OwnerJournal;
@@ -35,6 +35,50 @@ fn exact_scope(scope: &str) -> bool {
     }
     scopes.sort_unstable();
     scopes == ["action=create&authority=*&collection=chat.atagents.message", "action=read&authority=*", "atproto"]
+}
+
+impl Controller {
+    /// Unmounted. A direct Chat-to-PDS proof, never a bridge request.
+    /// The digest in the proof URL binds the current host-verified request.
+    pub async fn bind_participant(
+        &self,
+        app: &App,
+        parts: &axum::http::request::Parts,
+        connection: String,
+    ) -> XResult<()> {
+        let (mut review, raw, mut guards) = self.load(app).await?;
+        let t = &review.terms;
+        if !review.ready
+            || review.participant.is_some()
+            || parts.method != axum::http::Method::POST
+            || parts.uri.query().is_some()
+            || parts.uri.path() != format!("/account/chat/participant/{}", B64.encode(t.digest()?))
+        {
+            return Err(deny());
+        }
+        let access = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.strip_prefix("DPoP "))
+            .ok_or_else(deny)?;
+        let (credentials, sid) = oauth::verify_dpop_session(app, access, parts).await?;
+        if !matches!(credentials, Credentials::OAuth {did,client_id,..} if did == self.pilot.agent && client_id == self.client)
+        {
+            return Err(deny());
+        }
+        let pin = ParticipantSession::new(connection, sid)?;
+        guards.push(pin.guard(app, self, t.oauth_request).await?);
+        guards.push(server::auth_epoch_cond(&t.agent_epoch));
+        guards.push(Cond::eq(SLOT, Some(raw)));
+        review.participant = Some(pin);
+        if !t.current()
+            || !app.private_cas(&self.pilot.agent, guards, vec![Op::put(SLOT, Some(encode(&review)?))]).await?.applied
+        {
+            return Err(deny());
+        }
+        Ok(())
+    }
 }
 
 impl ParticipantSession {

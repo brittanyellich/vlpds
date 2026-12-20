@@ -405,8 +405,8 @@ async fn chat_denial_matrix() {
         if author != &owner {
             changes.push((&owner, writer_key.clone(), None));
         }
-        for did in [&owner, &writer] {
-            if did != &owner && did != author {
+        for did in [&owner, &reader, &writer] {
+            if did == &writer && did != author {
                 continue;
             }
             let key = state::account_key(did);

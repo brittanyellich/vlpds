@@ -235,7 +235,7 @@ fn write_result(op: &str, r: &XResult<impl Sized>) {
     metrics::space_write(op, result);
 }
 
-async fn create_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -> XResult<Json<J>> {
+pub(super) async fn create_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -> XResult<Json<J>> {
     let r = create_record_inner(&app, &creds, body).await;
     write_result("createRecord", &r);
     r
@@ -799,12 +799,19 @@ pub(super) async fn document_revision(
     rkey: String,
 ) -> Option<String> {
     let repo = creds.did()?.to_owned();
-    available(&app, &repo, false).await.ok()?;
-    assert_space_open(&app, &Space::parse(&space).ok()?, false).await.ok()?;
-    let q = RecordQ { space, repo, collection: "social.crate.experimental.document".into(), rkey };
-    let response = get_record(State(app), SpaceAuth(creds), HeaderMap::new(), Query(q)).await.ok()?;
+    let parsed = Space::parse(&space).ok()?;
+    let visible = async || -> Option<()> {
+        available(&app, &repo, false).await.ok()?;
+        assert_space_open(&app, &parsed, false).await.ok()?;
+        super::space_policy::live_space(&app, &parsed).await.ok()?;
+        Some(())
+    };
+    visible().await?;
+    let q = RecordQ { space, repo: repo.clone(), collection: "social.crate.experimental.document".into(), rkey };
+    let response = get_record(State(app.clone()), SpaceAuth(creds), HeaderMap::new(), Query(q)).await.ok()?;
     let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await.ok()?;
     let record: J = serde_json::from_slice(&bytes).ok()?;
+    visible().await?;
     Some(record["cid"].as_str()?.to_owned())
 }
 

@@ -269,21 +269,30 @@ mod tests {
     async fn mcp_revision_returns_only_cid() {
         let s = crate::agent_mounted_fixture::common::TestServer::spawn_with(|c| c.spaces = true).await;
         let a = s.create_account("reader").await;
-        let space = s
-            .xrpc
-            .post(
-                "com.atproto.space.createSpace",
-                &json!({"spaceType":DOCUMENTS,"skey":"notes","policy":{"$type":"com.atproto.memberspace.policy"}}),
-                &a.auth(),
-            )
-            .await
-            .ok()["space"]
-            .as_str()
-            .unwrap()
-            .to_owned();
         let collection = "social.crate.experimental.document";
         let key = "aaaaaaaaaaaaa";
-        let created=s.xrpc.post("com.atproto.space.createRecord",&json!({"repo":a.did,"space":space,"collection":collection,"rkey":key,"record":{"$type":collection,"text":"private-marker"},"validate":false}),&a.auth()).await.ok();
+        let writer = || {
+            Auth(Credentials::OAuth {
+                did: a.did.clone(),
+                client_id: "https://fixture.example/client".into(),
+                scopes: crate::oauth::ScopeSet::new(&format!(
+                    "atproto space:{DOCUMENTS}?collection={collection}&action=create&manage=create"
+                )),
+            })
+        };
+        let policy = json!({"spaceType":DOCUMENTS,"skey":"notes","policy":{"$type":"com.atproto.memberspace.policy"}});
+        let Json(row) = crate::xrpc::space_policy::create_space(State(s.app.clone()), writer(), Json(policy))
+            .await
+            .map_err(|e| e.error)
+            .unwrap();
+        let space = row["space"].as_str().unwrap().to_owned();
+        let body = json!({"repo":a.did,"space":space,"collection":collection,"rkey":key,
+            "record":{"$type":collection,"text":"private-marker"},"validate":false});
+        let input = RecordBody::new("com.atproto.space.createRecord", body.to_string().into_bytes());
+        let Json(created) = crate::xrpc::space::create_record(State(s.app.clone()), writer(), input)
+            .await
+            .map_err(|e| e.error)
+            .unwrap();
         let scope = format!("atproto space:{DOCUMENTS}?authority={}&skey=notes&action=read_self", a.did);
         for (target, ok) in [(space.clone(), true), (space.replace("/notes", "/other"), false)] {
             let creds = Credentials::OAuth {

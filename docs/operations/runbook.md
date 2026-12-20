@@ -355,3 +355,45 @@ routes, `/account/chat/control/{target}` and `/account/chat/receipts`.
 Exercise synthetic malformed and denied requests as well as successes.
 Require redaction of family IDs, passwords, factors, tokens, cookies,
 proofs, CSRF values and receipt data. Do not publish trace samples.
+
+#### Offline stored-trace gate
+
+Run only on an isolated synthetic trial. Keep test credentials, trace exports
+and receipts private. Run the in-process Rust regressions as well. They
+capture the instrumented serving future, including span fields, but cannot
+observe independent tasks, process stderr, proxies or retained sink records.
+
+Use an independent test harness to bracket six separate operations with
+positive controls through the **same retained logging pipeline**. Pick a
+fresh random 32-character lowercase hex run ID. For each case send
+`TRACE-CHECK <run-id> <case> BEGIN` before the operation and
+`TRACE-CHECK <run-id> <case> END` after completion and log drain. Verify
+the request outcome independently. Do not insert these controls at export
+time. Exercise the following cases in order.
+
+1. `review` and `enrollment` — exercise malformed, wrong-password and
+   valid submissions with synthetic passwords, factors, cookies and CSRF.
+2. `offline-stop` — run the isolated offline drill. Capture the intended
+   private JSON receipt separately from logs. It includes a DID. Its
+   appearance in any log is a failure.
+3. `account-stop` — exercise POST /account/agent-stop review, rejected
+   requests, confirmation and retry on a separate synthetic enrollment.
+4. `translator` — exercise bad client certificates, malformed bodies
+   and a valid pinned proof. Include both ends of the translation.
+5. `supervisor` — require a real fixed exit ALERT from the disposable
+   supervisor and verify its delivery. Without that binary the gate stays
+   pending. Never substitute a test fixture for deployment evidence.
+
+Export the complete ordered application output for those windows as
+UTF-8, one original line per LF including the final LF. Stream it privately
+to `node tools/check-agent-traces.mjs <run-id>` on stdin. Expect exit
+zero and PASS. The gate expects silence between controls except for
+exact fixed supervisor alerts. Even benign extra output needs review.
+Do not discard lines to get a pass. Keep structured records intact. If the
+sink adds fields, requires normalization or cannot isolate these streams,
+stop for a reviewed export adapter. Inspect surrounding stored records,
+metadata, access logs and delayed deliveries independently. Check signals
+for loss, sampling, missing sources and truncation before accepting any
+result. Controls alone cannot prove completeness. A missing control,
+unknown alert, receipt or any other unexpected output blocks clearance.
+Repeat after any logging or transport change. Record only pass/fail publicly.

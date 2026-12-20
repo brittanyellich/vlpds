@@ -28,6 +28,15 @@ async fn csrf(page: axum::response::Response) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnect_denies_the_next_action() -> Result<(), String> {
+    exercise(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_takedown_denies_authorize_refresh_and_participant_oauth() -> Result<(), String> {
+    exercise(true).await
+}
+
+async fn exercise(takedown: bool) -> Result<(), String> {
     let plc = MockPlc::start().await;
     let data = Arc::new(object_store::memory::InMemory::new());
     let rotation = Arc::new(Keypair::generate());
@@ -177,7 +186,7 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
         let early = csrf(c.page(app, &auth, &headers).await.map_err(err)?).await;
         assert!(c.decide(app, &auth, &headers, Decision { csrf: &early, approve: true }, &signed).await.is_err());
         // Obtain a nonce from a real request on this exact connection.
-        assert_eq!(spaces_status(&s, &key, &access).await, 200);
+        assert_eq!(spaces_status(&s, &key, &access, "invalid_token").await, 200);
         let bind = |digest: &[u8; 32]| {
             let path = format!("/account/chat/participant/{}", util::b64u(digest));
             axum::http::Request::post(&path)
@@ -214,7 +223,7 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
     let [(grant, first, key, access), (other, second, other_key, other_access)] = families.as_slice() else { panic!() };
     assert_ne!(first, second);
     let control = || c.authorize_session(app, &other.access, "history");
-    let direct = |key, token| spaces_status(&s, key, token);
+    let direct = |key, token| spaces_status(&s, key, token, if takedown { "AccountTakedown" } else { "invalid_token" });
     assert_eq!(direct(key, access).await, 200);
     assert_eq!(direct(other_key, other_access).await, 200);
     assert_eq!(serde_json::to_value(control().await.map_err(err)?).unwrap()["oauth"], util::b64u(second));
@@ -224,6 +233,16 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
     assert!(c.authorize_session(app, &util::b64u([0; 32]), "history").await.is_err());
     assert!(c.authorize(app, grant.family, &grant.access, "join").await.is_err());
     assert!(c.authorize(app, grant.family, "wrong", "history").await.is_err());
+    if takedown {
+        crate::common::set_repo_takedown(&s, &agent.did, true).await;
+        assert!(check().await.is_err());
+        assert!(c.refresh(app, grant.family, &grant.refresh).await.is_err());
+        assert_eq!(direct(key, access).await, 401);
+        assert!(control().await.is_err());
+        assert_eq!(direct(other_key, other_access).await, 401);
+        vlpds::server::shutdown(app).await;
+        return Ok(());
+    }
     let action = Control::Disconnect(grant.family);
     let form = csrf(c.control_page(app, &auth, &headers, action).await.map_err(err)?).await;
     c.control(app, &auth, &headers, action, &form).await.map_err(err)?;
@@ -239,7 +258,7 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
     Ok(())
 }
 
-async fn spaces_status(s: &TestServer, key: &DpopKey, token: &str) -> u16 {
+async fn spaces_status(s: &TestServer, key: &DpopKey, token: &str, expected_denial: &str) -> u16 {
     let path = "/xrpc/com.atproto.space.listSpaces";
     for attempt in 0..2 {
         let response = reqwest::Client::builder()
@@ -259,7 +278,7 @@ async fn spaces_status(s: &TestServer, key: &DpopKey, token: &str) -> u16 {
             continue;
         }
         if status == 401 {
-            assert_eq!(body["error"], "invalid_token");
+            assert_eq!(body["error"], expected_denial);
         }
         return status;
     }

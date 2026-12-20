@@ -84,9 +84,13 @@ pub async fn initialize(app: &App, owner: &str, agent: &str) -> XResult<()> {
 /// The caller authenticates a current full owner session and checks CSRF.
 pub async fn stop(app: &App, credentials: &Credentials, agent: &str) -> XResult<()> {
     let Credentials::Session { did } = credentials else { return Err(denied()) };
+    stop_for_owner(app, did, agent).await
+}
+
+async fn stop_for_owner(app: &App, did: &str, agent: &str) -> XResult<()> {
     loop {
         let (prior, mut row) = read(app, agent).await?;
-        if &row.owner != did {
+        if row.owner != did {
             return Err(denied());
         }
         if row.stopped && row.legacy_revoked {
@@ -98,7 +102,7 @@ pub async fn stop(app: &App, credentials: &Credentials, agent: &str) -> XResult<
             let at =
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| denied())?.as_secs();
             let audit =
-                crate::xrpc::agent_history::Stop { owner: did.clone(), agent: agent.into(), at, action: "stop".into() };
+                crate::xrpc::agent_history::Stop { owner: did.into(), agent: agent.into(), at, action: "stop".into() };
             changes.push(Op::put(event, Some(Bytes::from(serde_json::to_vec(&audit).map_err(XrpcError::from_err)?))));
         }
         row.stopped = true;
@@ -113,6 +117,41 @@ pub async fn stop(app: &App, credentials: &Credentials, agent: &str) -> XResult<
         }
         tokio::task::yield_now().await;
     }
+}
+
+/// Offline storage operator only. Never expose this entry point over RPC.
+/// Resolve the principal from durable enrollment rather than fabricating
+/// session credentials. The completion marker is scoped to this incarnation.
+pub async fn operator_stop(app: &App, agent: &str) -> XResult<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    if !vlatproto::syntax::valid_did(agent) {
+        return Err(denied());
+    }
+    let (_, prior) = read(app, agent).await?;
+    stop_for_owner(app, &prior.owner, agent).await?;
+    let (stopped, row) = read(app, agent).await?;
+    if !row.stopped || !row.legacy_revoked || row.incarnation != prior.incarnation || row.owner != prior.owner {
+        return Err(denied());
+    }
+    let reference = hex::encode(Sha256::digest(&stopped));
+    let marker = "agent-access/v1/operator-stop-complete";
+    let prior_marker = app.get_private(agent, marker).await?;
+    if prior_marker.as_deref() != Some(reference.as_bytes()) {
+        // A crash after the fence must never skip OAuth journal cleanup.
+        crate::oauth::store::revoke_all_sessions(app, agent).await.map_err(|_| denied())?;
+        if !app
+            .private_cas(
+                agent,
+                vec![Cond::eq(KEY, Some(stopped)), Cond::eq(marker, prior_marker)],
+                vec![Op::put(marker, Some(Bytes::copy_from_slice(reference.as_bytes())))],
+            )
+            .await?
+            .applied
+        {
+            return Err(denied());
+        }
+    }
+    Ok(serde_json::json!({"agent":agent,"status":"stopped","oauth":"revoked","reference":reference}))
 }
 
 pub(crate) async fn review_barrier(app: &App, agent: &str, owner: &str) -> XResult<(Cond, [u8; 32])> {
@@ -169,6 +208,40 @@ pub async fn check(app: &App, agent: &str, family: u128) -> XResult<()> {
 mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
+
+    #[tokio::test]
+    async fn offline_stop_without_review_config_finishes_interrupted_cleanup_once() {
+        let s = TestServer::spawn().await;
+        let app = &s.app;
+        assert!(app.config.legacy_pilot.is_none());
+        let agent = s.create_account("guarded").await.did;
+        let owner = s.create_account("principal").await.did;
+        assert!(operator_stop(app, &agent).await.is_err());
+        initialize(app, &owner, &agent).await.map_err(|e| e.message).unwrap();
+        let pending = begin(app, &agent).await.map_err(|e| e.message).unwrap();
+        issue(app, pending, 7).await.map_err(|e| e.message).unwrap();
+        let session = crate::oauth::store::session_key("synthetic");
+        assert!(
+            app.private_cas(&agent, vec![], vec![Op::put(&session, Some(Bytes::from_static(b"fixture")))])
+                .await
+                .map_err(|e| e.message)
+                .unwrap()
+                .applied
+        );
+        // Simulate losing the command after the durable stop but before OAuth cleanup.
+        stop(app, &Credentials::Session { did: owner.clone() }, &agent).await.map_err(|e| e.message).unwrap();
+        assert!(app.get_private(&agent, &session).await.map_err(|e| e.message).unwrap().is_some());
+        let first = operator_stop(app, &agent).await.map_err(|e| e.message).unwrap();
+        assert_eq!(first["status"], "stopped");
+        assert!(app.get_private(&agent, &session).await.map_err(|e| e.message).unwrap().is_none());
+        assert!(check(app, &agent, 7).await.is_err());
+        assert!(login_guard(app, &agent).await.is_err());
+        assert!(login_guard(app, &owner).await.is_ok());
+        let epoch = crate::xrpc::auth_epoch(app, &agent).await.map_err(|e| e.message).unwrap();
+        assert_eq!(operator_stop(app, &agent).await.map_err(|e| e.message).unwrap(), first);
+        assert_eq!(epoch, crate::xrpc::auth_epoch(app, &agent).await.map_err(|e| e.message).unwrap());
+        crate::server::shutdown(app).await;
+    }
 
     #[test]
     fn invalid_owner_is_not_an_enrollment() {

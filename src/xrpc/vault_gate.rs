@@ -396,10 +396,33 @@ mod tests {
             assert!(!log.contains(private))
         }
         assert!(serde_json::from_slice::<Vec<Entry>>(&raw).unwrap().len() <= 3);
+        // Warm the signature cache with an unexpired access JWT. Leave the
+        // OAuth session untouched so only the approval can invalidate it.
+        let session = Op::put(store::session_key(&s.id), Some(serde_json::to_vec(&s).unwrap().into()));
+        assert!(app.private_cas(&s.did, vec![], vec![session]).await.ok().unwrap().applied);
+        let jwt = crate::oauth::jose::ServerKey::derive(&app.config.jwt_secret)
+            .sign(
+                "at+jwt",
+                &serde_json::json!({
+                    "sub":s.did,"sid":s.id,"jti":s.token_id,"exp":s.expires_at,"iat":now,
+                    "client_id":s.client_id,"scope":s.scope,"cnf":{"jkt":s.dpop_jkt}
+                }),
+            )
+            .ok()
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("DPoP {jwt}").parse().unwrap());
+        let current = || oauth::vault_session(&app, &headers, &s.did, &s.client_id, &s.scope, None);
+        assert!(current().await.is_some());
         let stale = guard(&app, &s).await.unwrap();
         assert!(revoke(&app, &g, app.get_private(&g.agent, KEY).await.ok().unwrap()).await);
         assert!(!authorize(&app, &s, "/mcp", "read_page").await);
         assert!(guard(&app, &s).await.is_none());
+        assert!(current().await.is_none());
+        assert!(now_secs() < s.expires_at);
+        assert!(store::put_session_if(&app, &s, store::SessionGuard::Row(serde_json::to_vec(&s).unwrap().into()))
+            .await
+            .is_err());
         assert!(
             !app.private_cas(&g.agent, vec![stale], vec![Op::put("unreachable", Some(Bytes::new()))])
                 .await

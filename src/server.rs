@@ -399,6 +399,15 @@ impl Default for Config {
 }
 
 pub async fn build(cfg: Config) -> anyhow::Result<Arc<xrpc::App>> {
+    build_inner(cfg, false).await
+}
+
+/// Local single-node recovery only. Refuse a live lease before fencing.
+pub async fn build_offline(cfg: Config) -> anyhow::Result<Arc<xrpc::App>> {
+    build_inner(cfg, true).await
+}
+
+async fn build_inner(cfg: Config, offline: bool) -> anyhow::Result<Arc<xrpc::App>> {
     #[cfg(feature = "mcp-record-pilot")]
     if let Some(did) = &cfg.mcp_read_did {
         anyhow::ensure!(vlatproto::syntax::valid_did(did), "invalid MCP read DID");
@@ -521,7 +530,8 @@ pub async fn build(cfg: Config) -> anyhow::Result<Arc<xrpc::App>> {
     crate::metrics::init_counters();
     let started = std::time::Instant::now();
     store_stats.attach(ctl_store.clone(), &cc.node_id);
-    let cluster = Cluster::join(cc, ctl_store).await?;
+    let cluster =
+        if offline { Cluster::join_offline(cc, ctl_store).await? } else { Cluster::join(cc, ctl_store).await? };
     // route by this prefix's layout (it may differ from --shards: splits,
     // merges, or a different count at creation)
     table.replace_layout(cluster.layout());

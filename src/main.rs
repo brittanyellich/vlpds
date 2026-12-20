@@ -1837,9 +1837,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         );
     }
     if let Some(agent) = args.emergency_stop_agent {
-        // The regular server boot joins storage and may reclaim a previous
-        // lease. This is an offline invocation, never a second live writer.
-        let app = server::build(cfg).await?;
+        let app = server::build_offline(cfg).await?;
         let result = vlpds::agent_session_fence::operator_stop(&app, &agent).await;
         server::shutdown(&app).await;
         let receipt = result.map_err(|_| {

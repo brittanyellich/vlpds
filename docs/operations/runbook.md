@@ -316,6 +316,10 @@ required. Disabling the review listener alone does not revoke grants.
    there are no other writers. Keep the original service environment,
    node identity, storage configuration and key references. Leave review
    unset and the adapter stopped. Do not pass secrets on the command line.
+   The command refuses any existing lease for this node, even if it looks
+   expired. After a crash, use normal server recovery and clean shutdown.
+   Never bypass a refusal by changing the node ID or deleting the lease.
+   This check cannot detect other node IDs or replace exclusive access.
 3. From the service account on the host, invoke the same binary with the
    normal persistent storage flags plus the two flags below. The example
    assumes the service configuration is supplied through its environment.

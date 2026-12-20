@@ -51,7 +51,20 @@ impl PrivateProof {
 struct PeerListener {
     socket: ProofSocket,
     uid: u32,
+    failure: tokio::sync::mpsc::Sender<std::io::Error>,
 }
+// Axum's Listener cannot return an error. Hand a terminal failure to the
+// supervisor and stop accepting until it drops this listener.
+async fn accept_error(failure: &tokio::sync::mpsc::Sender<std::io::Error>, error: std::io::Error) {
+    use std::io::ErrorKind::*;
+    if matches!(error.kind(), Interrupted | ConnectionAborted | ConnectionReset | WouldBlock) {
+        tokio::task::yield_now().await;
+        return;
+    }
+    let _ = failure.try_send(error);
+    std::future::pending::<()>().await;
+}
+
 impl axum::serve::Listener for PeerListener {
     type Io = tokio::net::UnixStream;
     type Addr = tokio::net::unix::SocketAddr;
@@ -62,7 +75,7 @@ impl axum::serve::Listener for PeerListener {
                     return (stream, addr)
                 }
                 Ok(_) => tokio::task::yield_now().await,
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                Err(error) => accept_error(&self.failure, error).await,
             }
         }
     }
@@ -98,7 +111,13 @@ impl Controller {
         {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private listener required"));
         }
-        axum::serve(PeerListener { socket, uid }, self.peer_routes(app.clone(), uid, peer).with_state(app)).await
+        let (failure, mut failed) = tokio::sync::mpsc::channel(1);
+        let listener = PeerListener { socket, uid, failure };
+        let routes = self.peer_routes(app.clone(), uid, peer).with_state(app);
+        tokio::select! {
+            result = async move { axum::serve(listener, routes).await } => result,
+            error = failed.recv() => Err(error.unwrap_or_else(|| std::io::Error::other("private listener exited"))),
+        }
     }
     fn peer_routes(self: Arc<Self>, app: Arc<App>, uid: u32, peer: Peer) -> Router<Arc<App>> {
         let limiter = self.clone();
@@ -144,6 +163,19 @@ impl Controller {
 mod tests {
     use super::*;
     use crate::agent_mounted_fixture::common::TestServer;
+
+    #[tokio::test]
+    async fn fatal_accept_failure_reaches_supervisor() {
+        use std::io::ErrorKind;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        accept_error(&tx, ErrorKind::ConnectionAborted.into()).await;
+        assert!(rx.try_recv().is_err());
+        tokio::select! {
+            _ = accept_error(&tx, ErrorKind::PermissionDenied.into()) => panic!("retried fatal error"),
+            error = rx.recv() => assert_eq!(error.unwrap().kind(),ErrorKind::PermissionDenied),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("lost fatal error"),
+        }
+    }
 
     #[tokio::test]
     async fn peer_precedes_http_and_budgets_survive_reconstruction() {

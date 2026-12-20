@@ -95,6 +95,9 @@ function fixture(t) {
       async wake(session, prompt) {
         actions.push(['turn', session, prompt])
         if (await f.trusted.allowed() !== true) throw Error('revoked')
+        // Model an authoritative check and read in one synchronous operation.
+        // A cached or awaited permission result alone cannot authorize the read.
+        if (f.access !== true) throw Error('revoked')
         const { messageId, cid } = f.message
         actions.push(['read', messageId])
         return { trial: pin.trial, session, messageId, cid }
@@ -211,5 +214,20 @@ test('a changed message cannot produce a successful receipt', async t => {
   f.arm({ enabled: true })
   f.message.cid = 'bafy' + 'c'.repeat(55)
   assert.deepEqual(await f.stream.push(frame()), ['review'])
+  assert.equal(f.rows()[0].state, 'claimed')
+})
+
+test('revocation after the final asynchronous permission result prevents the read', async t => {
+  const f = fixture(t)
+  f.arm({ enabled: true })
+  let checks = 0
+  f.trusted.allowed = async () => {
+    const snapshot = f.access
+    if (++checks === 2) queueMicrotask(() => { f.access = false })
+    return snapshot
+  }
+  assert.deepEqual(await f.stream.push(frame()), ['review'])
+  assert.equal(checks, 2)
+  assert.deepEqual(f.actions, [['turn', pin.session, instruction]])
   assert.equal(f.rows()[0].state, 'claimed')
 })

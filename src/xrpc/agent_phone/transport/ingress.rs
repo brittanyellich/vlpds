@@ -91,7 +91,9 @@ impl axum::serve::Listener for PeerListener {
 }
 impl Controller {
     fn account_routes(self: Arc<Self>, app: &Arc<App>) -> Router {
-        self.review_routes()
+        self.clone()
+            .review_routes()
+            .merge(self.enrollment.clone().account(self.clone()))
             .with_state(app.clone())
             .layer(axum::middleware::from_fn_with_state(app.ratelimit.clone(), crate::ratelimit::layer))
     }
@@ -134,7 +136,12 @@ impl Controller {
                 async move {
                     use axum::response::IntoResponse;
                     let (allowed, operation) = match (request.method(), request.uri().path()) {
-                        (&axum::http::Method::POST, "/private/chat/prove") => (Peer::Host, "prove"),
+                        (
+                            &axum::http::Method::POST,
+                            "/private/chat/prove"
+                            | "/private/chat/enrollment/challenge"
+                            | "/private/chat/enrollment/prove",
+                        ) => (Peer::Host, "prove"),
                         (&axum::http::Method::POST, "/private/chat/start") => (Peer::Bridge, "start"),
                         (&axum::http::Method::POST, "/private/chat/authorize") => (Peer::Bridge, "authorize"),
                         _ => return next.run(request).await,
@@ -157,7 +164,7 @@ impl Controller {
                 }
             });
         match peer {
-            Peer::Host => Router::new().route("/private/chat/prove", post(prove)),
+            Peer::Host => self.enrollment.clone().private().route("/private/chat/prove", post(prove)),
             Peer::Bridge => Router::new()
                 .route("/private/chat/start", post(start))
                 .route("/private/chat/authorize", post(authorize)),
@@ -270,9 +277,14 @@ mod tests {
             use tower::ServiceExt;
             let account = make().account_routes(app);
             let get = |path: &str| axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
-            for path in
-                ["/private/chat/start", "/private/chat/prove", "/private/chat/authorize", "/private/chat/redeem"]
-            {
+            for path in [
+                "/private/chat/start",
+                "/private/chat/authorize",
+                "/private/chat/redeem",
+                "/private/chat/prove",
+                "/private/chat/enrollment/challenge",
+                "/private/chat/enrollment/prove",
+            ] {
                 assert_eq!(account.clone().oneshot(get(path)).await.unwrap().status(), StatusCode::NOT_FOUND);
             }
             let public = crate::server::public_router(app).merge(crate::server::public_boundary(account));
@@ -322,6 +334,11 @@ mod tests {
                 );
             }
             assert_eq!(post("unknown").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+            if role == Peer::Bridge {
+                for route in ["enrollment/challenge", "enrollment/prove"] {
+                    assert_eq!(post(route).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+                }
+            }
             for _ in 0..14 {
                 assert_eq!(post(forbidden).send().await.unwrap().status(), StatusCode::NOT_FOUND);
             }

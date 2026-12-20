@@ -256,6 +256,8 @@ mod tests {
         let owner = "did:web:owner.example";
         let issuer = "https://pds.example";
         let c = Controller {
+            #[cfg(unix)]
+            enrollment: super::super::transport::enrollment::Enrollment::new(key),
             pilot: Pilot { owner: owner.into(), agent: did.into(), host_spki_sha256: pin },
             host: HostPolicy::new(owner, did, issuer, key, pin).map_err(err)?,
             issuer: issuer.into(),

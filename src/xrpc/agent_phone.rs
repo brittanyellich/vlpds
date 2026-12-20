@@ -87,6 +87,8 @@ struct Review {
 /// Server configuration only. The client, resource and redirect are exact
 /// registered HTTPS values checked by the upstream confidential app adapter.
 pub struct Controller {
+    #[cfg(unix)]
+    enrollment: transport::enrollment::Enrollment,
     pilot: Pilot,
     host: HostPolicy,
     issuer: String,
@@ -115,7 +117,16 @@ impl Controller {
                 return Err(deny());
             }
         }
-        Ok(Self { pilot, host, issuer, client, resource, redirect })
+        Ok(Self {
+            #[cfg(unix)]
+            enrollment: transport::enrollment::Enrollment::new(key),
+            pilot,
+            host,
+            issuer,
+            client,
+            resource,
+            redirect,
+        })
     }
 
     async fn binding(&self, app: &App) -> XResult<(Vec<Cond>, [u8; 32])> {

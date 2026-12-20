@@ -517,6 +517,8 @@ mod tests {
         .into();
         let err = |e: XrpcError| e.message;
         let c = Controller {
+            #[cfg(unix)]
+            enrollment: super::super::transport::enrollment::Enrollment::new(key),
             pilot: t.pilot.clone(),
             issuer: "https://pds.example".into(),
             host: HostPolicy::new(&owner, &agent, "https://pds.example", key, t.pilot.host_spki_sha256).map_err(err)?,

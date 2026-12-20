@@ -505,8 +505,9 @@ pub const BUILTIN: [&Limit; 52] = [
 const OAUTH_IP_PATHS: [&str; 3] = ["/oauth/par", "/oauth/token", "/oauth/revoke"];
 
 /// Checked by the handler, which renders its own page on a 429.
-const OAUTH_FORM_PATHS: [&str; 5] = [
+const OAUTH_FORM_PATHS: [&str; 6] = [
     "/account/chat/ticket",
+    "/account/chat/enrollment",
     "/account/chat/review",
     "/oauth/authorize/sign-in",
     "/oauth/account/sign-in",
@@ -522,7 +523,7 @@ pub const DELETE_POINTS: u32 = 1;
 
 fn ip_route_limits(path: &str) -> &'static [&'static Limit] {
     match path {
-        "/account/chat/ticket" => &[&CHAT_TICKET_IP],
+        "/account/chat/ticket" | "/account/chat/enrollment" => &[&CHAT_TICKET_IP],
         "/xrpc/com.atproto.sync.getRepo" => &[&GET_REPO],
         "/xrpc/com.atproto.server.createAccount" | "/xrpc/vlpds.agent.provision" => &[&CREATE_ACCOUNT],
         "/xrpc/com.atproto.server.deleteAccount" => &[&DELETE_ACCOUNT],

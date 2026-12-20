@@ -128,8 +128,9 @@ function fixture(t) {
         if (row.author === author && row.room === pin.room && row.rkey === rkey &&
             row.cid === cid && row.writer === true && f.access === true) return row.text
       },
-      async metadata() {
+      async metadata(target) {
         const { room, author, rkey, cid, createdAt } = f.repo
+        if (target?.author !== author || target.rkey !== rkey || target.cid !== cid) return null
         return { room, author, rkey, cid, createdAt }
       },
       allowed: async () => f.access,
@@ -339,4 +340,23 @@ test('wall-clock expiry disarms even on a silent stream', async t => {
   assert.equal(f.trusted.nonce, null)
   assert.deepEqual(await f.stream.push(frame()), [])
   assert.equal(f.rows()[0].state, 'disarmed')
+})
+
+test('both trusted lookups require the same exact author, record key and CID', async t => {
+  const f = fixture(t)
+  f.arm({ enabled: true })
+  const expected = { author: pin.sender, rkey: sample.messageId, cid: sample.cid }
+  const calls = []
+  for (const method of ['readRoomMessage', 'metadata']) {
+    const lookup = f.trusted[method]
+    for (const field of Object.keys(expected)) {
+      assert.ok(await lookup({ ...expected, [field]: 'wrong' }) == null)
+    }
+    f.trusted[method] = target => {
+      calls.push([method, { ...target }])
+      return lookup(target)
+    }
+  }
+  assert.deepEqual(await f.stream.push(frame()), ['verified'])
+  assert.deepEqual(calls, [['readRoomMessage', expected], ['metadata', expected]])
 })

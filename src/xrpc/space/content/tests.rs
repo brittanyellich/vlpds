@@ -3,7 +3,7 @@ use crate::agent_mounted_fixture::common::TestServer;
 use crate::ratelimit::test_request;
 
 const MARKER: &str = "private-canary";
-#[cfg(feature = "mcp-document-read")]
+#[cfg(any(feature = "mcp-document-read", feature = "mcp-shared-document"))]
 const KEY: &str = "aaaaaaaaaaaaa";
 
 fn oauth(did: &str, scope: &str) -> Credentials {
@@ -23,6 +23,10 @@ fn mcp_content_scope_is_disjoint() {
     let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
     let s = scope(did);
     assert_eq!(grant(&oauth(did, &s)).is_some(), cfg!(feature = "mcp-document-read"));
+    let member = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+    let shared = s.replace("read_self", "read");
+    assert_eq!(grant(&oauth(member, &shared)).is_some(), cfg!(feature = "mcp-shared-document"));
+    assert!(grant(&oauth(member, &s)).is_none());
     let room = format!("atproto space:{ROOM}?authority={did}&skey=one&collection={MESSAGE}&action=read");
     assert_eq!(grant(&oauth(did, &room)).is_some(), cfg!(feature = "mcp-chat-read"));
     let notebook = format!("atproto space:{NOTEBOOK}?authority={did}&skey=self&collection={TASK}&action=read_self");
@@ -42,7 +46,7 @@ fn mcp_content_scope_is_disjoint() {
     }
 }
 
-#[cfg(feature = "mcp-document-read")]
+#[cfg(any(feature = "mcp-document-read", feature = "mcp-shared-document"))]
 async fn seed(app: &Arc<App>, did: &str) -> Space {
     seed_kind(app, did, KIND).await
 }
@@ -154,7 +158,7 @@ async fn mcp_content_surface_is_read_only() {
 
 // Exercise the real stored row and the final re-read with valid argument shapes.
 // Restore each fixture and prove it still works before testing the next denial.
-#[cfg(feature = "mcp-document-read")]
+#[cfg(any(feature = "mcp-document-read", feature = "mcp-shared-document"))]
 async fn denial_matrix(app: &Arc<App>, space: &Space, creds: &Credentials, params: &J) {
     use crate::xrpc::server::{ctl_changed, TAKEDOWN};
     let owner = &space.authority;

@@ -132,6 +132,7 @@ jobs:
       - run: cargo test --locked --features mcp-planner-read --lib -- xrpc::space::content
       - run: cargo test --locked --features mcp-projects-read --lib -- xrpc::space::content
       - run: cargo test --locked --features mcp-chat-read --lib -- xrpc::space::content
+      - run: cargo test --locked --features mcp-shared-document --lib -- xrpc::repo::pilot xrpc::space::content
 
   agent-contact:
     name: Local agent contact pilot

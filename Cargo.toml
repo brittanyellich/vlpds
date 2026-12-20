@@ -25,7 +25,7 @@ mcp-document-read = ["mcp-record-pilot"]
 mcp-planner-read = ["mcp-record-pilot"]
 mcp-projects-read = ["mcp-record-pilot"]
 mcp-chat-read = ["mcp-record-pilot"]
-mcp-shared-document = ["mcp-document-read"]
+mcp-shared-document = ["mcp-record-pilot"]
 default = ["jemalloc", "slatedb-metrics"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "vlsync-store/jemalloc", "dep:vlsync-heapprof"]
 # The test binary (benches) on jemalloc, the server's allocator: the system

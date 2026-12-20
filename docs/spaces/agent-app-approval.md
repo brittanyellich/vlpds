@@ -262,3 +262,16 @@ Stop or disconnect before disabling review. Removing the listener does
 not revoke access. An independent emergency stop remains a prerequisite
 for activation. The account UI must supply full session authentication
 on both the confirmation read and the submission.
+
+The existing-account flow at `/account/chat-enrollment` is for one pilot pair
+only. The owner must have authenticated on this device within five minutes
+at begin. The pending slot is in memory. Check host readiness manually
+before entering the agent password. This path supports password sign-in
+with any required factor, not passkey-only accounts. For phase 4b, provision
+coworker agents with ownership established at creation. Do not scale the
+legacy exception to additional pairs.
+
+Before activation, verify stored traces at the PDS and all surrounding
+request layers for **both** review and enrollment. Exercise wrong passwords
+and malformed POSTs using synthetic values. No passwords, factors, proofs,
+CSRF values or tokens may be retained.

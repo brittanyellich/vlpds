@@ -42,12 +42,18 @@ impl Slot {
     }
 }
 
-async fn device(app: &App, c: &Controller, owner: &Credentials, headers: &HeaderMap) -> XResult<String> {
+async fn device(app: &App, c: &Controller, owner: &Credentials, headers: &HeaderMap, fresh: bool) -> XResult<String> {
     if active_owner(app, owner).await? != c.pilot.owner || app.config.legacy_pilot.as_ref() != Some(&c.pilot) {
         return Err(deny());
     }
     let id = oauth::device_cookie_id(headers).ok_or_else(deny)?;
     let device = store::get_device(app, &id).await.map_err(|_| deny())?.ok_or_else(deny)?;
+    let mut matches = device.accounts.iter().filter(|a| a.did == c.pilot.owner);
+    let authenticated = matches.next().ok_or_else(deny)?.authenticated_at;
+    let age = crate::oauth::util::now_secs().checked_sub(authenticated).ok_or_else(deny)?;
+    if matches.next().is_some() || age < 0 || (fresh && age >= 300) {
+        return Err(deny());
+    }
     if device.id != id || !oauth::device_accounts(app, &device).await.iter().any(|(did, _)| did == &c.pilot.owner) {
         return Err(deny());
     }
@@ -66,7 +72,7 @@ async fn intent(
     Auth(owner): Auth,
     headers: HeaderMap,
 ) -> XResult<Response> {
-    let id = device(&app, &c, &owner, &headers).await?;
+    let id = device(&app, &c, &owner, &headers, true).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({"pilot":c.pilot,"csrf":begin_csrf(&app,&c,&id)?})),
@@ -95,8 +101,8 @@ async fn decision(
     {
         return Err(deny());
     }
-    let id = device(&app, &c, &owner, &headers).await?;
     let Form(f) = body.map_err(|_| deny())?;
+    let id = device(&app, &c, &owner, &headers, f.decision == "begin").await?;
     let no_store = [(header::CACHE_CONTROL, "no-store")];
     let mut slot = e.slot.try_lock().map_err(|_| deny())?;
     match f.decision.as_str() {
@@ -110,6 +116,14 @@ async fn decision(
             let csrf = complete_csrf(&app, &id, &pending);
             *slot = Some(Slot { pending, opened, csrf: csrf.clone(), signature: None });
             Ok((no_store, Json(serde_json::json!({"csrf":csrf}))).into_response())
+        }
+        "ready" if f.password.is_none() && f.factor.is_none() => {
+            let current = slot
+                .as_ref()
+                .filter(|s| s.valid() && s.csrf == f.csrf && s.csrf == complete_csrf(&app, &id, &s.pending))
+                .ok_or_else(deny)?;
+            let status = if current.signature.is_some() { StatusCode::NO_CONTENT } else { StatusCode::ACCEPTED };
+            Ok((status, no_store).into_response())
         }
         "confirm" => {
             let current = slot
@@ -236,11 +250,21 @@ mod tests {
         };
         let begin = format!("decision=begin&csrf={}", begin_csrf(app, &c, "dev-example").map_err(err)?);
         assert!(!call(begin.clone(), "https://foreign.example").await.unwrap().status().is_success());
+        for age in [300, 3600, -3600] {
+            let mut stale = device.clone();
+            stale.accounts[0].authenticated_at = crate::oauth::util::now_secs() - age;
+            store::put_device(app, &stale).await.map_err(|e| e.description)?;
+            assert!(!call(begin.clone(), &c.issuer).await.unwrap().status().is_success());
+            assert!(e.slot.lock().await.is_none());
+        }
+        store::put_device(app, &device).await.map_err(|e| e.description)?;
         let response = call(begin.clone(), &c.issuer).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let result: serde_json::Value =
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
         assert_eq!(result.as_object().unwrap().len(), 1);
+        let ready = format!("decision=ready&csrf={}", result["csrf"].as_str().unwrap());
+        assert_eq!(call(ready.clone(), &c.issuer).await.unwrap().status(), StatusCode::ACCEPTED);
         let confirm = format!("decision=confirm&csrf={}&password=wrong", result["csrf"].as_str().unwrap());
         assert!(!call(begin, &c.issuer).await.unwrap().status().is_success());
         assert!(!call(confirm.clone(), &c.issuer).await.unwrap().status().is_success());
@@ -251,6 +275,7 @@ mod tests {
         let sig = host.sign(&challenge);
         assert_eq!(sign(sig.as_ref()).await.map_err(err)?, StatusCode::NO_CONTENT);
         assert!(sign(sig.as_ref()).await.is_err());
+        assert_eq!(call(ready, &c.issuer).await.unwrap().status(), StatusCode::NO_CONTENT);
         assert!(!call("decision=confirm&csrf=bad&password=wrong".into(), &c.issuer)
             .await
             .unwrap()

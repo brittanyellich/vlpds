@@ -39,3 +39,13 @@ atproto space:social.crate.projects.boardSpace?authority=<authority-did>&skey=<s
 ```
 
 Pin the internal board ID, event key and CID in the trusted client. The Space grant covers self-authored records in that Space, which may contain several board IDs. Call `read_own_project_revision` with one `rkey` (board ID, hyphen and positive safe integer revision) and its `cid`. Only the revision number is returned. No catalog, operation, other author's event or board listing is returned. Stored records are capped at 32 KiB. Active local accounts, unrestricted member policy, record visibility and explicit read membership for non-owners are checked before reading and again before release.
+
+## One personal Planner task
+
+Enable `mcp-planner-read` only for a separately consented, existing personal notebook. Pin the authenticated account's own DID, exact notebook key, task TID and expected CID in the trusted client. Use `self` only if it is the intended notebook. The pilot accepts keys of 1–128 ASCII letters, digits, underscores or hyphens.
+
+```
+atproto space:social.crate.planner.notebook?authority=<reader-did>&skey=<notebook-key>&collection=social.crate.planner.task&action=read_self
+```
+
+The underlying Space read permission covers self-authored records across the notebook. The MCP tool `read_own_task_cid` accepts exactly one `rkey` and `cid`. It checks the stored CID and content hash, task type, required title and status, and returns only the verified CID. Limits are 32 KiB stored CBOR and 256 UTF-8 bytes for the title. It rechecks the record, personal policy, active account and takedown state before release. Shared notebooks are excluded. There is no enumeration, task body output, notebook creation or write.

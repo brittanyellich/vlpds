@@ -27,7 +27,12 @@ use base64::Engine;
 use vlatproto::cbor::JsonValue;
 use vlatproto::tid::Tid;
 
-#[cfg(any(feature = "mcp-document-read", feature = "mcp-chat-read", feature = "mcp-projects-read"))]
+#[cfg(any(
+    feature = "mcp-document-read",
+    feature = "mcp-chat-read",
+    feature = "mcp-projects-read",
+    feature = "mcp-planner-read"
+))]
 pub(super) mod content;
 
 pub fn routes() -> Router<Arc<App>> {

@@ -213,3 +213,55 @@ async fn denial_matrix(app: &Arc<App>, space: &Space, creds: &Credentials, param
         assert!(run(app, creds, space, params).await == baseline);
     }
 }
+
+#[cfg(feature = "mcp-shared-document")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_content_shared_rechecks_membership_and_fails_closed() {
+    let s = TestServer::spawn_with(|c| c.spaces = true).await;
+    let owner = s.create_account("owner").await.did;
+    let member = s.create_account("member").await.did;
+    let app = &s.app;
+    let space = seed(app, &owner).await;
+    let scope = scope(&owner).replace("read_self", "read");
+    let creds = oauth(&member, &scope);
+    assert_eq!(grant(&creds).unwrap().uri, space.uri);
+    assert_eq!(list(&space, &member)["tools"][0]["name"], SHARED);
+    let mut params = put(app, &space, &owner, COLLECTION, KEY, json!({"$type":COLLECTION,"markdown":MARKER})).await;
+    params["name"] = json!(SHARED);
+    denied(run(app, &creds, &space, &params).await);
+    let p = app.partition(&owner).ok().unwrap();
+    let k = state::space_member_key(&owner, &space.sid, &member);
+    let membership = |read| crate::space::rows::MemberRow { read, write: false }.encode();
+    p.db.put(&k, membership(true)).await.unwrap();
+    assert!(run(app, &creds, &space, &params).await == json!({"content":[{"type":"text","text":MARKER}]}));
+    denial_matrix(app, &space, &creds, &params).await;
+    for (field, value) in [("rkey", json!([KEY, KEY])), ("author", json!(member))] {
+        let mut bad = params.clone();
+        bad["arguments"][field] = value;
+        denied(run(app, &creds, &space, &bad).await);
+    }
+    let mut big = put(
+        app,
+        &space,
+        &owner,
+        COLLECTION,
+        "ccccccccccccc",
+        json!({"$type":COLLECTION,"markdown":MARKER.repeat(2048)}),
+    )
+    .await;
+    big["name"] = json!(SHARED);
+    denied(run(app, &creds, &space, &big).await);
+    let removed = std::cell::Cell::new(false);
+    let result = read(app, &creds, &space, &params, async {
+        p.db.delete(&k).await.unwrap();
+        removed.set(true);
+    })
+    .await;
+    assert!(removed.get() && result.is_none());
+    for value in [membership(false), Bytes::from_static(b"corrupt")] {
+        p.db.put(&k, value).await.unwrap();
+        denied(run(app, &creds, &space, &params).await);
+    }
+    p.db.delete(&k).await.unwrap();
+    denied(run(app, &creds, &space, &params).await);
+}

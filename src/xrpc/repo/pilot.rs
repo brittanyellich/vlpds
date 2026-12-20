@@ -103,7 +103,10 @@ pub(in crate::xrpc) async fn handle(
             return revision(app, creds, space, id, &req["params"]).await;
         }
         #[cfg(feature = "mcp-document-read")]
-        "tools/list" if content_only => crate::xrpc::space::content::list(),
+        "tools/list" if content_only => {
+            let Some(space) = content else { return StatusCode::FORBIDDEN.into_response() };
+            crate::xrpc::space::content::list(&space, did)
+        }
         #[cfg(feature = "mcp-document-read")]
         "tools/call" if content_only => {
             let Some(space) = content else { return StatusCode::FORBIDDEN.into_response() };

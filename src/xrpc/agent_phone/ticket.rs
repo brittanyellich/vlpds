@@ -30,12 +30,19 @@ impl Stored {
 // consume the exact stored bytes in its own challenge transaction.
 pub(in crate::xrpc) struct Permit {
     pilot: Pilot,
+    owner_epoch: String,
     raw: Bytes,
     stored: Stored,
 }
 impl Permit {
-    pub(in crate::xrpc) fn consume(self, owner: &str, agent: &str) -> XResult<(Cond, Op)> {
-        if self.pilot.owner != owner || self.pilot.agent != agent || !self.stored.current(server::now_secs()) {
+    pub(in crate::xrpc) async fn consume(self, app: &App, owner: &str, agent: &str) -> XResult<(Cond, Op)> {
+        // The owner partition cannot join the agent CAS. Re-read immediately
+        // before reservation and check again at decision and pickup.
+        if server::auth_epoch(app, owner).await? != self.owner_epoch
+            || self.pilot.owner != owner
+            || self.pilot.agent != agent
+            || !self.stored.current(server::now_secs())
+        {
             return Err(deny());
         }
         Ok((Cond::eq(KEY, Some(self.raw)), Op::put(KEY, None)))
@@ -97,7 +104,7 @@ impl Controller {
         {
             return Err(deny());
         }
-        Ok(Permit { pilot: self.pilot.clone(), raw, stored })
+        Ok(Permit { owner_epoch: t.owner_epoch.clone(), pilot: self.pilot.clone(), raw, stored })
     }
 }
 

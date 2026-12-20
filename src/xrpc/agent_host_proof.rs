@@ -196,7 +196,7 @@ impl HostPolicy {
         guards.extend(barrier);
         ops.push(Op::put(SLOT, Some(slot)));
         if let Some(permit) = permit {
-            let (guard, op) = permit.consume(&self.owner, &self.agent)?;
+            let (guard, op) = permit.consume(app, &self.owner, &self.agent).await?;
             guards.push(guard);
             ops.push(op);
         }

@@ -626,6 +626,10 @@ mod tests {
         assert!(c.reserve(app, secret, [3; 32], [2; 32]).await.is_err());
         assert!(c.reserve(app, secret, [1; 32], [3; 32]).await.is_err());
         let (_, mut changed) = c.proposal(app, [1; 32], [2; 32]).await.map_err(|e| e.message).unwrap();
+        let epoch = changed.owner_epoch.clone();
+        changed.owner_epoch.push('x');
+        assert!(c.permit(app, secret, &changed).await.is_err());
+        changed.owner_epoch = epoch;
         changed.incarnation[0] ^= 1;
         assert!(c.permit(app, secret, &changed).await.is_err());
         let start = || {

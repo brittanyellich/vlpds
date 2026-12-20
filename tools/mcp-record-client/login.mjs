@@ -181,9 +181,9 @@ async function authorize(base, did, use, signal, ready) {
   if (!ready) console.error('Profile URI and CID matched. Local session cleared and revocation requested.')
 }
 
-export async function withGrant(base, did, requested, limited, use, signal, ready) {
+export async function withGrant(base, did, requested, limited, use, signal, ready, port = 0) {
   const server = createServer()
-  server.listen(0, '127.0.0.1')
+  server.listen(port, '127.0.0.1')
   await once(server, 'listening')
   const origin = 'http://127.0.0.1:' + server.address().port
   const start = '/' + randomUUID()

@@ -84,13 +84,13 @@ pub async fn initialize(app: &App, owner: &str, agent: &str) -> XResult<()> {
 /// The caller authenticates a current full owner session and checks CSRF.
 pub async fn stop(app: &App, credentials: &Credentials, agent: &str) -> XResult<()> {
     let Credentials::Session { did } = credentials else { return Err(denied()) };
-    stop_for_owner(app, did, agent).await
+    stop_for_owner(app, did, agent, None).await
 }
 
-async fn stop_for_owner(app: &App, did: &str, agent: &str) -> XResult<()> {
+async fn stop_for_owner(app: &App, did: &str, agent: &str, expected: Option<[u8; 32]>) -> XResult<()> {
     loop {
         let (prior, mut row) = read(app, agent).await?;
-        if row.owner != did {
+        if row.owner != did || expected.is_some_and(|id| row.incarnation != id) {
             return Err(denied());
         }
         if row.stopped && row.legacy_revoked {
@@ -123,14 +123,25 @@ async fn stop_for_owner(app: &App, did: &str, agent: &str) -> XResult<()> {
 /// Resolve the principal from durable enrollment rather than fabricating
 /// session credentials. The completion marker is scoped to this incarnation.
 pub async fn operator_stop(app: &App, agent: &str) -> XResult<serde_json::Value> {
-    use sha2::{Digest, Sha256};
     if !vlatproto::syntax::valid_did(agent) {
         return Err(denied());
     }
     let (_, prior) = read(app, agent).await?;
-    stop_for_owner(app, &prior.owner, agent).await?;
+    complete_stop(app, &prior.owner, agent, prior.incarnation).await
+}
+
+// The account handler supplies the authenticated owner and reviewed incarnation.
+// Do not resolve the caller from the target as the offline CLI does.
+pub(crate) async fn complete_stop(
+    app: &App,
+    owner: &str,
+    agent: &str,
+    incarnation: [u8; 32],
+) -> XResult<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    stop_for_owner(app, owner, agent, Some(incarnation)).await?;
     let (stopped, row) = read(app, agent).await?;
-    if !row.stopped || !row.legacy_revoked || row.incarnation != prior.incarnation || row.owner != prior.owner {
+    if !row.stopped || !row.legacy_revoked || row.incarnation != incarnation || row.owner != owner {
         return Err(denied());
     }
     let reference = hex::encode(Sha256::digest(&stopped));
@@ -152,6 +163,12 @@ pub async fn operator_stop(app: &App, agent: &str) -> XResult<serde_json::Value>
         }
     }
     Ok(serde_json::json!({"agent":agent,"status":"stopped","oauth":"revoked","reference":reference}))
+}
+
+/// Unlike approval, a stop retry must work after a partial cleanup.
+pub(crate) async fn stop_incarnation(app: &App, agent: &str, owner: &str) -> XResult<[u8; 32]> {
+    let (_, row) = read(app, agent).await?;
+    (row.owner == owner).then_some(row.incarnation).ok_or_else(denied)
 }
 
 pub(crate) async fn review_barrier(app: &App, agent: &str, owner: &str) -> XResult<(Cond, [u8; 32])> {

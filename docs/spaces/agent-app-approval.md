@@ -275,3 +275,20 @@ Before activation, verify stored traces at the PDS and all surrounding
 request layers for **both** review and enrollment. Exercise wrong passwords
 and malformed POSTs using synthetic values. No passwords, factors, proofs,
 CSRF values or tokens may be retained.
+
+### Stop from Account → Security
+
+On the PDS that holds the enrollment, open Account → Security, paste the
+agent DID from the trusted enrollment record and choose **Review stop**.
+Check the owner and agent DIDs before choosing **Stop agent**. This blocks
+direct sign-in and revokes the agent’s PDS sessions across applications.
+Previously issued credentials at other services can remain usable until
+expiry. There is no resume action here.
+
+This uses the ordinary account router even with Chat review disabled.
+Both steps require the full active owner session and a matching signed-in
+browser device. Revocation does not require the short enrollment recency
+window. Neither a review nor cancellation changes access. If completion
+is uncertain, repeat with the same DID to finish cleanup. Escalate to the
+operator if the account service cannot confirm the stop. Keep the separate
+takedown and offline recovery procedure available.

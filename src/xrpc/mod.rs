@@ -2,6 +2,7 @@
 //! `routes()`. Shared state, errors and auth helpers live here.
 
 mod account_stats;
+mod account_stop;
 mod admin;
 pub mod admin_audit;
 mod admin_tools;
@@ -351,6 +352,7 @@ pub fn router(app: Arc<App>) -> Router {
             None => Router::new(),
         })
         .merge(proxy::routes())
+        .merge(account_stop::routes())
         .merge(oauth::routes())
         .merge(federated::routes())
         .merge(theme::routes())

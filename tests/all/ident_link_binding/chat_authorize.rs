@@ -173,6 +173,9 @@ async fn disconnect_denies_the_next_action() -> Result<(), String> {
             serde_json::from_value(serde_json::from_slice::<J>(&challenge).unwrap()["commitment"].clone()).unwrap(),
         );
         c.verify_host(app, host.sign(&challenge).as_ref()).await.map_err(err)?;
+        // Missing proof cannot burn owner consent. The same review remains usable.
+        let early = csrf(c.page(app, &auth, &headers).await.map_err(err)?).await;
+        assert!(c.decide(app, &auth, &headers, Decision { csrf: &early, approve: true }, &signed).await.is_err());
         // Obtain a nonce from a real request on this exact connection.
         assert_eq!(spaces_status(&s, &key, &access).await, 200);
         let bind = |digest: &[u8; 32]| {

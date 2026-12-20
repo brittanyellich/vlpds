@@ -327,16 +327,20 @@ impl Controller {
         {
             return Err(deny());
         }
-        let (mut review, raw, guards) = self.load(app).await?;
+        let (mut review, raw, mut guards) = self.load(app).await?;
         if self.browser(app, owner, headers, &review).await? != form.csrf {
             return Err(deny());
         }
         let p = &self.pilot;
         if form.approve {
+            // A delayed participant proof must leave the request open for retry.
+            // Refusal remains available even without a participant.
+            let participant = review.participant.as_ref().ok_or_else(deny)?;
             auth.verify(app, &p.owner, &review.terms.owner_epoch, review.terms.digest()?).await?;
             if !matches!(observe(app, &p.agent, &p.owner).await.status, PairStatus::Verified { .. }) {
                 return Err(deny());
             }
+            guards.push(participant.guard(app, self, review.terms.oauth_request).await?);
             self.consume_owner(app, &review.terms).await?;
         }
         review.proposed = Some(form.approve);

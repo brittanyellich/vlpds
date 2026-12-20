@@ -2213,6 +2213,8 @@ async fn refresh_grant(
         return Err(OAuthError::invalid_dpop_proof("DPoP proof does not match the expected JKT"));
     }
     let now = now_secs();
+    #[cfg(feature = "mcp-vault-list")]
+    super::vault_gate::network(app, &s, ip.as_deref().and_then(|value| value.parse().ok())).await;
     if now - s.created_at > client.session_lifetime() {
         store::delete_session(app, &s.did, &s.id).await?;
         return Err(OAuthError::invalid_grant("Session expired"));
@@ -2248,6 +2250,18 @@ async fn revoke(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Resp
     }
 }
 
+async fn withdraw_session(app: &App, did: &str, sid: &str) -> Result<(), OAuthError> {
+    #[cfg(feature = "mcp-vault-list")]
+    let card = sid.starts_with(super::vault_gate::PREFIX)
+        && store::get_session(app, did, sid).await?.is_some_and(|s| s.id == sid && s.did == did);
+    store::delete_session(app, did, sid).await?;
+    #[cfg(feature = "mcp-vault-list")]
+    if card {
+        super::vault_gate::closed(app, did, sid, "grant_revoked").await;
+    }
+    Ok(())
+}
+
 async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(), OAuthError> {
     let p = parse_params(headers, body)?;
     let tok =
@@ -2262,14 +2276,14 @@ async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(),
     if let Some(r) = store::parse_refresh_token(tok) {
         if let Some(s) = store::get_session(app, &r.did, &r.session_id).await? {
             if r.authentic(&k.refresh, &s) && s.client_id == client.id {
-                store::delete_session(app, &s.did, &s.id).await?;
+                withdraw_session(app, &s.did, &s.id).await?;
             }
         }
     } else if let Ok(jwt) = k.server.verify(tok, "at+jwt") {
         if let (Some(did), Some(sid)) = (jwt.claim_str("sub"), jwt.claim_str("sid")) {
             if let Some(s) = store::get_session(app, did, sid).await? {
                 if s.client_id == client.id {
-                    store::delete_session(app, did, sid).await?;
+                    withdraw_session(app, did, sid).await?;
                 }
             }
         }
@@ -2279,7 +2293,7 @@ async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(),
         if let Some(req) = store::get_request(app, &rid).await? {
             if code_matches(&req, tok) && req.client_id == client.id {
                 if let Some((did, sid)) = &req.consumed {
-                    store::delete_session(app, did, sid).await?;
+                    withdraw_session(app, did, sid).await?;
                 }
                 store::put_request(app, &rid, None).await?;
             }
@@ -2451,6 +2465,13 @@ pub(super) async fn verify_dpop_session(app: &App, token: &str, parts: &Parts) -
             if s.id.starts_with("ses-vault1-") {
                 #[cfg(not(feature = "mcp-vault-list"))]
                 return Err(dpop_fail("invalid_token", "Access denied"));
+                #[cfg(feature = "mcp-vault-list")]
+                super::vault_gate::network(
+                    app,
+                    &s,
+                    crate::ratelimit::request_client_ip(&parts.headers, &parts.extensions, &app.ratelimit.trusted),
+                )
+                .await;
                 #[cfg(feature = "mcp-vault-list")]
                 if parts.uri.path() != "/mcp" || super::vault_gate::guard(app, &s).await.is_none() {
                     let _ = super::vault_gate::authorize(app, &s, "denied", "").await;
@@ -3080,7 +3101,7 @@ async fn account_revoke(State(app): AppState, headers: HeaderMap, body: AxBytes)
             "You are not signed in to that account on this device.",
         );
     }
-    if let Err(e) = store::delete_session(&app, &did, &sid).await {
+    if let Err(e) = withdraw_session(&app, &did, &sid).await {
         return server_error_page(&app, "Error", &e.description);
     }
     redirect_to("/oauth/account")
@@ -3143,7 +3164,7 @@ async fn xrpc_revoke_session(
     if store::get_session(&app, &did, &inp.id).await.map_err(|e| XrpcError::internal(e.description))?.is_none() {
         return Err(XrpcError::bad("SessionNotFound", "no such OAuth session"));
     }
-    store::delete_session(&app, &did, &inp.id).await.map_err(|e| XrpcError::internal(e.description))?;
+    withdraw_session(&app, &did, &inp.id).await.map_err(|e| XrpcError::internal(e.description))?;
     Ok(Json(json!({})))
 }
 

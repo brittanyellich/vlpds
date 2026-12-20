@@ -311,12 +311,12 @@ pub fn check_proof(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use p256::ecdsa::signature::Signer;
     use p256::elliptic_curve::Generate;
 
-    fn proof(sk: &SigningKey, htm: &str, htu: &str, nonce: Option<&str>, ath: Option<&str>) -> String {
+    pub(crate) fn proof(sk: &SigningKey, htm: &str, htu: &str, nonce: Option<&str>, ath: Option<&str>) -> String {
         let jwk = key_to_jwk(sk.verifying_key());
         let header = json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": jwk});
         let mut payload =

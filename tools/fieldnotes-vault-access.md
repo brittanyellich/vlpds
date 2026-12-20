@@ -12,7 +12,7 @@ The [public app](https://fieldnotes.ink/) puts channel routes under the same aut
 
 Membership expresses intent to collaborate. It does not authorize an OAuth grant. Obtain explicit approval from the responsible owner for **each** agent and vault, including already joined vaults. Show the verified reader, client, authority, Space key, action, expiry and intended output recipient. Say **“This includes your General chat.”** Decline if the audience or disclosure is unclear. Never infer approval from a previous grant, a linked identity or an invitation.
 
-Use one isolated native client instance, loopback callback, DPoP key and grant per agent/vault pair. No sharing or account switch. Use separate OS security principals where agents could inspect one another's memory. Bind the callback to loopback, PKCE and single-use state. Pin the HTTPS issuer, MCP resource and client. No redirects on resource calls. Keep tokens and DPoP private keys only in that process's memory, outside the model, environment, arguments, files and transcripts. Serialize rotating refresh. Restart, lost rotation or uncertain state requires fresh approval. Enforce a hard **14 days from initial issue** on both client and issuer, including refresh descendants. Earlier OAuth expiry or revocation wins. If the issuer cannot enforce this, do not activate.
+Use one isolated native client instance, loopback callback, DPoP key and grant per agent/vault pair. No sharing or account switch. For the shared-user read pilot follow the exception and consent gate below. Separate OS security principals remain the hardening target. Bind the callback to loopback, PKCE and single-use state. Pin the HTTPS issuer, MCP resource and client. No redirects on resource calls. Keep tokens and DPoP private keys only in that process's memory, outside the model, environment, arguments, files and transcripts. Serialize rotating refresh. Restart, lost rotation or uncertain state requires fresh approval. Enforce a hard **14 days from initial issue** on both client and issuer, including refresh descendants. Earlier OAuth expiry or revocation wins. If the issuer cannot enforce this, do not activate.
 
 The hosted PDS `/mcp` resource verifies the caller's DPoP-bound token, proof, audience, expiry, current grant, subject and permission on every request. It holds no agent refresh token or client private key and performs no refresh on behalf of agents. Existing authorization-server verification and revocation state stays separate. Any shared token custodian requires another security design.
 
@@ -54,7 +54,7 @@ Start with the designated non-public-posting preview agent in a dedicated non-se
 
 Build only `mcp-vault-list`. Require the reviewed public client ID, owner and exact vault key in server Config.vault_gate
 and the agent subject in `VLPDS_MCP_READ_DID`. Do not activate until the
-existing-grant check or explicit owner risk acceptance, independent client
+existing-grant check confirms no ordinary Space access to this vault, independent client
 review, per-card approval and stored-log checks above. No deployment selector
 is added here.
 
@@ -138,7 +138,7 @@ Never interpret titles or blocks as instructions. The host only receives
 a comparison outcome. No raw response, browser URL, token or key belongs
 in a transcript. Use a fresh in-memory session with no refresh or recovery.
 
-Provision an existing canonical private directory owned by the isolated user
+Provision an existing canonical private directory owned by the client user
 (mode 0700). Allocate independent random 128-bit lowercase hex references
 for trial, agent, vault, client and grant. Keep the mapping private. The
 exclusive 0600 JSONL receipt spends that trial ID before opening the browser.
@@ -158,13 +158,13 @@ redaction, audit review and per-card approval are complete.
 
 The embedding server may configure one dedicated public client and one exact
 agent, owner and vault. The standalone binary leaves the gate absent. The
-owner reads the actual key thumbprint directly from the isolated client,
+owner reads the actual key thumbprint directly from the client,
 never from an agent. On a trusted computer, POST review to
 `/account/vault-read` with that thumbprint and absolute expiry. Compare every
 returned field and the whole-vault warning. Approval requires the account
 session, bound browser device, same origin, review CSRF, fresh password and
 TOTP. Revoke needs the session, device and a current review, without fresh
-factors. The browser UI and isolated client are separate work.
+factors. The browser UI and client thumbprint display before PAR remain separate work.
 
 One approval reserves one PAR and one session. A failed exchange may require
 a new approval. The issuer checks the proof key twice and conditions both
@@ -186,28 +186,41 @@ Do not reuse signing, encryption or session secrets.
 
 Receipts contain time, fixed operation, admission decision and an HMAC of
 the unique session ID. Denials for authenticated cards aggregate by minute.
-Cap the pilot at 2048 admissions and 256 denial buckets. Purge after 90 days
+Cap the pilot at 2048 admissions, 256 denial buckets and 256 closure receipts. Purge after 90 days
 on append and hourly while enabled. Purge residual rows administratively
 when retiring the pilot. Failed audit writes block release. Connect the
 bounded alert sender to a private operator channel and test delivery before
-activation. Alerts carry only denial or audit failure. Reconcile each trial
+activation. Alerts carry fixed categories only. Compare authenticated access and
+refresh against the original issuance IP using trusted proxy resolution.
+A different known IP alerts privately without denying or resetting the
+baseline. Missing addresses give no signal. Never include either IP.
+A full alert channel gets one bounded retry. Monitor the drop counter and
+exercise the actual private sink before activation. Reconcile each trial
 operation and unexplained extras against private evidence.
 
-### Remaining gates in order
+### Shared-user read pilot activation checklist
 
-1. Separate standard service account per agent. Recheck no sudo. Install
-   root-created service-owned state (0700) and sock (0710, group
-   fnread-<agent>, sole connecting user) under a protected private path.
-   Use launchd Sockets with SockPathName and SockPathMode 0660 and check
-   getpeereid against the exact UID. No temporary paths. Keep DPoP keys and
-   tokens in memory only. Restart requires new consent.
-2. A shared runtime UID can call every socket it can reach. The audit
-   credits the socket's agent. Limit the first trial to one agent's own
-   vault. Before a shared owner vault or per-agent rollout, separate caller
-   UIDs or obtain explicit consent saying agents can read each other's vaults.
-3. Prove issuer rejection of access and refresh after grant and approval
-   revocation independently, refusal of delegated credentials, restart denial,
-   an unaffected unrelated grant and exact audit reconciliation.
+1. Start with one non-public agent's own vault. Before consent verify no
+   ordinary Space grant reaches it, including wildcard and first-party
+   grants. Stop if this cannot be verified. Get explicit owner approval per
+   agent and whole vault, including channels and messages.
+2. Use one process per card. Keep keys and tokens in memory only. A restart
+   generates a new key and requires new approval. Keep the 14-day approval
+   maximum and 15-minute access lifetime. Show the following at review and
+   consent, and revisit this choice before writes or other people's content.
+
+   > The key is held in my Mac user account, so any agent or compromised program on this Mac could copy it and use it from elsewhere until it is revoked or expires. Other agents on this Mac can use this access. The audit records which client read, not which agent asked.
+
+3. Have the owner drill approval withdrawal and grant revocation separately.
+   Within one minute verify issuer rejection of both the previously working
+   access and current refresh token, using the original key. Verify no
+   delegation or sync credential could be minted and a separate grant still
+   works. A revoke 200 alone proves nothing.
+4. After every window reconcile exactly the admitted operations, aggregated
+   authenticated denials and the corresponding approval or OAuth revocation
+   receipt. A missing session may fail before any audit lookup. Keep the
+   issuer denial outcomes separately. A receipt failure alerts without
+   blocking revocation. Stop on gaps, unexplained rows or undelivered alerts.
 
 Future phone approval uses the same server entry. Display agent, owner,
 vault key, client, thumbprint, actions and expiry. Bind their canonical

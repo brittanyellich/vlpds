@@ -186,7 +186,7 @@ async fn exercise(takedown: bool) -> Result<(), String> {
         let early = csrf(c.page(app, &auth, &headers).await.map_err(err)?).await;
         assert!(c.decide(app, &auth, &headers, Decision { csrf: &early, approve: true }, &signed).await.is_err());
         // Obtain a nonce from a real request on this exact connection.
-        assert_eq!(spaces_status(&s, &key, &access).await, 200);
+        assert_eq!(spaces_status(&s, &key, &access, "invalid_token").await, 200);
         let bind = |digest: &[u8; 32]| {
             let path = format!("/account/chat/participant/{}", util::b64u(digest));
             axum::http::Request::post(&path)
@@ -223,7 +223,7 @@ async fn exercise(takedown: bool) -> Result<(), String> {
     let [(grant, first, key, access), (other, second, other_key, other_access)] = families.as_slice() else { panic!() };
     assert_ne!(first, second);
     let control = || c.authorize_session(app, &other.access, "history");
-    let direct = |key, token| spaces_status(&s, key, token);
+    let direct = |key, token| spaces_status(&s, key, token, if takedown { "AccountTakedown" } else { "invalid_token" });
     assert_eq!(direct(key, access).await, 200);
     assert_eq!(direct(other_key, other_access).await, 200);
     assert_eq!(serde_json::to_value(control().await.map_err(err)?).unwrap()["oauth"], util::b64u(second));
@@ -258,7 +258,7 @@ async fn exercise(takedown: bool) -> Result<(), String> {
     Ok(())
 }
 
-async fn spaces_status(s: &TestServer, key: &DpopKey, token: &str) -> u16 {
+async fn spaces_status(s: &TestServer, key: &DpopKey, token: &str, expected_denial: &str) -> u16 {
     let path = "/xrpc/com.atproto.space.listSpaces";
     for attempt in 0..2 {
         let response = reqwest::Client::builder()
@@ -278,7 +278,7 @@ async fn spaces_status(s: &TestServer, key: &DpopKey, token: &str) -> u16 {
             continue;
         }
         if status == 401 {
-            assert_eq!(body["error"], "invalid_token");
+            assert_eq!(body["error"], expected_denial);
         }
         return status;
     }

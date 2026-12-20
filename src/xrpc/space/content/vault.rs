@@ -33,12 +33,8 @@ pub(super) fn pinned(creds: &Credentials, reader: &str, uri: &str, client: &str)
     Some(s)
 }
 pub(in crate::xrpc) fn configured(app: &App, c: &Credentials) -> Option<Space> {
-    pinned(
-        c,
-        app.config.mcp_read_did.as_deref()?,
-        &std::env::var("VLPDS_MCP_VAULT_URI").ok()?,
-        &std::env::var("VLPDS_MCP_VAULT_CLIENT").ok()?,
-    )
+    let g = app.config.vault_gate.as_ref()?;
+    pinned(c, app.config.mcp_read_did.as_deref()?, &g.uri(), &g.client)
 }
 pub(super) fn tools() -> J {
     let names = ["list_vaults", "get_vault_info", "list_pages"];
@@ -189,7 +185,7 @@ pub(super) async fn checked_snapshot(
 
 pub(in crate::xrpc) async fn current(app: &App, c: &Credentials, s: &Space, h: &HeaderMap) -> Option<()> {
     let Credentials::OAuth { did, client_id, .. } = c else { return None };
-    crate::xrpc::oauth::vault_session(app, h, did, client_id, &scope(s)).await
+    crate::xrpc::oauth::vault_session(app, h, did, client_id, &scope(s), None).await
 }
 
 pub(in crate::xrpc) async fn call(
@@ -202,6 +198,8 @@ pub(in crate::xrpc) async fn call(
 ) -> Response {
     let output = async {
         let name = params["name"].as_str()?;
+        let Credentials::OAuth { did, client_id, .. } = c else { return None };
+        crate::xrpc::oauth::vault_session(app, h, did, client_id, &scope(s), Some(name)).await?;
         #[cfg(feature = "mcp-vault-page")]
         if name == "read_page" {
             let pin = std::env::var("VLPDS_MCP_PAGE_RKEY").ok()?;

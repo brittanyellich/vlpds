@@ -61,6 +61,8 @@ mod space_policy;
 pub mod staged_import;
 mod sync;
 mod theme;
+#[cfg(feature = "mcp-vault-list")]
+pub mod vault_gate;
 mod webui;
 pub use account_stats::{export_account_totals, scan_totals, totals, totals_loading};
 pub use blobs::spawn_blob_gc;
@@ -300,6 +302,8 @@ fn no_partitions() -> XrpcError {
 
 pub fn router(app: Arc<App>) -> Router {
     let r = Router::new();
+    #[cfg(feature = "mcp-vault-list")]
+    let r = if app.config.vault_gate.is_some() { r.merge(vault_gate::routes()) } else { r };
     #[cfg(feature = "mcp-record-pilot")]
     let r = if app.config.mcp_read_did.is_some()
         || app.config.dev_mode

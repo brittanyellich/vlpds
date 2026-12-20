@@ -1,5 +1,31 @@
-//! Dedicated local adapter only. No startup mount or forwarding proxy.
+//! Explicit embedding only. No default startup listener or proxy.
 use super::*;
+
+impl PrivateProof {
+    /// Return only the owner routes for the account service. The caller must
+    /// supervise the separate local listener and stop serving on its failure.
+    pub async fn mount(
+        self,
+        app: Arc<App>,
+        path: &std::path::Path,
+        adapter_uid: u32,
+        adapter_gid: u32,
+    ) -> std::io::Result<(Router, impl std::future::Future<Output = std::io::Result<()>> + Send + 'static)> {
+        let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid proof mount");
+        let service = tokio::net::UnixStream::pair()?.0.peer_cred()?.uid();
+        if adapter_uid == service || adapter_uid == 0 || adapter_gid == 0 || !app.config.rate_limits_enabled {
+            return Err(refused());
+        }
+        let c = Arc::new(self.controller(&app).map_err(|_| refused())?);
+        let socket = ProofSocket::bind(path, adapter_gid).await?;
+        let account = c
+            .clone()
+            .review_routes()
+            .with_state(app.clone())
+            .layer(axum::middleware::from_fn_with_state(app.ratelimit.clone(), crate::ratelimit::layer));
+        Ok((account, c.serve_authenticated_proof(app, socket, adapter_uid)))
+    }
+}
 
 struct PeerListener {
     socket: ProofSocket,
@@ -55,7 +81,7 @@ impl Controller {
 
     /// The operator supplies a dedicated peer UID and a protected, already
     /// bound Unix socket. Never expose this socket through a shared proxy.
-    pub async fn serve_authenticated_proof(
+    async fn serve_authenticated_proof(
         self: Arc<Self>,
         app: Arc<App>,
         socket: ProofSocket,
@@ -123,13 +149,40 @@ mod tests {
         };
         let server = TestServer::spawn_lone(|cfg| {
             cfg.legacy_pilot = Some(pilot.clone());
+            cfg.rate_limits_enabled = true;
             cfg.public_url = "https://pds.example".into();
         })
         .await;
         let app = &server.app;
         let uid = tokio::net::UnixStream::pair().unwrap().0.peer_cred().unwrap().uid();
         let dir = super::socket::test_dir();
+        use std::os::unix::fs::MetadataExt;
+        let group = std::fs::metadata(&dir).unwrap().gid();
         let path = dir.join("proof.sock");
+        let config = || PrivateProof {
+            host_key: key,
+            receipt_pin_hex: hex::encode([9; 32]),
+            client: "https://chat.example/client".into(),
+            resource: "https://chat.example".into(),
+            redirect: "https://chat.example/callback".into(),
+        };
+        assert!(config().mount(app.clone(), &path, uid, group).await.is_err());
+        assert!(!path.exists());
+        if group != 0 {
+            use tower::ServiceExt;
+            let peer = uid.wrapping_add(1);
+            let (account, listener) = config().mount(app.clone(), &path, peer, group).await.unwrap();
+            let get = |path: &str| axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
+            for path in ["/private/chat/start", "/private/chat/prove"] {
+                assert_eq!(account.clone().oneshot(get(path)).await.unwrap().status(), StatusCode::NOT_FOUND);
+            }
+            let status = account.oneshot(get("/account/chat/review")).await.unwrap().status();
+            assert!(status.is_client_error() && status != StatusCode::NOT_FOUND);
+            let task = tokio::spawn(listener);
+            assert!(ProofSocket::submit_proof(&path, uid, group, [0; 32], [0; 64]).await.is_err());
+            task.abort();
+            let _ = task.await;
+        }
         let root = "http://localhost/private/chat";
         let make = || {
             Arc::new(
@@ -154,11 +207,11 @@ mod tests {
             .build()
             .unwrap();
         let post = |op: &str| http.post(format!("{root}/{op}")).json(&serde_json::json!({}));
-        let denied = spawn(uid.wrapping_add(1), ProofSocket::bind(&path).await.unwrap());
+        let denied = spawn(uid.wrapping_add(1), ProofSocket::bind(&path, group).await.unwrap());
         assert!(post("prove").send().await.is_err());
         denied.abort();
         let _ = denied.await;
-        let task = spawn(uid, ProofSocket::bind(&path).await.unwrap());
+        let task = spawn(uid, ProofSocket::bind(&path, group).await.unwrap());
         assert_eq!(http.get(format!("{root}/prove")).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(post("unknown").send().await.unwrap().status(), StatusCode::NOT_FOUND);
         for op in ["start", "prove"] {
@@ -173,11 +226,16 @@ mod tests {
         }
         task.abort();
         let _ = task.await;
-        let restarted = spawn(uid, ProofSocket::bind(&path).await.unwrap());
+        let restarted = spawn(uid, ProofSocket::bind(&path, group).await.unwrap());
         for op in ["start", "prove"] {
             assert_eq!(post(op).send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
         }
         assert!(make().charge(app, uid.wrapping_add(1), true).await.unwrap_or(false));
+        assert!(ProofSocket::submit_proof(&path, uid.wrapping_add(1), group, [0; 32], [0; 64]).await.is_err());
+        assert_eq!(
+            ProofSocket::submit_proof(&path, uid, group, [0; 32], [0; 64]).await.unwrap(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         restarted.abort();
         let _ = restarted.await;
         std::fs::remove_dir_all(dir).unwrap();

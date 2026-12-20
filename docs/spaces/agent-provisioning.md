@@ -17,7 +17,7 @@ diagram:
     - owner -> journal
     - journal -> signup
 facts:
-  - { value: "1", label: reservation slot per owner }
+  - { value: "10", label: reservation slots per owner }
   - { value: Private, label: owner journal }
   - { value: "Stop", label: when PLC outcome is uncertain }
 ```
@@ -58,7 +58,16 @@ Run `cargo test --offline --locked --test all owner_agent_reservations_are_atomi
 
 ### Authenticated XRPC
 
-`POST /xrpc/vlpds.agent.provision` takes `operationId`, `handle`, `email`, `password`, and an optional `inviteCode`. It derives the owner from an active full PDS account session and applies a one-slot owner quota. It uses regular signup checks and shares the signup IP rate-limit bucket. The response includes the operation ID, handle, and status, plus the agent DID once ready. Credentials and owner identity are absent from the returned agent data.
+`POST /xrpc/vlpds.agent.provision` takes `operationId`, `handle`, `email`, `password`, and an optional `inviteCode`. It derives the owner from an active full PDS account session and applies a 10-slot owner quota. The limit is `OWNER_QUOTA` (10) in `src/xrpc/agent_provisioning.rs`, capped by the journal's `MAX_RESERVATIONS` row bound (64). It uses regular signup checks and shares the signup IP rate-limit bucket. The response includes the operation ID, handle, and status, plus the agent DID once ready. Credentials and owner identity are absent from the returned agent data.
+
+`GET /xrpc/vlpds.agent.getProvisioningQuota` reports the caller's own quota usage. It uses the same active full-session owner check as the other endpoints. App-password, OAuth, admin, unauthenticated, and deactivated-owner requests get `401`. The response is aggregate counts only:
+
+```json
+{"limit": 10, "occupied": 3, "remaining": 7,
+ "states": {"reserved": 1, "pending": 0, "ready": 1, "needsReconciliation": 1}}
+```
+
+Every journal state appears, including zero counts. Every row holds quota, so `occupied` is the number of journal rows and `remaining` is `limit - occupied`. A retry of an existing operation reuses its row and does not change the counts. The read has no side effects and is served with `Cache-Control: no-store`. It never returns agent DIDs, handles, operation IDs, or credentials.
 
 `GET /xrpc/vlpds.agent.getProvisioningStatus?operationId=…` reads an operation in the caller's owner partition. Repeat the POST with the same operation ID and handle to recover a lost response. Signup writes a private proof of the owner, operation, handle, and attempt alongside the agent account and the initial repo head. A retry checks the existing PDS account for that proof before completing the journal. A handle claim or an account created by a different operation cannot satisfy recovery.
 

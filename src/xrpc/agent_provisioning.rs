@@ -186,6 +186,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.agent.provision", post(provision))
         .route("/xrpc/vlpds.agent.getProvisioningStatus", get(provision_status))
         .route("/xrpc/vlpds.agent.listAgents", get(list_agents))
+        .route("/xrpc/vlpds.agent.getProvisioningQuota", get(provisioning_quota))
 }
 
 #[derive(Deserialize)]
@@ -219,13 +220,17 @@ fn proof(owner: &str, id: &str, attempt: u64, handle: &str) -> String {
     hex::encode(Sha256::digest(value))
 }
 
-fn response(id: &str, reservation: &Reservation) -> Json<Value> {
-    let status = match reservation.status {
+fn status_name(status: &Status) -> &'static str {
+    match status {
         Status::Reserved => "reserved",
         Status::InFlight => "pending",
         Status::Ready { .. } => "ready",
         Status::PlcUncertain => "needsReconciliation",
-    };
+    }
+}
+
+fn response(id: &str, reservation: &Reservation) -> Json<Value> {
+    let status = status_name(&reservation.status);
     let mut result = json!({"operationId": id, "handle": reservation.handle, "status": status});
     if let Status::Ready { did } = &reservation.status {
         result["did"] = json!(did);
@@ -315,6 +320,30 @@ async fn provision(
         }
         Err(_) => Ok(response(id, &reconcile(&journal, id).await?)),
     }
+}
+
+/// Aggregate counts for the caller's own journal. Every row holds quota, so
+/// occupancy is the row count; no DIDs, handles or operation IDs leave here.
+async fn provisioning_quota(
+    State(app): AppState,
+    Auth(credentials): Auth,
+) -> XResult<impl axum::response::IntoResponse> {
+    let owner = active_owner(&app, &credentials).await?;
+    let (_, records) = Journal::new(&app, &owner).load().await?;
+    let mut states: BTreeMap<&str, usize> =
+        ["reserved", "pending", "ready", "needsReconciliation"].into_iter().map(|name| (name, 0)).collect();
+    for reservation in records.values() {
+        *states.entry(status_name(&reservation.status)).or_default() += 1;
+    }
+    let limit = OWNER_QUOTA.min(MAX_RESERVATIONS);
+    let occupied = records.len();
+    let body = json!({
+        "limit": limit,
+        "occupied": occupied,
+        "remaining": limit.saturating_sub(occupied),
+        "states": states,
+    });
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)))
 }
 
 async fn list_agents(State(app): AppState, Auth(credentials): Auth) -> XResult<impl axum::response::IntoResponse> {

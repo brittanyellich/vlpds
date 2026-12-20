@@ -1,7 +1,7 @@
 //! Private routes only. Keep off the public router. No owner bearer ever
 //! crosses into Chat. The host submits a signature, never its choice of key.
 use super::*;
-use crate::xrpc::authn::Auth;
+
 use axum::{
     extract::{DefaultBodyLimit, State},
     routing::post,
@@ -13,6 +13,8 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
+    #[serde(rename = "ownerTicket")]
+    owner_ticket: String,
     pickup: String,
     oauth: String,
 }
@@ -23,7 +25,7 @@ struct Proof {
     signature: String,
 }
 
-fn bytes<const N: usize>(s: &str) -> XResult<[u8; N]> {
+pub(super) fn bytes<const N: usize>(s: &str) -> XResult<[u8; N]> {
     B64.decode(s).map_err(|_| deny())?.try_into().map_err(|_| deny())
 }
 
@@ -100,10 +102,15 @@ impl Controller {
 async fn start(
     State(app): State<Arc<App>>,
     Extension(c): Extension<Arc<Controller>>,
-    Auth(owner): Auth,
-    Json(body): Json<Start>,
+    headers: HeaderMap,
+    body: Result<Json<Start>, axum::extract::rejection::JsonRejection>,
 ) -> XResult<impl axum::response::IntoResponse> {
-    let (challenge, terms) = c.reserve(&app, &owner, bytes(&body.pickup)?, bytes(&body.oauth)?).await?;
+    if headers.contains_key(header::AUTHORIZATION) || headers.contains_key(header::COOKIE) {
+        return Err(deny());
+    }
+    let Json(body) = body.map_err(|_| deny())?;
+    let (challenge, terms) =
+        c.reserve(&app, bytes(&body.owner_ticket)?, bytes(&body.pickup)?, bytes(&body.oauth)?).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({

@@ -443,7 +443,9 @@ limit!(SPACE_NOTIFY_IN_DAY, 50, "space-notify-in-day", Did, "space.notifyRepoUpd
 
 pub const DEFAULT_MAIL_DAILY_BUDGET: u32 = 900;
 
-pub const BUILTIN: [&Limit; 51] = [
+limit!(CHAT_TICKET_IP, 51, "chat-ticket-ip", Ip, "Chat owner ticket POST", MINUTE, 30);
+
+pub const BUILTIN: [&Limit; 52] = [
     &GLOBAL_IP,
     &GET_REPO,
     &CREATE_SESSION_DAY,
@@ -495,6 +497,7 @@ pub const BUILTIN: [&Limit; 51] = [
     &SPACE_WRITE_DAY,
     &SPACE_NOTIFY_IN_HOUR,
     &SPACE_NOTIFY_IN_DAY,
+    &CHAT_TICKET_IP,
 ];
 
 /// A confidential client's backend calls these for all of its users from
@@ -502,8 +505,13 @@ pub const BUILTIN: [&Limit; 51] = [
 const OAUTH_IP_PATHS: [&str; 3] = ["/oauth/par", "/oauth/token", "/oauth/revoke"];
 
 /// Checked by the handler, which renders its own page on a 429.
-const OAUTH_FORM_PATHS: [&str; 4] =
-    ["/account/chat/review", "/oauth/authorize/sign-in", "/oauth/account/sign-in", "/oauth/authorize/sign-up"];
+const OAUTH_FORM_PATHS: [&str; 5] = [
+    "/account/chat/ticket",
+    "/account/chat/review",
+    "/oauth/authorize/sign-in",
+    "/oauth/account/sign-in",
+    "/oauth/authorize/sign-up",
+];
 
 /// Third-party sign-in's pages, any method: also checked by the handler.
 const FEDERATED_PATHS: [&str; 3] = ["/oauth/federated/start", "/oauth/federated/signup", "/oauth/account/unlink"];
@@ -514,6 +522,7 @@ pub const DELETE_POINTS: u32 = 1;
 
 fn ip_route_limits(path: &str) -> &'static [&'static Limit] {
     match path {
+        "/account/chat/ticket" => &[&CHAT_TICKET_IP],
         "/xrpc/com.atproto.sync.getRepo" => &[&GET_REPO],
         "/xrpc/com.atproto.server.createAccount" | "/xrpc/vlpds.agent.provision" => &[&CREATE_ACCOUNT],
         "/xrpc/com.atproto.server.deleteAccount" => &[&DELETE_ACCOUNT],
@@ -1398,7 +1407,7 @@ tokio::task_local! {
     static UNLIMITED: ();
 }
 
-fn exceeded_error() -> XrpcError {
+pub(crate) fn exceeded_error() -> XrpcError {
     XrpcError {
         status: StatusCode::TOO_MANY_REQUESTS,
         error: "RateLimitExceeded".into(),

@@ -24,6 +24,7 @@ impl Controller {
     /// Only compose behind full account authentication. No public default mount.
     pub(super) fn review_routes(self: Arc<Self>) -> Router<Arc<App>> {
         Router::new()
+            .route("/account/chat/ticket", axum::routing::post(ticket::issue))
             .route("/account/chat/review", get(page).post(submit))
             .layer(DefaultBodyLimit::max(8192))
             .layer(Extension(self))

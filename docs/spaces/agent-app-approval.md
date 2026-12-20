@@ -179,3 +179,18 @@ Only the private socket serves start and proof. The process supervises both
 listeners. Unsetting the variable and restarting disables the mount but
 does not revoke previously issued grants. This configuration does not
 supply the Chat adapter, enrollment or pickup.
+
+### Owner ticket for Chat reservation
+
+The signed-in owner posts the pickup and OAuth commitments to
+`/account/chat/ticket` on the PDS origin. This requires the account bearer
+and the matching signed-in browser device. Only the opaque ticket can be
+passed to the bridge. Keep it out of URLs, logs and persistent client storage.
+Private start rejects credentials in Authorization or Cookie headers.
+
+The PDS keeps one creation time and a domain-separated hash per agent for
+90 seconds. The hash covers the secret, owner and agent, host, enrollment
+incarnation, authentication epochs, app terms and both commitments. The
+challenge transaction consumes that exact row. A ticket cannot approve a
+grant. Host proof and fresh owner approval are still required. Keep the
+pilot disabled until the bridge and host have separate authenticated ingress.

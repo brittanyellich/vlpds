@@ -402,8 +402,18 @@ async fn chat_denial_matrix() {
         *allowed_apps = Some(vec!["https://other.example/client".into()]);
         let mut changes =
             vec![(&owner, reader_key.clone(), None), (&owner, policy, Some(row.encode())), (author, record, Some(alt))];
+        changes.push((
+            &owner,
+            reader_key.clone(),
+            Some(crate::space::rows::MemberRow { read: false, write: true }.encode()),
+        ));
         if author != &owner {
             changes.push((&owner, writer_key.clone(), None));
+            changes.push((
+                &owner,
+                writer_key.clone(),
+                Some(crate::space::rows::MemberRow { read: true, write: false }.encode()),
+            ));
         }
         for did in [&owner, &reader, &writer] {
             if did == &writer && did != author {

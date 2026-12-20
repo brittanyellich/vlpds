@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -152,4 +154,41 @@ test('read-only MCP requires an explicit single PLC DID and clears on rollback',
   const defaults = env('pds-runtime', saved);
   assert.equal(prepareDeployment(defaults, bound('pds-runtime')).vars.MCP_READ_DID, undefined);
   assert.equal(prepareDeployment({ ...defaults, OPERATION: 'rollback', ROLLBACK_IMAGE: remote }).vars.MCP_READ_DID, undefined);
+});
+
+test('build selector emits only one feature or a fixed refusal, never input or credentials', () => {
+  const script = fileURLToPath(new URL('../scripts/prepare-deploy.mjs', import.meta.url));
+  const select = (overrides, mode = '--build-feature') => spawnSync(process.execPath, [script, mode], {
+    env: { ...env(), ...overrides }, encoding: 'utf8',
+  });
+  const reader = { MCP_READ_DID: 'did:plc:' + 'b'.repeat(24) };
+  const features = ['mcp-space-revision', 'mcp-document-read',
+    'mcp-chat-read', 'mcp-projects-read', 'mcp-planner-read'];
+  const workflow = readFileSync(new URL('../../../.github/workflows/cloudflare-deploy.yml', import.meta.url), 'utf8');
+  const choices = workflow.match(/mcp_feature:\s+description:.*\s+type: choice\s+default: base\s+options: \[([^\]]+)\]/);
+  assert.deepEqual(choices?.[1].split(', '), ['base', ...features]);
+  assert.ok(workflow.includes('features="$(node scripts/prepare-deploy.mjs --build-feature)"'));
+  for (const [input, expected] of [[{}, ''], [reader, 'mcp-record-pilot'],
+    ...features.map(feature => [{ ...reader, MCP_FEATURE: feature }, feature])]) {
+    const result = select(input);
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, expected);
+    assert.equal(result.stderr, '');
+    const preflight = select(input, '--preflight');
+    assert.equal(preflight.status, 0);
+    assert.equal(preflight.stdout + preflight.stderr, '');
+  }
+  for (const input of [{ MCP_FEATURE: features[0] },
+    { ...reader, MCP_FEATURE: 'mcp-shared-document' },
+    { ...reader, MCP_FEATURE: features.join(',') },
+    { ...reader, MCP_FEATURE: 'synthetic-private-marker' },
+    { ...reader, MCP_FEATURE: features[0], RUNTIME: 'agent-a2a' },
+    { ...reader, MCP_FEATURE: features[0], OPERATION: 'rollback' }]) {
+    for (const mode of ['--build-feature', '--preflight']) {
+      const result = select(input, mode);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr.trim(), 'Deployment preparation/image gate refused; inspect approved inputs without printing secrets');
+    }
+  }
 });

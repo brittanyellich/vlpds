@@ -15,9 +15,14 @@ on:
         required: true
         options: [pds-runtime, agent-a2a]
       mcp_read_did:
-        description: Optional single did:plc for public record reads only (blank disables MCP)
+        description: Optional single did:plc for the selected read pilot (blank disables MCP)
         type: string
         required: false
+      mcp_feature:
+        description: Optional single read feature (base preserves DID-only public reads)
+        type: choice
+        default: base
+        options: [base, mcp-space-revision, mcp-document-read, mcp-chat-read, mcp-projects-read, mcp-planner-read]
       rollback_image:
         description: For rollback only, full registry.cloudflare.com/.../vlpds@sha256:... reference
         type: string
@@ -48,6 +53,7 @@ jobs:
       RUNTIME: ${{ inputs.runtime || 'pds-runtime' }}
       ROLLBACK_IMAGE: ${{ inputs.rollback_image }}
       MCP_READ_DID: ${{ inputs.mcp_read_did }}
+      MCP_FEATURE: ${{ inputs.mcp_feature }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -74,8 +80,7 @@ jobs:
           set -euo pipefail
           case "$RUNTIME" in pds-runtime|agent-a2a) ;; *) exit 1 ;; esac
           local_image="vlpds:deploy-$GITHUB_SHA"
-          features=""
-          if [[ -n "$MCP_READ_DID" ]]; then features=mcp-record-pilot; fi
+          features="$(node scripts/prepare-deploy.mjs --build-feature)"
           docker build --build-arg VLPDS_FEATURES="$features" --platform linux/amd64 --build-arg VLPDS_RUNTIME_STAGE="$RUNTIME" \
             --build-arg VLPDS_GIT_REV="$GITHUB_SHA" -t "$local_image" ../..
           node scripts/verify-artifact.mjs inspect "$local_image" "$ARTIFACT_FILE"

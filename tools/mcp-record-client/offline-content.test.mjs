@@ -112,7 +112,7 @@ function fixture(card, fault = '') {
   const limited = boundedFetch(base, did, async req => {
     const url = new URL(req.url)
     if (url.origin === 'https://plc.directory') return Response.json({
-      id: did, alsoKnownAs: ['at://reader.example'],
+      id: did,
       service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: base }],
     })
     if (url.pathname === '/.well-known/oauth-protected-resource')

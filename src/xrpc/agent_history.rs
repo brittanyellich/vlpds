@@ -49,6 +49,7 @@ pub enum History {
     Receipts,
     Spent,
     Grants,
+    Locators,
     Proofs,
 }
 
@@ -58,6 +59,7 @@ impl History {
             Self::Stops => PREFIX,
             Self::Receipts => super::agent_phone::controls::EVENTS,
             Self::Spent => "agent-access/v1/spent/",
+            Self::Locators => super::agent_phone::LOCATORS,
             Self::Grants => "agent-access/v1/chat/",
             Self::Proofs => "agent-access/v1/used/",
         }
@@ -88,6 +90,10 @@ impl History {
                     return None;
                 }
                 Some(purge_due(serde_json::from_slice(value).ok()?, now))
+            }
+            Self::Locators if hex(key, 64) && value.len() <= 64 => {
+                let (id, expiry) = serde_json::from_slice::<(&str, u64)>(value).ok()?;
+                hex(id, 32).then_some(now >= expiry)
             }
             Self::Grants if hex(key, 32) => super::agent_phone::expired_grant(did, value, now),
             Self::Proofs if hex(key, 64) && value.len() <= 128 => {
@@ -168,13 +174,13 @@ async fn scan_partition(app: &App, agent: &str, now: u64, kind: History, cursor:
 // The partition owner alone scans. Keep one page per namespace per tick,
 // and restart on local ownership changes or errors. No customer data in alerts.
 struct Sweep {
-    cursors: [(History, Option<Cursor>); 5],
+    cursors: [(History, Option<Cursor>); 6],
 }
 
 impl Sweep {
     fn new() -> Self {
         use History::*;
-        Self { cursors: [Stops, Receipts, Spent, Grants, Proofs].map(|kind| (kind, None)) }
+        Self { cursors: [Stops, Receipts, Spent, Grants, Proofs, Locators].map(|kind| (kind, None)) }
     }
 
     async fn tick(&mut self, app: &App, now: u64, alert: impl Fn(History, usize)) {
@@ -233,6 +239,10 @@ mod tests {
         assert_eq!(History::Spent.due("a", &key, b"42", 42 + WINDOW), Some(true));
         assert_eq!(History::Spent.due("a", "barrier", b"42", 42 + WINDOW), None);
         let name = "a".repeat(64);
+        let locator = serde_json::to_vec(&("a".repeat(32), 42)).unwrap();
+        assert_eq!(History::Locators.due("a", &name, &locator, 41), Some(false));
+        assert_eq!(History::Locators.due("a", &name, &locator, 42), Some(true));
+        assert_eq!(History::Locators.due("a", &name, b"{}", 42), None);
         let completed = br#"["completed",42,"dev-test"]"#;
         assert_eq!(History::Proofs.due("a", &name, completed, 41), Some(false));
         assert_eq!(History::Proofs.due("a", &name, completed, 42), Some(true));

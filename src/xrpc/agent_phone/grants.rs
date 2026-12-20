@@ -41,6 +41,20 @@ pub struct ChatTokens {
     pub refresh: String,
     pub expires_at: u64,
 }
+// A locator is never authority. Old locators expire independently and
+// cannot pass the live family check after rotation, disconnect or stop.
+pub(crate) const LOCATORS: &str = "agent-access/v1/chat-locator/";
+fn locator(session: &str) -> String {
+    format!("{LOCATORS}{}", hex::encode(Sha256::digest(session.as_bytes())))
+}
+impl ChatTokens {
+    fn index(&self, guards: &mut Vec<Cond>, ops: &mut Vec<Op>) -> XResult<()> {
+        let key = locator(&self.access);
+        guards.push(Cond::eq(&key, None));
+        ops.push(Op::put(key, Some(encode(&(format!("{:032x}", self.family), self.expires_at))?)));
+        Ok(())
+    }
+}
 fn path(id: u128) -> String {
     format!("agent-access/v1/chat/{id:032x}")
 }
@@ -92,7 +106,7 @@ impl Family {
     }
     fn rotate(&mut self, id: u128, now: u64) -> XResult<ChatTokens> {
         let end = self.deadline(now)?;
-        let access = hex::encode(rand::random::<[u8; 32]>());
+        let access = B64.encode(rand::random::<[u8; 32]>());
         let refresh = hex::encode(rand::random::<[u8; 32]>());
         self.active = now;
         self.access = store::hash_secret(&access);
@@ -267,8 +281,9 @@ impl Controller {
         let tokens = row.rotate(id, now)?;
         guards.extend([Cond::eq(SLOT, Some(raw)), Cond::eq(path(id), None), Cond::eq(fence::key(id), None)]);
         let marker = fence::begin(app, agent).await?.prior;
-        let ops =
+        let mut ops =
             vec![Op::put(SLOT, None), Op::put(path(id), Some(encode(&row)?)), Op::put(fence::key(id), Some(marker))];
+        tokens.index(&mut guards, &mut ops)?;
         if !app.private_cas(agent, guards, ops).await?.applied {
             return Err(deny());
         }
@@ -329,7 +344,7 @@ impl Controller {
 
     pub async fn refresh(&self, app: &App, id: u128, token: &str) -> XResult<ChatTokens> {
         let agent = &self.pilot.agent;
-        let (mut row, guards) = self.family(app, id).await?;
+        let (mut row, mut guards) = self.family(app, id).await?;
         let digest = store::hash_secret(token);
         let spent = format!("agent-access/v1/spent/{id:032x}/{digest}");
         if app.get_private(agent, &spent).await?.is_some() {
@@ -342,7 +357,8 @@ impl Controller {
 
         row.withheld = true;
         let tokens = row.rotate(id, server::now_secs())?;
-        let ops = vec![Op::put(path(id), Some(encode(&row)?)), Op::put(&spent, Some(encode(&row.issued)?))];
+        let mut ops = vec![Op::put(path(id), Some(encode(&row)?)), Op::put(&spent, Some(encode(&row.issued)?))];
+        tokens.index(&mut guards, &mut ops)?;
         if !app.private_cas(agent, guards, ops).await?.applied {
             if app.get_private(agent, &spent).await?.is_some() {
                 fence::revoke_connection(app, agent, id).await?;
@@ -351,6 +367,20 @@ impl Controller {
         }
         self.release(app, id, row, Outcome::Refreshed).await?;
         Ok(tokens)
+    }
+
+    /// Resolve only a hash of the opaque handle. Never accept a caller-selected family.
+    pub async fn authorize_session(&self, app: &App, session: &str, action: &str) -> XResult<ChatAuthorization> {
+        if !participant(action) || session.len() != 43 || B64.encode(transport::bytes::<32>(session)?) != session {
+            return Err(deny());
+        }
+        let raw = app.get_private(&self.pilot.agent, &locator(session)).await?.ok_or_else(deny)?;
+        let (family, expiry): (&str, u64) = serde_json::from_slice(&raw).map_err(|_| deny())?;
+        let id = u128::from_str_radix(family, 16).map_err(|_| deny())?;
+        if expiry <= server::now_secs() || family != format!("{id:032x}") {
+            return Err(deny());
+        }
+        self.authorize(app, id, session, action).await
     }
 
     /// Room membership remains a separate mandatory check in Chat.

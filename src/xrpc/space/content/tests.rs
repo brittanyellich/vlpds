@@ -758,13 +758,15 @@ async fn vault_list_boundary() {
     let mut other = record("Second");
     other["clock"] = json!(2);
     put(app, &space, &writer, page, "one", other).await;
-    let view = vault::checked_snapshot(app, &space, &did, "list_pages", std::future::ready(())).await.unwrap();
+    assert!(vault::checked_snapshot(app, &space, &did, "list_pages", std::future::ready(None)).await.is_none());
+    let view = vault::checked_snapshot(app, &space, &did, "list_pages", std::future::ready(Some(()))).await.unwrap();
     assert_eq!(view["pages"], json!([{"rkey":"one","title":"Second"}]));
     assert!(view.get("_snapshot").is_none());
     let reached = std::cell::Cell::new(false);
     assert!(vault::checked_snapshot(app, &space, &did, "list_pages", async {
         reached.set(true);
         p.db.delete(&k).await.unwrap();
+        Some(())
     })
     .await
     .is_none());

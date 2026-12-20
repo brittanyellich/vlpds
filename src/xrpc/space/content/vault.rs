@@ -165,11 +165,12 @@ pub(super) async fn checked_snapshot(
     s: &Space,
     did: &str,
     name: &str,
-    #[cfg(test)] between: impl std::future::Future<Output = ()>,
+    session: impl std::future::Future<Output = Option<()>>,
 ) -> Option<J> {
     let mut a = snapshot(app, s, did, name).await?;
-    #[cfg(test)]
-    between.await;
+    // Check the token after the scan, then revalidate all local visibility
+    // and revisions, including changes during the session lookup.
+    session.await?;
     if a != snapshot(app, s, did, name).await? {
         return None;
     }
@@ -196,16 +197,7 @@ pub(in crate::xrpc) async fn call(
         if !params["arguments"].as_object()?.is_empty() {
             return None;
         }
-        let a = checked_snapshot(
-            app,
-            s,
-            c.did()?,
-            name,
-            #[cfg(test)]
-            std::future::ready(()),
-        )
-        .await?;
-        current(app, c, s, h).await?;
+        let a = checked_snapshot(app, s, c.did()?, name, current(app, c, s, h)).await?;
         Some(a.to_string())
     }
     .await;

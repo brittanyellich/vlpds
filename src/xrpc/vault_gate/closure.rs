@@ -185,6 +185,7 @@ async fn exercise(withdraw_approval: bool) {
     };
     let unrelated = seed(&app, &g, &control.sk, false).await;
     let initial = seed(&app, &g, &client.sk, true).await;
+    let trial_sid = store::parse_refresh_token(&initial).unwrap().session_id;
     let (status, tokens) = client.refresh(&initial, MOVED).await;
     assert_eq!(status, 200, "refresh {:?}", tokens["error"]);
     assert_eq!(tokens["expires_in"], 900);
@@ -233,6 +234,11 @@ async fn exercise(withdraw_approval: bool) {
             200
         );
     }
+    // Repeated close notifications for the same operation must be idempotent.
+    let expected = if withdraw_approval { "approval_revoked" } else { "grant_revoked" };
+    let before = app.get_private(&g.agent, AUDIT).await.ok().unwrap().unwrap();
+    closed(&app, &g.agent, &trial_sid, expected).await;
+    assert_eq!(app.get_private(&g.agent, AUDIT).await.ok().unwrap().unwrap(), before);
     assert_eq!(client.call(access, IP).await.0, 401);
     let (status, err) = client.refresh(refresh, IP).await;
     assert_eq!(status, 400);
@@ -242,7 +248,7 @@ async fn exercise(withdraw_approval: bool) {
     let rows: Vec<Entry> = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(rows.iter().filter(|r| r.allowed).count(), 1);
     assert_eq!(rows[0].operation, "list_vaults");
-    let expected = if withdraw_approval { "approval_revoked" } else { "grant_revoked" };
+
     let mut buckets = std::collections::HashSet::new();
     assert!(rows.iter().all(|r| r.reference == rows[0].reference));
     assert_eq!(rows.iter().filter(|r| r.operation == expected).count(), 1);

@@ -183,6 +183,7 @@ impl Gate {
     async fn append(&self, app: &App, sid: &str, admission: Option<&Session>, operation: &str) -> Option<()> {
         let allowed = admission.is_some();
         let closing = matches!(operation, "approval_revoked" | "grant_revoked");
+        let reference = b64u(hmac_sha256(&self.audit_key, &[b"vault-read/v1", sid.as_bytes()]));
         for _ in 0..3 {
             let now = now_secs();
             let prior = app.get_private(&self.agent, AUDIT).await.ok()?;
@@ -191,6 +192,9 @@ impl Gate {
                 None => vec![],
             };
             rows.retain(|r| r.at > now - 90 * 86400);
+            if closing && rows.iter().any(|r| r.operation == operation && r.reference == reference) {
+                return Some(());
+            }
             if !allowed
                 && !closing
                 && rows.iter().any(|r| !r.allowed && !r.operation.ends_with("_revoked") && r.at / 60 == now / 60)
@@ -205,12 +209,7 @@ impl Gate {
                 }
                 return None;
             }
-            rows.push(Entry {
-                at: now,
-                reference: b64u(hmac_sha256(&self.audit_key, &[b"vault-read/v1", sid.as_bytes()])),
-                allowed,
-                operation: operation.into(),
-            });
+            rows.push(Entry { at: now, reference: reference.clone(), allowed, operation: operation.into() });
             let mut conds = vec![Cond::eq(AUDIT, prior)];
             if let Some(s) = admission {
                 conds.push(guard(app, s).await?)

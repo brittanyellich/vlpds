@@ -28,7 +28,7 @@ curl() {
       if [ "$count" -eq "$MATCH_AT" ]; then
         printf '{"desired":"%s","running":true,"current":"old"}' "$IMAGE"
       else
-        printf '{"desired":"old","running":true,"current":"old"}'
+        printf '{"desired":"registry.cloudflare.com/other/vlpds@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","running":true,"current":"did:plc:private"}'
       fi
       ;;
     */restart)
@@ -43,7 +43,7 @@ sleep() { :; }
   const result = spawnSync('bash', ['-c', mock + step], {
     cwd, encoding: 'utf8',
     env: { ...process.env, RUNNER_TEMP: cwd, OPERATION: 'deploy', DEPLOY_TOKEN: 'fixture',
-      GITHUB_ENV: join(cwd, 'github-env'), IMAGE: image, MATCH_AT: String(matchAt) },
+      GITHUB_SHA: 'c'.repeat(40), GITHUB_ENV: join(cwd, 'github-env'), IMAGE: image, MATCH_AT: String(matchAt) },
   });
   const calls = readFileSync(join(cwd, 'status-calls'), 'utf8').trim().split('\n');
   return { result, calls };
@@ -59,5 +59,17 @@ test('deployment refuses restart if the exact pinned image never appears', (t) =
   const { result, calls } = runSwitch(t, 0);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Restart was not requested/);
-  assert.deepEqual(calls, Array.from({ length: 20 }, (_, i) => String(i + 1)));
+  assert.deepEqual(calls, Array.from({ length: 81 }, (_, i) => String(i + 1)));
+});
+
+test('late propagation logs only digest and revision, never restart on a digest alone', (t) => {
+  const { result, calls } = runSwitch(t, 22);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 23);
+  assert.equal(calls.at(-1), 'restart');
+  assert.ok(result.stderr.includes('revision=' + 'c'.repeat(40)));
+  assert.ok(result.stderr.includes('expected=sha256:' + 'a'.repeat(64)));
+  assert.ok(result.stderr.includes('observed=sha256:' + 'a'.repeat(64)));
+  assert.match(result.stderr, /current=unknown/);
+  assert.doesNotMatch(result.stderr, /registry|example|other|did:|fixture/);
 });

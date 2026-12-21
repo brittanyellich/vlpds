@@ -5103,6 +5103,7 @@ dependencies = [
  "lru",
  "mimalloc",
  "mime_guess",
+ "nix",
  "object_store",
  "p256 0.14.0",
  "parking_lot",

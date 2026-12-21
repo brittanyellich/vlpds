@@ -9,8 +9,10 @@ const address = server.httpServer.address()
 const origin = `http://127.0.0.1:${address.port}`
 let browser
 try {
-  browser = await chromium.launch()
+  browser = await chromium.launch({ headless: true, args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] })
   const page = await browser.newPage({ viewport: { width: 375, height: 812 } })
+  await page.context().route('**/*', route => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort())
   page.setDefaultTimeout(4000)
   const log = []
   const writes = []
@@ -28,7 +30,7 @@ try {
       sessionStorage.setItem('vlpds.agent.provision.did:plc:alice', JSON.stringify({ operationId: 'lost123', handle: 'researcher.example' }))
     }
   })
-  await page.route('**/xrpc/**', route => {
+  await page.route(origin + '/xrpc/**', route => {
     const request = route.request()
     const url = new URL(request.url())
     const user = request.headers().authorization?.split(' ')[1]

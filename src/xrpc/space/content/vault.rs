@@ -51,7 +51,11 @@ pub(in crate::xrpc) async fn live_member(app: &App, uri: &str, did: &str, allowe
     writers(app, &s, Some(allowed)).await.map(|_| ())
 }
 async fn gate(app: &App, s: &Space, did: &str) -> Option<()> {
-    if app.account(&s.authority).await.ok()?.status.is_some() || !live_space(app, s).await.ok()?.policy.is_memberspace()
+    if app.account(&s.authority).await.ok()?.status.is_some()
+        || !matches!(
+            live_space(app, s).await.ok()?.policy,
+            crate::space::rows::Policy::Member { public_read: false, public_write: false, .. }
+        )
     {
         return None;
     }

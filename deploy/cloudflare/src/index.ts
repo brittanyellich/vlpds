@@ -83,6 +83,7 @@ export class Pds extends DurableObject<Env> {
   private environment(now: number): Record<string, string> {
     const e = this.env;
     const values: Record<string, string> = {
+      ...(e.OPERATOR_DID ? { VLPDS_OPERATOR_DID: e.OPERATOR_DID } : {}),
       VLPDS_PUBLIC_URL: `https://${e.PUBLIC_HOST}`,
       VLPDS_HANDLE_DOMAIN: e.HANDLE_DOMAIN,
       VLPDS_HANDLE_DNS_OVER_HTTPS: "true",

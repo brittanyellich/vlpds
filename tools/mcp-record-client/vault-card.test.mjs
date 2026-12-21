@@ -1,3 +1,4 @@
+import { loginOnly, discoveryOnly, loginPlan } from './vault-login-only.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
@@ -26,9 +27,9 @@ const hash = (s) => createHash('sha256').update(s).digest('hex')
 const meta = ['list_vaults', 'get_vault_info', 'list_pages']
 const target = { authority: owner, skey: 'one', incomplete: false }
 
-async function fixture(t, tool = 'read_page', fault = '') {
+async function fixture(t, tool = 'read_page', fault = '', fixed = false) {
   const probe = createServer()
-  probe.listen(fault.startsWith('pair') ? 18000 + (process.pid % 20000) : 0, '127.0.0.1')
+  probe.listen(fixed || fault.startsWith('pair') ? 18000 + (process.pid % 20000) : 0, '127.0.0.1')
   await once(probe, 'listening')
   const port = probe.address().port
   await new Promise((resolve) => probe.close(resolve))
@@ -107,10 +108,16 @@ async function fixture(t, tool = 'read_page', fault = '') {
     assert.ok(req.headers.has('dpop'))
     if (u.pathname === '/mcp') {
       state.mcpStarted = true
+      if (card.loginOnly) {
+        const body = await req.clone().json()
+        state.events.push(body.method)
+        assert.notEqual(body.method, 'tools/call')
+      }
       assert.equal(req.headers.get('authorization'), 'DPoP ' + (state.rotated ? 'replacement' : marker))
       if (state.rejectRead) return new Response(null,{status:401})
       if (state.closed) {
         state.oldAccess++
+        if (fault === 'challenge') return new Response(null,{status:401,headers:{'www-authenticate':'DPoP error="use_dpop_nonce"'}})
         return new Response(null, {status: fault === 'still valid' ? 200 : 401})
       }
       const { id, method, params } = await req.json()
@@ -121,6 +128,7 @@ async function fixture(t, tool = 'read_page', fault = '') {
         const names = page ? [...meta, 'read_page'] : [...meta]
         if (fault === 'extra') names.push('write')
         result = { tools: names.map((name) => ({ name })) }
+        if (fault === 'content') result.tools[0].content = marker
       } else {
         state.reads++
         if (Array.isArray(card.pages)) {
@@ -154,6 +162,7 @@ async function fixture(t, tool = 'read_page', fault = '') {
     }
     if (u.pathname === '/oauth/revoke') {
       assert.equal(form.get('token'), state.rotated ? 'replacement' : marker)
+      if (card.loginOnly) state.events.push('revoke')
       state.revokes++
       state.closed = true
       return Response.json({}, { status: fault === 'revoke' ? 503 : 200 })
@@ -168,6 +177,7 @@ async function fixture(t, tool = 'read_page', fault = '') {
         state.rotated = true
         return Response.json({sub:agent,scope,token_type:'DPoP',expires_in:900,access_token:'replacement',refresh_token:'rotated'})
       }
+      if (card.loginOnly) state.events.push('refresh')
       state.refreshes++
       assert.equal(state.closed, true)
       assert.equal(form.get('refresh_token'), 'refresh-private')
@@ -429,4 +439,56 @@ test('native denial keeps PAR, browser and local and remote MCP closed', async t
   assert.equal(f.state.reads, 0)
   assert.equal(f.state.mcpStarted, undefined)
   assert.deepEqual(sideEffects, [])
+})
+
+for (const fault of ['','wrong reader','broad','extra','revoke','still valid','bad error','challenge','unconfirmed','content','cancel']) {
+  test('login only: ' + (fault || 'metadata handshake and immediate closure'), async t => {
+    const f = await fixture(t, 'read_page', fault, true)
+    const {card,state} = f
+    delete card.rkey
+    delete card.expected
+    delete card.tool
+    Object.assign(card,{mode:'pair-v2',loginOnly:true,pages:['unused-login-check'],expires:Math.floor(Date.now()/1000)+300})
+    Object.assign(state,{events:[],oldAccess:0,refreshes:0})
+    const run = () => loginOnly(loginPlan(card),f.open,f.confirm,async () => {
+      assert.equal(state.revokes,0)
+      if (fault === 'unconfirmed') return false
+      state.events.push('withdraw')
+      state.closed = true
+      return true
+    })
+    if (fault) await assert.rejects(run(),/Login-only verification incomplete/)
+    else {
+      assert.equal(await run(),true)
+      assert.deepEqual(state.events,['initialize','notifications/initialized','tools/list','withdraw','tools/list','refresh','revoke'])
+      assert.equal(state.parCount,1)
+      assert.equal(state.revokes,1)
+      assert.equal(state.oldAccess,1)
+      assert.equal(state.refreshes,1)
+      await assert.rejects(run())
+      assert.equal(state.parCount,1)
+      for (const edit of [{loginOnly:false},{pages:'whole'},{pages:['a','b']},{tool:'read_page'},
+        {expires:Math.floor(Date.now()/1000)+301}]) assert.throws(()=>loginPlan({...card,...edit}))
+    }
+    assert.equal(state.reads,0)
+    assert.ok(!state.events.includes('tools/call'))
+    if (!fault) assert.match(await readFile(f.file,'utf8'),/discovery-only-zero-tool-calls/)
+    if (fault === 'cancel') assert.equal(state.par,undefined)
+    else assert.equal(state.revokes,1)
+    if (['wrong reader','broad'].includes(fault)) assert.deepEqual(state.events,['revoke'])
+    if (['still valid','challenge','unconfirmed','content'].includes(fault)) assert.equal(state.refreshes,0)
+    const log = await readFile(f.file,'utf8')
+    for (const secret of [marker,agent,owner,scope,'refresh-private']) assert.ok(!log.includes(secret))
+  })
+}
+test('login-only transport refuses tool requests before any network send',async () => {
+  let sends = 0
+  for (const phase of ['login','cleanup','access','refresh']) {
+    const send = discoveryOnly(base, () => phase, async () => { sends++ })
+    for (const method of ['tools/call','resources/read','prompts/get']) {
+      const body = JSON.stringify({jsonrpc:'2.0',id:2,method,params:{name:'read_page',arguments:{rkey:'one'}}})
+      await assert.rejects(send(base+'/mcp',{method:'POST',body}))
+    }
+  }
+  assert.equal(sends,0)
 })

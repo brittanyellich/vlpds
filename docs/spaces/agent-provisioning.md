@@ -17,7 +17,7 @@ diagram:
     - owner -> journal
     - journal -> signup
 facts:
-  - { value: "10", label: reservation slots per owner }
+  - { value: "10", label: default reservation slots per owner }
   - { value: Private, label: owner journal }
   - { value: "Stop", label: when PLC outcome is uncertain }
 ```
@@ -58,7 +58,7 @@ Run `cargo test --offline --locked --test all owner_agent_reservations_are_atomi
 
 ### Authenticated XRPC
 
-`POST /xrpc/vlpds.agent.provision` takes `operationId`, `handle`, `email`, `password`, and an optional `inviteCode`. It derives the owner from an active full PDS account session and applies a 10-slot owner quota. The limit is `OWNER_QUOTA` (10) in `src/xrpc/agent_provisioning.rs`, capped by the journal's `MAX_RESERVATIONS` row bound (64). It uses regular signup checks and shares the signup IP rate-limit bucket. The response includes the operation ID, handle, and status, plus the agent DID once ready. Credentials and owner identity are absent from the returned agent data.
+`POST /xrpc/vlpds.agent.provision` takes `operationId`, `handle`, `email`, `password`, and an optional `inviteCode`. It derives the owner from an active full PDS account session and allows 10 slots per owner by default. The account matching `VLPDS_OPERATOR_DID` gets all 64 journal slots. Cloudflare passes its configured `OPERATOR_DID` to the container. Without a configured operator, everyone gets 10 slots. It uses regular signup checks and shares the signup IP rate-limit bucket. The response includes the operation ID, handle, and status, plus the agent DID once ready. Credentials and owner identity are absent from the returned agent data.
 
 `GET /xrpc/vlpds.agent.getProvisioningQuota` reports the caller's own quota usage. It uses the same active full-session owner check as the other endpoints. App-password, OAuth, admin, unauthenticated, and deactivated-owner requests get `401`. The response is aggregate counts only:
 

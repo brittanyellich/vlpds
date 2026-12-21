@@ -18,6 +18,28 @@ const ROW: &str = "agent-provisioning/v1";
 const MAX_RESERVATIONS: usize = 64;
 const CAS_ATTEMPTS: usize = 32;
 const OWNER_QUOTA: usize = 10;
+
+fn owner_quota(owner: &str) -> usize {
+    quota_for(owner, std::env::var("VLPDS_OPERATOR_DID").ok().as_deref())
+}
+
+fn quota_for(owner: &str, operator: Option<&str>) -> usize {
+    if !owner.is_empty() && operator == Some(owner) {
+        MAX_RESERVATIONS
+    } else {
+        OWNER_QUOTA.min(MAX_RESERVATIONS)
+    }
+}
+
+#[test]
+fn only_configured_operator_gets_full_journal() {
+    let operator = "did:plc:operator";
+    assert_eq!(quota_for(operator, Some(operator)), 64);
+    assert_eq!(quota_for("did:plc:other", Some(operator)), 10);
+    assert_eq!(quota_for(operator, None), 10);
+    assert_eq!(quota_for(operator, Some("")), 10);
+}
+
 pub(super) const ACCOUNT_MARKER: &str = "agentProvisioningProof";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -291,7 +313,7 @@ async fn provision(
     let journal = Journal::new(&app, &owner);
     let id = &input.operation_id;
     let handle = server::normalize_handle(&input.handle)?;
-    journal.reserve(id, &handle, OWNER_QUOTA).await?;
+    journal.reserve(id, &handle, owner_quota(&owner)).await?;
     let Some(attempt) = journal.claim(id).await? else {
         return Ok(response(id, &reconcile(&journal, id).await?));
     };
@@ -336,7 +358,7 @@ async fn provisioning_quota(
     for reservation in records.values() {
         *states.entry(status_name(&reservation.status)).or_default() += 1;
     }
-    let limit = OWNER_QUOTA.min(MAX_RESERVATIONS);
+    let limit = owner_quota(&owner);
     let occupied = records.len();
     let body = json!({
         "limit": limit,

@@ -21,6 +21,7 @@ try {
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', msg => { if (/same key/.test(msg.text())) errors.push(msg.text()) })
   const op = { operationId: 'lost123', handle: 'researcher.example', status: 'pending' }
+  let otherOperations = []
   let status = op
   let unknown = false
   let available = false
@@ -39,7 +40,7 @@ try {
     const responses = {
       describeServer: {},
       getSession: { did: 'did:plc:' + user, handle: user + '.example', active: true },
-      listUnfinishedProvisioning: { operations: user === 'alice' ? [op] : [] },
+      listUnfinishedProvisioning: { operations: user === 'alice' ? [op] : otherOperations },
       getProvisioningQuota: unknown ? {} : available ? { limit: 1, occupied: 0, remaining: 1,
         states: { pending: 0, ready: 0, reserved: 0, needsReconciliation: 0 } } : { limit: 1, occupied: 1, remaining: 0,
         states: { pending: 1, ready: 0, reserved: 0, needsReconciliation: 0 } },
@@ -76,10 +77,23 @@ try {
   await page.getByRole('button', { name: 'Check status' }).click()
   await see('PDS account — researcher.example · ready')
   assert.equal(await page.getByText(/Unknown until verified/).count(), 3)
-  status = { ...status, operationId: 'other' }
-  await page.getByRole('button', { name: 'Check status' }).click()
-  await see('Check the owner and operation ID')
-  assert.doesNotMatch(await page.locator('main').innerText(), /did:plc:aaaa/)
+  const ready = status
+  for (const invalid of [
+    { ...ready, operationId: 'other' },
+    { ...ready, handle: 'different.example' },
+    { ...ready, did: 'did:plc:short' },
+    { ...ready, did: undefined },
+    { ...ready, status: 'unexpected' },
+  ]) {
+    status = invalid
+    await page.getByRole('button', { name: 'Check status' }).click()
+    await see('Check the owner and operation ID')
+    assert.doesNotMatch(await page.locator('main').innerText(), /did:plc:aaaa|did:plc:short|different\.example/)
+    // Restore a verified result so each invalid response must clear it again.
+    status = ready
+    await page.getByRole('button', { name: 'Check status' }).click()
+    await see('PDS account — researcher.example · ready')
+  }
   for (const kind of ['manual', 'reused']) {
     await page.locator('select').selectOption(kind)
     await page.getByLabel(/Coworker DID|Agent DID/).fill('did:plc:existing')
@@ -114,6 +128,18 @@ try {
   }
   await handle.fill('fresh.example')
   await expectSignup('fresh.example')
+  // Spare capacity cannot turn a partial or ambiguous recovery list into an empty one.
+  const earlier = { operationId: 'prior123', handle: 'prior.example', status: 'reserved' }
+  for (otherOperations of [null, [earlier, null], [earlier, { ...earlier, handle: 'other.example' }]]) {
+    await page.getByText('Refresh recovery and capacity').click()
+    await see('Recovery unavailable. Pause new signups.')
+    assert.equal(await link.count(), 0)
+    assert.equal(await page.getByText('Review operation').count(), 0)
+    otherOperations = []
+    await page.getByText('Refresh recovery and capacity').click()
+    await see('No unfinished signups')
+    await expectSignup('fresh.example')
+  }
   const callback = { returnPort: '19437', state: 'a'.repeat(64) }
   const oldLink = origin + '/account/agents/new?' + new URLSearchParams({
     owner: 'bob.example', handle: 'linked.example', ...callback, ignored: 'discard',

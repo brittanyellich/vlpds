@@ -206,7 +206,13 @@ async fn exercise(withdraw_approval: bool) {
     let (status, body) = client.call(access, MOVED).await;
     assert_eq!(status, 200, "read {:?}", body["error"]);
     assert!(body["result"]["content"][0]["text"].as_str().unwrap().contains("vaults"));
-    assert!(matches!(alerts.try_recv(), Ok(Alert::NetworkChanged)));
+    // Access and refresh share one budget. The changed network never denies the read.
+    assert!(alerts.try_recv().is_err());
+    let now = now_secs();
+    let (a, b) = tokio::join!(claim_network(&app, &g, "session-two", now), claim_network(&app, &g, "session-two", now));
+    assert!(matches!((a, b), (Some(true), Some(false)) | (Some(false), Some(true))));
+    assert_eq!(claim_network(&app, &g, "session-two", now + 3599).await, Some(false));
+    assert_eq!(claim_network(&app, &g, "session-two", now + 3600).await, Some(true));
     let fresh = Client {
         router: client.router.clone(),
         nonce: client.nonce.clone(),

@@ -211,7 +211,7 @@ async fn exercise(withdraw_approval: bool, corrupt: bool) {
     let event = alerts.try_recv().unwrap();
     assert!(matches!(event, Alert::NetworkChanged));
     let before = DROPPED.get();
-    startup::deliver(&app, event, &mut Default::default()).await.unwrap();
+    assert!(!startup::deliver(&app, event, 1).await);
     assert!(DROPPED.get() > before); // Closed mail queue. The authorized read still succeeds.
     let access = tokens["access_token"].as_str().unwrap();
     let refresh = tokens["refresh_token"].as_str().unwrap();

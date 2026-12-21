@@ -8,7 +8,7 @@ summary: "Every built-in rate limit, how vlpds enforces them, how to change them
 
 ```hero
 diagram:
-  caption: "IP buckets are checked by the layer before the handler runs. DID, identifier and node buckets are checked by the handler after auth and before the expensive part. Every account mail also spends the mail budgets. Counters live in each node's memory, except `mail-cluster-day`, which is one count in the bucket. Every node re-reads `config/ratelimits.json` at least every 10 s."
+  caption: "IP buckets are checked by the layer before the handler runs. DID, identifier and node buckets are checked by the handler after auth and before the expensive part. Ordinary account mail also spends the mail budgets. Vault alerts use separate limits. Counters live in each node's memory, except `mail-cluster-day`, which is one count in the bucket. Every node re-reads `config/ratelimits.json` at least every 10 s."
   nodes:
     - { id: client, label: Client, sub: one IP or /64, at: [0, 3], size: [8, 3] }
     - { id: layer, label: rate-limit layer, sub: "IP buckets · before auth", at: [12, 3], size: [9, 3], tone: accent }
@@ -293,6 +293,11 @@ so it applies to every bucket that request counts in, DID buckets included. A DI
 DID-keyed buckets only (it's refused if it lists none), which makes it the way to lift
 `sign-in-account`, `repo-write-*` or a mail budget for one account. IP overrides don't lift the mail
 budgets.
+
+Optional vault read alerts bypass `mail-node-hour` and `mail-cluster-day`.
+They use a separate recipient bucket per category and one successful
+delivery per category per hour per process. Allow extra provider quota
+for these alerts.
 
 `mail-cluster-day`'s default comes from `--mail-daily-budget` (`VLPDS_MAIL_DAILY_BUDGET`, 900). Its
 `points` in the config wins over the flag, and IP or DID overrides don't apply to it.

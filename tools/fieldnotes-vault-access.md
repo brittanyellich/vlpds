@@ -237,10 +237,16 @@ and deadlines. Expired entries are pruned on the next claim. Storage errors
 or a full budget count as dropped alerts and never deny a read. Missing addresses give no signal. Never include either IP.
 The gate never waits for mail. Count every category before queueing in
 `vlpds_vault_alerts_total{category}`. Monitor `vlpds_vault_alerts_dropped_total`
-for queue, budget and delivery failures. Each category has its own mail
-slot per rolling hour per running sender, subject to global mail limits.
-The next eligible notification includes the count of suppressed repeats.
-Restarting resets these in-memory windows. No inline retries.
+for failed attempts, including queue and budget refusals. The sender retries
+after 5 and 30 seconds, resolving the verified owner each time. After
+three failures it drops the batch and waits one minute before another.
+Only transport acceptance starts the category's hour. At expiry the sender
+automatically mails the pending count, even without another event.
+Restart loses pending counts and resets the windows. Delivery can duplicate
+if the provider accepts a message but its acknowledgement is lost.
+Vault alerts bypass ordinary node and cluster mail budgets. Reserve provider
+capacity separately. Each of the four categories has its own recipient
+limits (default 30 attempts per day per process).
 Before activation, trigger synthetic Denied, AuditFailure, AdmissionLimit
 and NetworkChanged events through the real mailer. Have the owner confirm
 inbox delivery for each. Record only pass/fail per category and stop on

@@ -36,7 +36,7 @@ async function resolveKeys(base, owner, send) {
   return key
 }
 
-export async function openSignedReader(session, { base, did, owner, space, scope }, send = fetch) {
+async function credentialFor(session, { base, did, owner, space, scope }, send) {
   const info = await session.getTokenInfo(false)
   if (info.expired || info.sub !== did || info.iss !== base || ![base, base + '/'].includes(info.aud) ||
       info.scope !== scope) throw new Error('Unexpected grant')
@@ -47,7 +47,7 @@ export async function openSignedReader(session, { base, did, owner, space, scope
     '/xrpc/com.atproto.space.getDelegationToken?' + new URLSearchParams({ space }),
     { method: 'GET', redirect: 'error' }))
   if (!token || typeof token !== 'string') throw new Error('Missing delegation')
-  const { credential } = await json(await request(base + '/xrpc/com.atproto.space.authorizeSpaceSync', {
+  const { credential, spaceRev } = await json(await request(base + '/xrpc/com.atproto.space.authorizeSpaceSync', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ space, credentialKey: keypair.did(), delegationToken: token })
   }))
@@ -58,6 +58,36 @@ export async function openSignedReader(session, { base, did, owner, space, scope
     }
   })
   if (payload.cnf?.kid !== keypair.did()) throw new Error('Wrong holder')
+  return { credential, keypair, spaceRev, request, key }
+}
+
+// Owner-only snapshot transport. Neither the delegation nor the Space credential
+// leaves this closure. Never forward a credential to a different origin.
+export async function ownerSource(session, binding, send) {
+  const { base, owner, space, did } = binding
+  if (owner !== did) throw Error('Owner required')
+  const { credential, keypair, spaceRev, request } = await credentialFor(session, binding, send)
+  const path = (method, params) => '/xrpc/com.atproto.' + method + '?' + new URLSearchParams({ space, ...params })
+  const account = async (method, params) => json(await session.fetchHandler(path(method, params),
+    { method: 'GET', redirect: 'error' }))
+  async function signed(method, audience, params) {
+    const { headers } = await createSpaceSigHeaders({
+      keypair, audience, authorization: 'Atproto-Space-Credential ' + credential
+    })
+    return json(await request(base + path(method, params), { headers }))
+  }
+  return {
+    spaceRev,
+    policy: () => account('space.getSpace', {}),
+    members: params => account('memberspace.listMembers', params),
+    writers: params => signed('space.listWriters', owner, params),
+    records: params => signed('space.listRecords', params.repo, params),
+  }
+}
+
+export async function openSignedReader(session, binding, send = fetch) {
+  const { base, owner } = binding
+  const { credential, keypair, request, key } = await credentialFor(session, binding, send)
   const keys = new Map([[owner, key]])
   return async (author, collection, target) => {
     if (!keys.has(author)) keys.set(author, await resolveKeys(base, author, send))

@@ -9,6 +9,7 @@ import { disconnect, finishCallback, holdsSession } from '../../lib/spaces'
 import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
 import { loadSession, Overview } from './Overview'
+import { HireReview } from './HireReview'
 import { CreateAgent } from './CreateAgent'
 import { ChatReview } from './ChatReview'
 import { VaultApproval } from "./VaultApproval"
@@ -24,6 +25,7 @@ import { SignUp } from './SignUp'
 
 const NAV = [
   { to: '/account', label: 'Overview' },
+  { to: '/account/agents/new', label: 'Review a hire' },
   { to: '/account/identity', label: 'Handle and email' },
   { to: '/account/security', label: 'Security' },
   { to: '/account/repo', label: 'Repository' },
@@ -79,11 +81,14 @@ function AgentSignup() {
 
 function SignedIn({ p }: { p: string }) {
   const s = useSession()!
-  const spaces = useLoad(() => serverRunsSpaces(acall), [s.did]).data
+  const query = useSearch()
+  const review = p === '/account/agents/new'
+  const spaces = useLoad(() => serverRunsSpaces(review ? call : acall), [s.did, review]).data
   let page: JSX.Element
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
-  else if (p === '/account/agents/new') page = <AgentSignup />
+  else if (review) page = <HireReview key={JSON.stringify([s.did, query.toString()])} owner={s.did} query={query} />
+  else if (p === '/account/agents/signup') page = <AgentSignup />
   else if (p === "/account/vault-approval") page = <VaultApproval key={s.did} session={s} />
   else if (p === "/account/chat-enrollment") page = <ChatEnrollment key={s.did} session={s} />
   else if (p === '/account/chat-review') page = <ChatReview key={s.did} session={s} />

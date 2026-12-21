@@ -3674,3 +3674,27 @@ table.data td.spc-json {
 table.data.fit .row {
   flex-wrap: nowrap;
 }
+
+.hire-summary .hire-row {
+  display: grid;
+  grid-template-columns: minmax(7rem, 1fr) 3fr;
+  gap: 0.5rem;
+  padding: 0.4rem 0;
+}
+.hire-summary dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.hire-vault {
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 0.75rem;
+  margin: 0.75rem 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .hire-summary .hire-row {
+    grid-template-columns: 1fr;
+    gap: 0.1rem;
+  }
+}

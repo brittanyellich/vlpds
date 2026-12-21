@@ -744,6 +744,24 @@ async fn vault_list_boundary() {
     p.db.put(&k, member).await.unwrap();
     assert_eq!(snapshot("list_vaults").await.unwrap()["vaults"].as_array().unwrap().len(), 1);
     assert!(snapshot("read_page").await.is_none());
+    // Member-only grants cannot constrain a vault with public access.
+    let policy_key = state::space_key(&owner, &space.sid);
+    let raw = p.db.get(&policy_key).await.unwrap().unwrap();
+    for (public_read, public_write) in [(true, false), (false, true), (true, true)] {
+        let mut row = crate::space::rows::SpaceRow::decode(&raw).unwrap();
+        row.policy = crate::space::rows::Policy::Member {
+            public_read,
+            public_write,
+            allowed_apps: None,
+            publish_policy: false,
+            publish_members: false,
+        };
+        p.db.put(&policy_key, row.encode()).await.unwrap();
+        assert!(snapshot("list_vaults").await.is_none());
+        assert!(vault::live_member(app, &space.uri, &did, std::slice::from_ref(&did)).await.is_none());
+    }
+    p.db.put(&policy_key, raw).await.unwrap();
+    assert!(snapshot("list_vaults").await.is_some());
     assert_eq!(snapshot("get_vault_info").await.unwrap().get("name"), Some(&J::Null));
     let info = "ink.fieldnotes.info";
     put(app, &space, &owner, info, "self", json!({"$type":info,"name":"Notebook"})).await;

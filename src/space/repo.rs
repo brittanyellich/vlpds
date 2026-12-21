@@ -1461,6 +1461,10 @@ pub fn update_space(
     if current.policy.type_name() != next.type_name() {
         for (did, _) in &members {
             muts.push(del(state::space_member_key(authority, &sid, did)));
+            muts.push(put(
+                state::vault_membership_key(authority, &sid, did),
+                rand::random::<[u8; 16]>().to_vec().into(),
+            ));
         }
         host.members.clear();
     }
@@ -1543,6 +1547,12 @@ pub fn set_members(
             continue;
         }
         let key = state::space_member_key(authority, &sid, &member);
+        if was.map(|v| v.read) != access.map(|v| v.read) {
+            muts.push(put(
+                state::vault_membership_key(authority, &sid, &member),
+                rand::random::<[u8; 16]>().to_vec().into(),
+            ));
+        }
         muts.push(match access {
             Some(a) => put(key, a.encode()),
             None => del(key),

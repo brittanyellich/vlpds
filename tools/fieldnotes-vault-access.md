@@ -1,6 +1,6 @@
 # ADR — Agent-held access to a FieldNotes vault
 
-Proposed for security review. This change adds an access decision and synthetic tests only. It enables no tools, grants, writes or deployment.
+The v2 implementation is opt-in and read-only. See the [client runbook](mcp-record-client/README.md#concurrent-fieldnotes-clients) for the local host procedure.
 
 ## Decision
 
@@ -52,9 +52,9 @@ Start with the designated non-public-posting preview agent in a dedicated non-se
 
 ## Metadata pilot (off by default)
 
-Build only `mcp-vault-list`. The [manual selector](../deploy/cloudflare/README.md#optional-single-vault-read-build)
-takes the approved agent, owner, vault and client together from one private
-binding. Leave the ordinary MCP DID input blank. Do not activate until the
+The [manual selector](../deploy/cloudflare/README.md#concurrent-vault-reads)
+enables vault handling independently of the public reader. The owner approves
+each agent and vault in the account UI. Do not activate until the
 existing-grant check confirms no ordinary Space access to this vault, independent client
 review, per-card approval and stored-log checks above.
 
@@ -74,13 +74,13 @@ lookup errors stop the read. More than 32 member rows is refused. Over 64
 page versions or 32 KiB of assembled metadata yields an empty incomplete
 result. Stop on incomplete. Never infer absence from a partial result.
 
-Two bounded scans detect observed changes. They cannot give a transactional snapshot across repositories. There is no further I/O after the final comparison.
+Two bounded scans detect observed changes. They cannot give a transactional snapshot across repositories. The final session, approval generation and membership check is the release decision. A withdrawal that commits before this check prevents release. Decisions cannot retract previously released results.
 
 ## Local page preview (off by default)
 
 The separate `mcp-vault-page` build includes the metadata tools. It adds
-`read_page({"rkey":"<approved-key>"})` only for the operator-pinned
-`VLPDS_MCP_PAGE_RKEY`. The exact whole-vault read grant and public client
+`read_page({"rkey":"<approved-key>"})` using the approved page policy, either one to six
+explicit keys or an explicit whole-vault selection. The exact whole-vault read grant and public client
 checks still apply. This pin restricts the tool only. Ordinary Space grants can read channels directly. The pilot session below refuses direct access. Never accept a URI, writer, collection,
 pagination cursor or an alternate vault from the caller.
 
@@ -155,8 +155,8 @@ redaction, audit review and per-card approval are complete.
 
 ## Server approval and audit pilot
 
-The embedding server may configure one dedicated public client and one exact
-agent, owner and vault. The standalone binary defaults to off. The
+Each approval binds one client, agent, owner and vault. Concurrent pairs
+have independent sessions and approval versions. The standalone binary defaults to off. The
 owner reads the actual key thumbprint directly from the client,
 never from an agent. On a trusted computer, POST review to
 `/account/vault-read` with that thumbprint and absolute expiry. Compare every
@@ -190,13 +190,13 @@ factors. The owner UI and the agent OAuth consent are separate steps.
    character. Ignore only the spaces between groups. Case, hyphens and
    underscores matter. Stop on any difference. Check the owner, reader,
    vault, client, read action and
-   expiry. The drill requests one hour and replaces any current approval.
+   expiry. Use a one-hour expiry for the drill. Withdraw an active approval before replacing it.
    Confirm with owner password and TOTP only on the verified PDS origin.
    Only after success type `APPROVED` in that same terminal within five
    minutes. Otherwise cancel and check the current approval.
 4. The default browser opens the local start link. Sign in as the agent,
    not the owner. Stop on an unexpected identity, issuer or scope. The
-   client compares one snapshot and requests revocation. To withdraw even
+   client compares the pinned snapshots and requests revocation. To withdraw even
    after client exit, review the current approval on the owner page, check
    the displayed key and revoke. Complete the separate closure checks below.
 

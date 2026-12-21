@@ -57,7 +57,7 @@ fn incomplete() -> J {
 
 async fn snapshot(app: &App, s: &Space, did: &str, key: &str) -> Option<J> {
     gate(app, s, did).await?;
-    let authors = writers(app, s).await?;
+    let authors = writers(app, s, None).await?;
     let path = format!("{PAGE}/{key}");
     let mut page: Option<Version> = None;
     let mut revisions = Vec::new();

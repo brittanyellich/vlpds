@@ -16,11 +16,23 @@ fn tool(name: &str, description: &str, create: bool) -> J {
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
+pub(in crate::xrpc) fn vault_available(app: &App) -> bool {
+    #[cfg(feature = "mcp-vault-list")]
+    {
+        app.config.vault_gate.is_some()
+    }
+    #[cfg(not(feature = "mcp-vault-list"))]
+    {
+        let _ = app;
+        false
+    }
+}
+
 pub(in crate::xrpc) async fn metadata(
     State(app): AppState,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Response {
-    if app.config.mcp_read_did.is_none() && !peer.ip().is_loopback() {
+    if app.config.mcp_read_did.is_none() && !vault_available(&app) && !peer.ip().is_loopback() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let issuer = app.public_url.trim_end_matches('/');
@@ -36,7 +48,8 @@ pub(in crate::xrpc) async fn handle(
     axum::Json(req): axum::Json<J>,
 ) -> Response {
     let allowed = app.config.mcp_read_did.as_deref();
-    if (allowed.is_none() && !peer.ip().is_loopback()) || headers.contains_key(header::ORIGIN) {
+    let vault_enabled = vault_available(&app);
+    if (!vault_enabled && allowed.is_none() && !peer.ip().is_loopback()) || headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let resource = format!("{}/.well-known/oauth-protected-resource/mcp", app.public_url.trim_end_matches('/'));
@@ -71,8 +84,8 @@ pub(in crate::xrpc) async fn handle(
         feature = "mcp-planner-read",
         feature = "mcp-vault-list"
     ))]
-    let content = if allowed == Some(did.as_str()) && app.config.spaces && !app.config.dev_mode {
-        let ordinary = crate::xrpc::space::content::grant(&creds);
+    let content = if (vault_enabled || allowed == Some(did.as_str())) && app.config.spaces && !app.config.dev_mode {
+        let ordinary = (allowed == Some(did.as_str())).then(|| crate::xrpc::space::content::grant(&creds)).flatten();
         #[cfg(feature = "mcp-vault-list")]
         let ordinary = ordinary.or_else(|| crate::xrpc::space::content::vault::configured(&app, &creds));
         ordinary
@@ -97,7 +110,11 @@ pub(in crate::xrpc) async fn handle(
         feature = "mcp-vault-list"
     )))]
     let content_only = false;
-    if allowed.is_some_and(|expected| expected != did || (!scopes.identity_only() && !revision_only && !content_only)) {
+    if !content_only
+        && !revision_only
+        && (allowed.is_some() || vault_enabled)
+        && (allowed != Some(did.as_str()) || !scopes.identity_only())
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     #[cfg(feature = "mcp-vault-list")]

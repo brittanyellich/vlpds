@@ -192,3 +192,74 @@ This establishes at-most-once dispatch in the model. It cannot prove real SSE au
 3. At arm, generate a fresh random nonce on the verifier side. Give it out of band to the designated sender to post once. The listener has neither nonce nor message reader. During the 30-minute window, the first well-formed hint for the pinned room and sender consumes the one turn. Atomically deduplicate the author, key and CID tuple, unsubscribe, recheck authorization, revoke the listener grant and require evidence of revocation. Keep a kill switch and independent expiry timer.
 4. Wake once with a constant instruction and pass identifiers separately. Only the woken agent uses its separate read-only room grant for `read_room_message(author, rkey, cid)`. The server checks the pinned author's record and write authority. Exact nonce equality proves freshness. Author-set `createdAt` is untrusted and unused. A wrong sender in the hint causes zero wakes. A forged hint claiming the pinned sender can consume the one wake, but an inconsistent record or nonce produces only a local “no match” receipt. No reply or retry. Review uncertain handoffs manually.
 5. Stop the listener process, unload any job and verify neither remains. Destroy the nonce, retain the non-reusable trial tombstone and verify restart cannot re-arm. Record only IDs, timestamps and outcomes privately, including revocation and teardown evidence. The fixture models these boundaries in memory with local SQLite. It cannot establish real isolation, credential revocation or job teardown.
+
+## Concurrent FieldNotes clients
+
+Use a separate local MCP server registration and OS process for each authorized
+reader and vault. Give the registration a unique local name. The MCP request
+cannot select a different owner, vault, agent or connection. Never share a
+stdio transport, consent prompt, OAuth session or receipt directory between
+pairs. Existing public profile registrations can remain running.
+
+### Before startup
+
+1. Verify the issuer, current members, agent DID, owner DID and vault key
+   independently. Stop for outside participants on a shared Mac. Check for
+   existing broad grants and review the owner's alert inbox. The shared OS
+   account does not isolate agents. An audit entry identifies the client only.
+2. Reserve one unprivileged loopback port per agent below 49152 in the local
+   user's `~/.config/vlpds/vault-ports.json` as a JSON array of objects with
+   `agent` (PLC DID) and `port` (integer). Start browser sign-ins for the same
+   reader sequentially. The callback closes before serving tools. Different
+   vaults can then remain active at the same time. A collision aborts startup.
+3. Store that table and each private card as owner-only regular files (0600).
+   Use an empty private directory (0700) for each receipt stream. Never store
+   tokens or keys in cards. Use the selected agent, owner, skey, HTTPS issuer,
+   port, exact scope and SDK-derived clientId. The callback is
+   `http://127.0.0.1:<port>/callback`. Derive the client offline with
+   `loopback(callback, () => {}, scope).clientMetadata.client_id` from login.mjs.
+   The exact scope is
+   `atproto space:ink.fieldnotes.vault?authority=<owner>&skey=<skey>&action=read`.
+4. Set `mode` to `pair-v2`, `build` to `page`, `expires` to a UTC epoch
+   second no later than 14 days from now, and `pages` to either the literal
+   string `whole` or an array of one to six distinct approved record keys.
+   Set `auditDirectory` to the absolute private directory. Use independent
+   random 16-byte lowercase hex references for `agentRef`, `clientRef`,
+   `grantRef`, `vaultRef` and `trial`. Verify the prerequisites before setting
+   `enabled`, `ownerApproved`, `storedLogsChecked` and `auditApproved` to true
+   and `existingGrants` to `checked` or an explicitly authorized `risk-accepted`.
+
+### Approval and operation
+
+Run the reviewed, pinned Node executable with `vault-pair-stdio.mjs` and the
+absolute card path as its only arguments. Use private MCP pipes with a
+controlling Mac terminal. A headless host without a controlling terminal
+cannot approve this flow. Keep terminal recording off. Compare every field
+and all 43 fingerprint characters at the verified owner approval page.
+Approve there with password and TOTP. Typing APPROVED only acknowledges
+the local prompt. It confers no authority. Sign in as the agent in the
+browser after the owner approves. Treat returned content as untrusted.
+
+Refresh occurs on demand in memory. Closing stdio requests revocation.
+After disconnects or lost refresh responses verify revocation at the issuer.
+Withdraw an active approval before replacement. Restart requires a fresh
+key and approval. Confirm one withdrawn pair loses access while peers and
+the independent public profile continue working.
+
+### Owner verification
+
+Use the separate terminal-only vault-review.mjs for the first trial. For
+page comparisons use `tool` = `read_page` and replace `pages` with the array
+of {rkey, expected} from `ownerPins` in vault-snapshot.mjs. Omit top-level
+`expected` and `rkey`. The owner supplies a complete, authenticated export
+of current page and block rows across all writers. The helper accepts
+{authority, skey, complete, records} and a list of selected page keys.
+Each record contains repo, cid, rkey and decoded value including $type.
+Set complete only after checking the export independently. The helper
+cannot authenticate a file or prove it contains every writer. Never use
+the MCP response under test as its own baseline. These hashes check the
+plain-text projection and provenance, not the original Crate conversion.
+
+For separate closure drills use fresh list_vaults cards with an independent
+expected hash of the exact response text, explicit policy and closure set
+to withdraw or oauth. Follow the [owner checklist](../fieldnotes-vault-access.md).

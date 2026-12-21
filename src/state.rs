@@ -373,6 +373,12 @@ pub fn space_key(authority: &str, sid: &SpaceId) -> Vec<u8> {
     space_prefix(SPACE_FAMILY, authority, sid)
 }
 
+// Keep a generation tombstone outside the swept membership rows so a
+// remove/rejoin cannot revive a pre-removal vault grant.
+pub fn vault_membership_key(authority: &str, sid: &SpaceId, member: &str) -> Vec<u8> {
+    private_key(authority, &format!("vault-read/v2/member/{}/{}", hex::encode(sid), member))
+}
+
 pub fn space_member_key(authority: &str, sid: &SpaceId, member: &str) -> Vec<u8> {
     keyed(authority, SPACE_MEMBER_FAMILY, &[authority.as_bytes(), b"\0", sid, member.as_bytes()])
 }

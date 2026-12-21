@@ -7,6 +7,11 @@ import { join } from 'node:path'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { loopback } from './login.mjs'
+import { closeOnce } from './vault-close-once.mjs'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { servePair } from './vault-pair.mjs'
+import { pageHash } from './vault-snapshot.mjs'
 import { trial } from './vault-card.mjs'
 
 const base = 'https://pds.example'
@@ -21,7 +26,7 @@ const target = { authority: owner, skey: 'one', incomplete: false }
 
 async function fixture(t, tool = 'read_page', fault = '') {
   const probe = createServer()
-  probe.listen(0, '127.0.0.1')
+  probe.listen(fault.startsWith('pair') ? 18000 + (process.pid % 20000) : 0, '127.0.0.1')
   await once(probe, 'listening')
   const port = probe.address().port
   await new Promise((resolve) => probe.close(resolve))
@@ -99,7 +104,12 @@ async function fixture(t, tool = 'read_page', fault = '') {
       })
     assert.ok(req.headers.has('dpop'))
     if (u.pathname === '/mcp') {
-      assert.equal(req.headers.get('authorization'), 'DPoP ' + marker)
+      assert.equal(req.headers.get('authorization'), 'DPoP ' + (state.rotated ? 'replacement' : marker))
+      if (state.rejectRead) return new Response(null,{status:401})
+      if (state.closed) {
+        state.oldAccess++
+        return new Response(null, {status: fault === 'still valid' ? 200 : 401})
+      }
       const { id, method, params } = await req.json()
       if (method === 'notifications/initialized') return new Response(null, { status: 202 })
       let result
@@ -110,6 +120,10 @@ async function fixture(t, tool = 'read_page', fault = '') {
         result = { tools: names.map((name) => ({ name })) }
       } else {
         state.reads++
+        if (Array.isArray(card.pages)) {
+          assert.equal(params.arguments.rkey, card.pages[state.reads - 1].rkey)
+          return Response.json({id,jsonrpc:'2.0',result:{content:[{type:'text',text:JSON.stringify({...data,rkey:params.arguments.rkey})}]}},{headers:{'cache-control':'private, no-store'}})
+        }
         assert.equal(method, 'tools/call')
         assert.deepEqual(params, { name: tool, arguments: page ? { rkey: data.rkey } : {} })
         if (fault === 'denied') return new Response(marker, { status: 403 })
@@ -124,6 +138,7 @@ async function fixture(t, tool = 'read_page', fault = '') {
     const form = new URLSearchParams(await req.text())
     if (u.pathname === '/oauth/par') {
       state.par = true
+      state.parCount = (state.parCount ?? 0) + 1
       const { crv, kty, x, y } = JSON.parse(Buffer.from(req.headers.get('dpop').split('.')[0], 'base64url')).jwk
       assert.equal(shown, createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url'))
       assert.equal(form.get('scope'), scope)
@@ -135,11 +150,26 @@ async function fixture(t, tool = 'read_page', fault = '') {
       )
     }
     if (u.pathname === '/oauth/revoke') {
-      assert.equal(form.get('token'), marker)
+      assert.equal(form.get('token'), state.rotated ? 'replacement' : marker)
       state.revokes++
+      state.closed = true
       return Response.json({}, { status: fault === 'revoke' ? 503 : 200 })
     }
     assert.equal(u.pathname, '/oauth/token')
+    if (form.get('grant_type') === 'refresh_token') {
+      if (fault === 'pair-renew') {
+        assert.equal(form.get('refresh_token'), 'refresh-private')
+        assert.equal(state.rotated, undefined)
+        if (state.beforeRotation) await state.beforeRotation()
+        if (state.refuseRotation) return Response.json({error:'invalid_grant'},{status:400})
+        state.rotated = true
+        return Response.json({sub:agent,scope,token_type:'DPoP',expires_in:900,access_token:'replacement',refresh_token:'rotated'})
+      }
+      state.refreshes++
+      assert.equal(state.closed, true)
+      assert.equal(form.get('refresh_token'), 'refresh-private')
+      return Response.json({error: fault === 'bad error' ? 'invalid_request' : 'invalid_grant'}, {status:400})
+    }
     assert.equal(form.get('grant_type'), 'authorization_code')
     return Response.json({
       sub: fault === 'wrong reader' ? owner : agent,
@@ -157,12 +187,13 @@ async function fixture(t, tool = 'read_page', fault = '') {
       return browser(callback + '?' + new URLSearchParams({ iss: base, state: csrf, code: marker }))
     })
   }
-  return { card, file, state, run: () => trial(card, open, async jkt => {
+  const confirm = async jkt => {
     assert.equal(state.par, undefined)
     assert.match(jkt, /^[A-Za-z0-9_-]{43}$/)
     shown = jkt
     return fault !== 'cancel'
-  }) }
+  }
+  return { card, file, state, open, confirm, run: () => trial(card, open, confirm) }
 }
 
 for (const tool of [...meta, 'read_page'])
@@ -240,4 +271,129 @@ test('owner cancellation before PAR sends no authorization request', async t => 
   await assert.rejects(f.run(), /Trial incomplete/)
   assert.equal(f.state.par, undefined)
   assert.equal(f.state.reads, 0)
+})
+
+for (const mode of ['oauth','withdraw']) for (const fault of ['', 'still valid','bad error']) {
+  test('single closure ' + mode + ' ' + fault, async t => {
+    const {card, file, state, open, confirm} = await fixture(t,'list_vaults', fault)
+    Object.assign(state,{refreshes:0, oldAccess:0})
+    const lines = []
+    const exit = await closeOnce(card,open,confirm,mode,async () => {
+      assert.equal(state.revokes,0)
+      state.closed = true
+      return true
+    }, line => lines.push(line))
+    assert.equal(state.parCount,1)
+    assert.equal(state.reads,1)
+    assert.equal(state.revokes,1)
+    assert.equal(state.oldAccess,1)
+    assert.equal(state.refreshes,fault === 'still valid' ? 0 : 1)
+    assert.equal(exit,fault ? 2 : 1)
+    assert.deepEqual(lines,[fault ? 'Closure incomplete. Stop.' : 'Access 401. Refresh 400 invalid_grant. Stopped.'])
+    assert.doesNotMatch(await readFile(file,'utf8'),/refresh-private|private-canary|dpopJwk/)
+  })
+}
+
+test('busy callback aborts before any discovery or PAR', async t => {
+  const f = await fixture(t)
+  const server = createServer()
+  server.listen(f.card.port,'127.0.0.1')
+  await once(server,'listening')
+  t.after(() => server.close())
+  await assert.rejects(f.run(),/Trial incomplete/)
+  assert.equal(f.state.count,0)
+})
+
+test('six pinned pages, one consent, one revoke, no extra output',async t=>{
+  const f=await fixture(t)
+  const pins=Array.from({length:6},(_,i)=>({rkey:'p'+i,expected:pageHash({...target,rkey:'p'+i,title:marker,blocks:[]})}))
+  delete f.card.expected
+  delete f.card.rkey
+  f.card.pages=pins
+  const results=[]
+  await trial(f.card,f.open,f.confirm,(...row)=>results.push(row))
+  assert.deepEqual(results,pins.map(p=>[p.rkey,true]))
+  assert.equal(f.state.parCount,1)
+  assert.equal(f.state.revokes,1)
+  assert.equal(f.state.reads,6)
+})
+
+test('pair host connects via SDK, reads twice and signs out on MCP close', {timeout:8000}, async t => {
+  const f = await fixture(t, 'read_page', 'pair')
+  const [left, right] = InMemoryTransport.createLinkedPair()
+  const client = new Client({name:'local',version:'1'})
+  const stop = new AbortController()
+  t.after(() => stop.abort())
+  const host = servePair({...f.card,mode:'pair-v2',pages:'whole',expires:Math.floor(Date.now()/1000)+600},
+    left, f.open, text => f.confirm(text.split('JKT: ')[1].split('\n')[0].replaceAll(' ','')), stop.signal, [f.card])
+  await Promise.race([client.connect(right),host])
+  for(let i=0;i<2;i++) {
+    const result = await client.callTool({name:'read_page',arguments:{rkey:f.card.rkey}})
+    assert.equal(JSON.parse(result.content[0].text).title,marker)
+  }
+  await client.close()
+  await host
+  assert.equal(f.state.reads,2)
+  assert.equal(f.state.revokes,1)
+  assert.doesNotMatch(await readFile(f.file,'utf8'),/private-canary|refresh-private|day-2026/)
+})
+
+test('snapshot mismatches still report each pinned page',async t=>{
+  const f=await fixture(t)
+  delete f.card.expected
+  delete f.card.rkey
+  f.card.pages=['first','second'].map(rkey=>({rkey,expected:hash('mismatch')}))
+  const results=[]
+  await assert.rejects(trial(f.card,f.open,f.confirm,(...row)=>results.push(row)))
+  assert.deepEqual(results,[['first',false],['second',false]])
+  assert.equal(f.state.revokes,1)
+})
+
+test('rotated session stops on denial and signs out the latest token', {timeout:8000}, async t => {
+  const f = await fixture(t, 'read_page', 'pair-renew')
+  const [left,right] = InMemoryTransport.createLinkedPair()
+  const client = new Client({name:'local',version:'1'})
+  const stop = new AbortController()
+  t.after(() => stop.abort())
+  const host = servePair({...f.card,mode:'pair-v2',pages:'whole',expires:Math.floor(Date.now()/1000)+3600},
+    left, f.open, text => f.confirm(text.split('JKT: ')[1].split('\n')[0].replaceAll(' ','')), stop.signal, [f.card])
+  await Promise.race([client.connect(right),host])
+  const now = Date.now()
+  t.mock.method(Date,'now',()=>now + 860000)
+  const read = () => client.callTool({name:'read_page',arguments:{rkey:f.card.rkey}})
+  assert.equal(JSON.parse((await read()).content[0].text).title,marker)
+  assert.equal(f.state.rotated,true)
+  f.state.rejectRead = true
+  const denied = await read().catch(()=>null)
+  assert.ok(denied === null || denied.isError)
+  await host
+  assert.equal(f.state.revokes,1)
+  assert.equal(f.state.reads,1)
+})
+
+for (const fault of ['denial', 'shutdown']) test('refresh stops on ' + fault, {timeout:8000}, async t => {
+  const f = await fixture(t, 'read_page', 'pair-renew')
+  const [left,right] = InMemoryTransport.createLinkedPair()
+  const client = new Client({name:'local',version:'1'})
+  const stop = new AbortController()
+  t.after(() => stop.abort())
+  const host = servePair({...f.card,mode:'pair-v2',pages:'whole',expires:Math.floor(Date.now()/1000)+3600},
+    left, f.open, text => f.confirm(text.split('JKT: ')[1].split('\n')[0].replaceAll(' ','')), stop.signal, [f.card])
+  await Promise.race([client.connect(right),host])
+  const now = Date.now()
+  t.mock.method(Date,'now',()=>now + 860000)
+  let attempts = 0
+  f.state.beforeRotation = () => {
+    attempts++
+    if (fault === 'shutdown') stop.abort()
+  }
+  f.state.refuseRotation = fault === 'denial'
+  const response = await client.callTool({name:'read_page',arguments:{rkey:f.card.rkey}}).catch(()=>null)
+  assert.ok(!response || response.isError)
+  // On invalid_grant the SDK may already have purged the local session.
+  const outcome = await host.then(()=>true,()=>false)
+  assert.equal(attempts,1)
+  assert.equal(f.state.reads,0)
+  assert.equal(outcome, f.state.revokes === 1)
+  if (fault === 'shutdown') assert.equal(f.state.revokes,1)
 })

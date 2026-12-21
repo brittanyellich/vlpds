@@ -789,3 +789,14 @@ async fn stopped_agent_dpop_cannot_list_spaces_before_session_cleanup() {
     agent.get(method, filter).await.err(401, "invalid_token");
     other.get(method, filter).await.ok();
 }
+
+/// Without an active vault gate, ordinary Space OAuth must work in both
+/// default and vault builds. SpaceClient drives real loopback PAR and bind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_vault_gate_preserves_loopback_wildcard() {
+    let s = spawn().await;
+    #[cfg(feature = "mcp-vault-list")]
+    assert!(s.app.config.vault_gate.is_none());
+    let reader = SpaceClient::new(&s, "ungated", "space:*?authority=*&action=read_self").await;
+    reader.get("com.atproto.space.listSpaces", &[]).await.ok();
+}

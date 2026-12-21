@@ -180,7 +180,11 @@ receipt before reading data. Admission does not imply a successful result.
 Recheck at release. No XRPC audit reader. Restrict storage inspection to
 administrators. Use a dedicated random 32-byte server HMAC key per pilot.
 Rotate at least every 90 days and on suspected exposure by stopping issuance,
-revoking the card, reconciling receipts, changing keys and consenting anew.
+revoking the approval and its OAuth session, and reconciling receipts.
+Confirm access and refresh are denied and no live card session remains
+before changing the key. Then obtain fresh consent for a new session.
+Never rotate in place with a live session. The keyed network budget would
+treat the same session as new and could send a second alert within an hour.
 Do not reuse signing, encryption or session secrets.
 
 Receipts contain time, fixed operation, admission decision and an HMAC of
@@ -192,7 +196,10 @@ bounded alert sender to a private operator channel and test delivery before
 activation. Alerts carry fixed categories only. Compare authenticated access and
 refresh against the original issuance IP using trusted proxy resolution.
 A different known IP alerts privately without denying or resetting the
-baseline. Missing addresses give no signal. Never include either IP.
+baseline. Access and refresh share one notification attempt per session
+per rolling hour. The private budget stores only keyed session references
+and deadlines. Expired entries are pruned on the next claim. Storage errors
+or a full budget count as dropped alerts and never deny a read. Missing addresses give no signal. Never include either IP.
 A full alert channel gets one bounded retry. Monitor the drop counter and
 exercise the actual private sink before activation. Reconcile each trial
 operation and unexplained extras against private evidence.
@@ -203,6 +210,11 @@ operation and unexplained extras against private evidence.
    ordinary Space grant reaches it, including wildcard and first-party
    grants. Stop if this cannot be verified. Get explicit owner approval per
    agent and whole vault, including channels and messages.
+   Before activation, issue a synthetic card through the deployed trusted
+   proxy. In private issuer storage verify that Session.created_ip matches
+   the known client address, not a proxy hop or a spoofed forwarded header.
+   Verify a changed source gives one private alert across refresh and read.
+   Stop on missing or incorrect attribution. Record pass/fail only.
 2. Use one process per card. Keep keys and tokens in memory only. A restart
    generates a new key and requires new approval. Keep the 14-day approval
    maximum and 15-minute access lifetime. Show the following at review and
@@ -215,7 +227,7 @@ operation and unexplained extras against private evidence.
    access and current refresh token, using the original key. Verify no
    delegation or sync credential could be minted and a separate grant still
    works. A revoke 200 alone proves nothing.
-4. After every window reconcile exactly the admitted operations, aggregated
+4. At least weekly, at each renewal and after every window, reconcile exactly the admitted operations, aggregated
    authenticated denials and the corresponding approval or OAuth revocation
    receipt. A missing session may fail before any audit lookup. Keep the
    issuer denial outcomes separately. A receipt failure alerts without

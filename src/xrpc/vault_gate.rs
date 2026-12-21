@@ -252,6 +252,38 @@ pub(super) async fn authorize(app: &App, s: &Session, path: &str, op: &str) -> b
     false
 }
 
+// One rolling window across workers, refresh rotation and restarts. Spend
+// before enqueue so concurrent calls cannot fill the private channel.
+async fn claim_network(app: &App, g: &Gate, sid: &str, now: i64) -> Option<bool> {
+    const BUDGET: &str = "vault-read/v1/network";
+    let reference = b64u(hmac_sha256(&g.audit_key, &[b"vault-network/v1", sid.as_bytes()]));
+    for _ in 0..3 {
+        let prior = app.get_private(&g.agent, BUDGET).await.ok()?;
+        let mut until: std::collections::BTreeMap<String, i64> = match &prior {
+            Some(b) => serde_json::from_slice(b).ok()?,
+            None => Default::default(),
+        };
+        until.retain(|_, end| *end > now);
+        if until.contains_key(&reference) {
+            return Some(false);
+        }
+        if until.len() >= 256 {
+            return None;
+        }
+        until.insert(reference.clone(), now + 3600);
+        let value = serde_json::to_vec(&until).ok()?;
+        if app
+            .private_cas(&g.agent, vec![Cond::eq(BUDGET, prior)], vec![Op::put(BUDGET, Some(value.into()))])
+            .await
+            .ok()?
+            .applied
+        {
+            return Some(true);
+        }
+    }
+    None
+}
+
 // Use the same trusted-proxy resolution as issuance. A move is advisory only.
 // Do not replace the issuance address on rotation or include it in the alert.
 pub(super) async fn network(app: &App, s: &Session, current: Option<std::net::IpAddr>) {
@@ -263,7 +295,11 @@ pub(super) async fn network(app: &App, s: &Session, current: Option<std::net::Ip
         (s.created_ip.as_deref().and_then(|ip| ip.parse::<std::net::IpAddr>().ok()), current)
     {
         if original.to_canonical() != current.to_canonical() {
-            alert(&g.private_alert, Alert::NetworkChanged).await;
+            match claim_network(app, g, &s.id, now_secs()).await {
+                Some(true) => alert(&g.private_alert, Alert::NetworkChanged).await,
+                Some(false) => {}
+                None => dropped(),
+            }
         }
     }
 }

@@ -1,3 +1,4 @@
+import { attendedLogin } from './vault-login-attended.mjs'
 import { loginOnly, discoveryOnly, loginPlan } from './vault-login-only.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -459,4 +460,50 @@ test('login-only transport refuses tool requests before any network send',async 
     }
   }
   assert.equal(sends,0)
+})
+
+test('attended login validates plan and port registry before callbacks and shares one deadline', async t => {
+  const f = await fixture(t, 'read_page', '', true)
+  const { card, state } = f
+  delete card.rkey
+  delete card.expected
+  delete card.tool
+  Object.assign(card, {
+    mode: 'pair-v2', loginOnly: true, pages: ['unused-login-check'],
+    expires: Math.floor(Date.now() / 1000) + 300,
+  })
+  Object.assign(state, { events: [], oldAccess: 0, refreshes: 0 })
+  const registry = [{ agent: card.agent, port: card.port }]
+  const unexpected = t.mock.fn(() => { throw Error('Unexpected callback') })
+  const blocked = { openBrowser: unexpected, approve: unexpected, withdraw: unexpected }
+  await assert.rejects(attendedLogin({ ...card, loginOnly: false }, registry, blocked))
+  await assert.rejects(attendedLogin(card, [{ agent: card.agent, port: card.port + 1 }], blocked))
+  assert.equal(unexpected.mock.callCount(), 0)
+  assert.equal(state.count, 0)
+  await assert.rejects(readFile(f.file), { code: 'ENOENT' })
+
+  let deadline
+  const ok = await attendedLogin(card, registry, {
+    openBrowser: f.open,
+    approve(display, signal, jkt) {
+      assert.ok(signal instanceof AbortSignal)
+      assert.equal(signal.aborted, false)
+      assert.ok(display.includes(jkt.match(/.{1,4}/g).join(' ')))
+      assert.ok(display.includes(new Date(card.expires * 1000).toISOString()))
+      deadline = signal
+      return f.confirm(jkt)
+    },
+    withdraw(signal) {
+      assert.equal(signal, deadline)
+      assert.equal(signal.aborted, false)
+      state.events.push('withdraw')
+      state.closed = true
+      return true
+    },
+  })
+  assert.equal(ok, true)
+  assert.deepEqual(state.events, [
+    'initialize', 'notifications/initialized', 'tools/list', 'withdraw', 'tools/list', 'refresh', 'revoke',
+  ])
+  assert.equal(state.reads, 0)
 })

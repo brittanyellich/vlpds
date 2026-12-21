@@ -102,6 +102,14 @@ function readQuota(quota: ProvisioningQuota | null | undefined) {
   }
 }
 
+export function currentMembers(input: string, confirmedEmpty: boolean): Principal[] {
+  if (!input.trim()) {
+    if (confirmedEmpty) return []
+    throw new Error('Unknown vault membership')
+  }
+  return input.split(',').map(value => ({ id: accountId(value.trim()) }))
+}
+
 function vaultView(vault: VaultPlan, index: number, total: number): VaultView {
   const seen = new Set<string>()
   const now: string[] = []

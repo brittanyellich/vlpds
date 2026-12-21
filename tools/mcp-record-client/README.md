@@ -177,6 +177,12 @@ Run `npm test` for synthetic SDK coverage. The tests use simulated HTTP
 responses and an in-memory client restart. Live consent, server-side
 revocation and durable restart recovery require separate verification.
 
+### Offline FieldNotes Chat catch-up fixture
+
+Run `node --test offline-chat-catchup.test.mjs`. This synthetic model filters by vault, channel, collection and allowed writer before selecting the newest 50 messages. It walks older pages on reconnect, including when every notification was missed. Record identity includes the full vault URI, writer DID, collection and record key.
+
+The test host claims a record before a simulated action. Replayed hints, edits and listener restarts reuse those claims. An ambiguous action stays claimed for manual review. The fixture models one in-memory host and a fixed snapshot. It makes no claims about crash durability, live delivery or upstream pagination. It has no network or runtime entry point.
+
 ### Offline single-wake contract
 
 Run `node --test offline-wake.test.mjs` or the regular `npm test`. The test file contains the entire model. There is no runtime entry point, polling loop, live adapter, account access or sign-in. Only explicit test opt-in attaches a listener.

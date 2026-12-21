@@ -85,3 +85,16 @@ async fn owner_provisioning_quota_is_owner_scoped_and_counts_every_state() {
     server.xrpc.post("com.atproto.server.deactivateAccount", &json!({}), &alice.auth()).await.ok();
     assert_eq!(server.xrpc.get(QUOTA, &[], &alice.auth()).await.status, 401);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_provisioning_accepts_64_slots_and_preserves_retries() {
+    let server = TestServer::spawn().await;
+    let owner = server.create_account("quotaoperator").await;
+    let journal = Journal::new(&server.app, &owner.did);
+    for i in 0..64 {
+        ok(journal.reserve(&format!("op{i}"), &format!("op{i}.{HANDLE_DOMAIN}"), 64).await);
+    }
+    ok(journal.reserve("op63", &format!("op63.{HANDLE_DOMAIN}"), 64).await);
+    let refused = journal.reserve("op64", &format!("op64.{HANDLE_DOMAIN}"), 64).await.unwrap_err();
+    assert_eq!(refused.error, "AgentQuotaExceeded");
+}

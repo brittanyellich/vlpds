@@ -88,6 +88,8 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
         params: { operationId: saved.operationId }, signal,
       })
       if (signal?.aborted) return
+      if (current.operationId !== saved.operationId || current.handle !== saved.handle.trim().toLowerCase())
+        throw new Error('Saved signup did not match the status response')
       setResult(current)
       return current
     } catch (cause) {

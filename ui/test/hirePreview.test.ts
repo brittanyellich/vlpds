@@ -49,7 +49,7 @@ test('a new identity shows the proposed handle, one slot and a signup step', () 
   assert.equal(p.role, 'Researcher')
   assert.equal(p.host, 'host-a.example')
   assert.deepEqual(p.budget, { incrementalCost: '$20/month', costCentre: 'cc-test-1' })
-  assert.equal(p.stopOwner, 'Owner (did:plc:testowner0000000000000000)')
+  assert.equal(p.stopOwner, 'did:plc:testowner0000000000000000')
   assert.equal(p.grantsIssued, false)
 })
 
@@ -57,7 +57,7 @@ test('a reused identity shows the existing handle and uses no slot', () => {
   const p = buildHirePreview({ ...base, identity: { kind: 'reused', handle: 'agent-b.example', did: 'did:plc:testagentb0000000000000000' } }, room)
   assert.equal(p.identity.slots, 0)
   assert.equal(p.identity.signup, false)
-  assert.match(p.identity.detail, /Existing handle agent-b\.example/)
+  assert.match(p.identity.detail, /Existing account did:plc:testagentb/)
   assert.deepEqual(p.steps, [])
 })
 
@@ -67,11 +67,11 @@ test('exploration keeps Brittany and Bluesky separate with whole-vault exposure 
   const [first, second] = p.vaults
   assert.equal(first.name, 'Brittany (vault-test-0001)')
   assert.equal(second.name, 'Bluesky (vault-test-0002)')
-  assert.deepEqual(first.now, ['Owner (did:plc:testowner0000000000000000)'])
-  assert.deepEqual(first.after, ['Owner (did:plc:testowner0000000000000000)', 'agent-a.example (did:plc:testagenta0000000000000000)'])
-  assert.deepEqual(second.now, ['Owner (did:plc:testowner0000000000000000)', 'Coworker (did:plc:testcoworker000000000000)'])
+  assert.deepEqual(first.now, ['did:plc:testowner0000000000000000'])
+  assert.deepEqual(first.after, ['did:plc:testowner0000000000000000', 'did:plc:testagenta0000000000000000'])
+  assert.deepEqual(second.now, ['did:plc:testowner0000000000000000', 'did:plc:testcoworker000000000000'])
   assert.equal(second.after.length, 3)
-  for (const v of p.vaults) assert.match(v.exposure, /whole .* vault .*every document/)
+  for (const v of p.vaults) assert.match(v.exposure, /whole vault, including channels and messages/)
   assert.equal(first.approval, 'Needs its own approval (1 of 2).')
   assert.equal(second.approval, 'Needs its own approval (2 of 2).')
   assert.deepEqual(p.steps.slice(1), ['Approve Brittany (vault-test-0001) separately', 'Approve Bluesky (vault-test-0002) separately'])
@@ -150,5 +150,33 @@ test('the rendered preview has no interactive actions', () => {
     assert.match(html, /no grants have been issued/)
     assert.match(html, /Stop owner/)
     assert.match(html, /cc-test-1/)
+  }
+})
+
+test('identical titles and steps retain every row, principal labels cannot impersonate accounts', () => {
+  const html = render({ ...exploration, stopOwner: { ...owner, label: 'Impostor' },
+    macSteps: ['Repeat', 'Repeat'], vaults: exploration.vaults.map(v => ({
+      ...v, title: 'Same', requested: [{ ...agent, label: 'Impostor' }],
+    })) })
+  assert.doesNotMatch(html, /Impostor/)
+  assert.equal(html.match(/<li>Repeat<\/li>/g)?.length, 2)
+  assert.equal(html.match(/<article/g)?.length, 2)
+  for (const v of exploration.vaults) assert.ok(html.includes('Same (' + v.id + ')'))
+  assert.doesNotMatch(render({ ...base, identity: { kind: 'reused', did: agent.id, handle: 'impostor.example' } }), /impostor/)
+})
+
+test('oversize and direction-changing text are rejected without truncating IDs', () => {
+  const huge = 'a'.repeat(513)
+  for (const change of [{ role: huge }, { host: huge }, { budget: { ...base.budget, costCentre: huge } },
+    { macSteps: [huge] }, { stopOwner: { id: huge } }, { role: 'abc\u202edef' }])
+    assert.throws(() => render({ ...base, ...change }))
+})
+
+test('paused, full and unresolved recovery drafts never suggest starting signup', () => {
+  for (const preview of [buildHirePreview(exploration), buildHirePreview(exploration, room, true),
+    buildHirePreview(exploration, { ...room, remaining: 0 })]) {
+    assert.equal(preview.identity.signup, false)
+    assert.equal(preview.nextIrreversibleStep, undefined)
+    assert.equal(preview.steps.some(step => step.startsWith('Sign up')), false)
   }
 })

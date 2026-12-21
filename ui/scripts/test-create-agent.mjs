@@ -17,6 +17,7 @@ try {
   const agentDid = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa'
   let operation
   let status = 'pending'
+  let stale = false
   let posts = 0
   const requested = []
   const legacyId = '00000000-0000-4000-8000-000000000000'
@@ -51,11 +52,23 @@ try {
     }
     requested.push(new URL(route.request().url()).searchParams.get('operationId'))
     assert.equal(route.request().headers().authorization, 'Bearer alice')
-    return route.fulfill({ json: { ...operation, status, ...(status === 'ready' && { did: agentDid }) } })
+    return route.fulfill({ json: { ...operation, ...(stale && { operationId: 'unrelated' }), status, ...(status === 'ready' && { did: agentDid }) } })
   })
 
-  const handoff = origin + '/account/agents/new?handle=agent.example.com&owner=alice.example.com'
-  await page.goto(handoff)
+  await page.route('**/xrpc/vlpds.agent.listUnfinishedProvisioning', route =>
+    route.fulfill({ json: { operations: [] } }))
+  await page.route('**/xrpc/vlpds.agent.getProvisioningQuota', route =>
+    route.fulfill({ json: { limit: 1, occupied: 0, remaining: 1,
+      states: { reserved: 0, pending: 0, ready: 0, needsReconciliation: 0 } } }))
+  const handoff = origin + '/account/agents/signup?handle=agent.example.com&owner=alice.example.com'
+  const legacy = handoff.replace('/agents/signup', '/agents/new')
+  await page.goto(legacy + '&ignored=discard')
+  const proceed = page.getByText('Continue to separate signup')
+  await proceed.waitFor()
+  assert.equal(await page.locator('form').count(), 0)
+  assert.equal(posts, 0)
+  await proceed.click()
+  assert.equal(new URL(page.url()).searchParams.has('ignored'), false)
   const handleField = page.getByLabel('Agent handle')
   await handleField.waitFor()
   assert.equal(await handleField.inputValue(), 'agent.example.com')
@@ -102,7 +115,13 @@ try {
   assert.ok(requested.every((id) => id === operation.operationId))
   const returnState = 'a'.repeat(64)
   await page.route('http://127.0.0.1:19437/provisioned?**', (route) => route.fulfill({ body: 'Returned to setup' }))
+  stale = true
   await page.goto(handoff + '&returnPort=19437&state=' + returnState)
+  await page.getByText(/Could not check provisioning status/).waitFor()
+  assert.equal(await page.getByText(agentDid, { exact: true }).count(), 0)
+  stale = false
+  await page.goto(legacy + '&returnPort=19437&state=' + returnState)
+  await page.getByText('Open saved signup').click()
   await page.waitForURL('http://127.0.0.1:19437/provisioned?**')
   const returned = new URL(page.url())
   assert.deepEqual(Object.fromEntries(returned.searchParams), { state: returnState, agent: agentDid, owner: alice.did })

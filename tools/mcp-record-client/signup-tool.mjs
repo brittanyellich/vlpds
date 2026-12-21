@@ -48,7 +48,7 @@ export function signupTool({ base, owner, suffix }, send = fetch) {
       if (check.result?.$type === method + '#resultUnavailable')
         return reply('Handle unavailable. Check for an existing account before choosing another.', true)
       if (check.result?.$type !== method + '#resultAvailable') throw new Error()
-      const url = new URL('/account/agents/new', base)
+      const url = new URL('/account/agents/signup', base)
       url.search = new URLSearchParams({ owner, handle })
       return reply('Available at check time. Nothing reserved. Review the owner and handle, then enter email and password only on the PDS page. ' + url.href)
     } catch {

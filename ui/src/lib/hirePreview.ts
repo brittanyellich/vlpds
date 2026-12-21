@@ -1,7 +1,7 @@
 // Pure view model for reviewing a proposed hire before anything is created.
 // No I/O: it never reserves, signs up, or issues grants.
 
-export type Principal = { id: string; label: string }
+export type Principal = { id: string; label?: string }
 
 export type VaultPlan = {
   id: string
@@ -12,7 +12,7 @@ export type VaultPlan = {
 
 export type HireIdentity =
   | { kind: 'new'; handle: string }
-  | { kind: 'reused'; handle: string; did: string }
+  | { kind: 'reused'; handle?: string; did: string }
   /** A person who joins with their existing account; no agent account is made. */
   | { kind: 'manual'; participant: Principal }
 
@@ -65,10 +65,22 @@ export type HirePreview = {
   grantsIssued: false
 }
 
-const who = (p: Principal) => `${p.label} (${p.id})`
+function bounded(value: string, max = 160) {
+  if (typeof value !== 'string' || !value.trim() || value.length > max || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value))
+    throw new Error('Invalid or oversized draft text')
+  return value
+}
+
+export function accountId(id: string) {
+  if (!/^(?:did:[a-z0-9]+:[a-zA-Z0-9._:%-]+|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)$/.test(bounded(id, 253)))
+    throw new Error('Invalid account ID')
+  return id
+}
+
+const who = (p: Principal) => accountId(p.id)
 
 function count(value: unknown): number | null {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
 function readQuota(quota: ProvisioningQuota | null | undefined) {
@@ -109,27 +121,35 @@ function vaultView(vault: VaultPlan, index: number, total: number): VaultView {
   }
   return {
     id: vault.id,
-    name: who({ id: vault.id, label: vault.title }),
+    name: `${bounded(vault.title)} (${vault.id})`,
     now,
     after,
     added,
     exposure: added.length
-      ? `A grant reads the whole ${vault.title} vault (${vault.id}): every document in it, not a selection.`
+      ? `A grant reads the whole vault, including channels and messages.`
       : `No new access requested to ${vault.title} (${vault.id}).`,
     approval: added.length ? `Needs its own approval (${index + 1} of ${total}).` : 'No approval needed.',
   }
 }
 
-export function buildHirePreview(plan: HirePlan, quota?: ProvisioningQuota | null): HirePreview {
+export function buildHirePreview(plan: HirePlan, quota?: ProvisioningQuota | null, recoveryPending = false): HirePreview {
+  if (!Array.isArray(plan.vaults) || plan.vaults.length > 32 ||
+      (plan.macSteps !== undefined && (!Array.isArray(plan.macSteps) || plan.macSteps.length > 32)))
+    throw new Error('Invalid draft lists')
   const ids = new Set<string>()
   for (const vault of plan.vaults) {
     if (!vault.id) throw new Error('Every vault needs an ID')
     // Two entries for one vault would hide part of its exposure.
     if (ids.has(vault.id)) throw new Error(`Vault ${vault.id} is listed twice`)
+    if (!/^[!-~]+$/.test(bounded(vault.id, 512)) || !Array.isArray(vault.current) ||
+        !Array.isArray(vault.requested) || vault.current.length + vault.requested.length > 256)
+      throw new Error('Invalid vault')
     ids.add(vault.id)
   }
 
   const { identity } = plan
+  if (identity.kind === 'new' && accountId(identity.handle).startsWith('did:')) throw new Error('Expected handle')
+  if (identity.kind === 'reused' && !accountId(identity.did).startsWith('did:')) throw new Error('Expected DID')
   const slots = identity.kind === 'new' ? 1 : 0
   const heading =
     identity.kind === 'new' ? 'New agent account' : identity.kind === 'reused' ? 'Reused agent account' : 'Manual coworker'
@@ -137,7 +157,7 @@ export function buildHirePreview(plan: HirePlan, quota?: ProvisioningQuota | nul
     identity.kind === 'new'
       ? `Proposed handle ${identity.handle}. Uses 1 provisioning slot.`
       : identity.kind === 'reused'
-        ? `Existing handle ${identity.handle} (${identity.did}). Uses no new slot.`
+        ? `Existing account ${identity.did}. Uses no new slot.`
         : `${who(identity.participant)} joins with their existing account. No new account, no slot.`
 
   const changing = plan.vaults.filter(v => v.requested.some(p => !v.current.some(c => c.id === p.id)))
@@ -162,25 +182,29 @@ export function buildHirePreview(plan: HirePlan, quota?: ProvisioningQuota | nul
     }
   }
 
+  if (slots && recoveryPending) {
+    warnings.push({ level: 'pause', text: 'Check earlier operations before starting another signup.' })
+  }
+  const signup = identity.kind === 'new' && warnings.length === 0
   const steps: string[] = []
-  if (identity.kind === 'new') steps.push(`Sign up ${identity.handle} (uses 1 slot)`)
+  if (signup) steps.push(`Sign up ${identity.handle} (uses 1 slot)`)
   for (const v of vaults) if (v.added.length) steps.push(`Approve ${v.name} separately`)
 
   return {
-    identity: { kind: identity.kind, heading, detail, slots, signup: identity.kind === 'new' },
-    role: plan.role,
-    host: plan.host,
-    budget: { ...plan.budget },
+    identity: { kind: identity.kind, heading, detail, slots, signup },
+    role: bounded(plan.role),
+    host: bounded(plan.host),
+    budget: { incrementalCost: bounded(plan.budget.incrementalCost), costCentre: bounded(plan.budget.costCentre) },
     stopOwner: who(plan.stopOwner),
     vaults,
     vaultNotice:
-      'A grant reads the whole vault. Each vault is approved separately; approving one never approves another.',
+      'A grant reads the whole vault, including channels and messages. Each vault is approved separately; approving one never approves another.',
     capacity,
     warnings,
     blocked: warnings.some(w => w.level === 'block'),
     steps,
-    macSteps: plan.macSteps ?? [],
-    nextIrreversibleStep: plan.nextIrreversibleStep,
+    macSteps: (plan.macSteps ?? []).map(step => bounded(step)),
+    nextIrreversibleStep: signup && plan.nextIrreversibleStep !== undefined ? bounded(plan.nextIrreversibleStep) : undefined,
     declineNote: 'You can decline or pause this hire. Nothing has been created and no grants have been issued.',
     grantsIssued: false,
   }

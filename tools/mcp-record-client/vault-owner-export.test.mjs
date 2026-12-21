@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, stat, rm, realpath } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, stat, rm, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { P256Keypair } from '@atproto/crypto'
@@ -89,7 +89,17 @@ test('two writers, paginated manifests and values, CID and independent owner-onl
   const path=join(dir,'owner-pins.json')
   assert.equal((await stat(path)).mode & 0o777,0o600)
   assert.deepEqual(JSON.parse(await readFile(path,'utf8')),result)
-  await assert.rejects(savePins(dir,result))
+  assert.deepEqual(await readdir(dir), ['owner-pins.json'])
+  await assert.rejects(savePins(dir, {pages:[]}), {code:'EEXIST'})
+  assert.deepEqual(await readdir(dir), ['owner-pins.json'])
+  assert.deepEqual(JSON.parse(await readFile(path,'utf8')), result)
+})
+
+test('failed serialization leaves neither a partial target nor a temporary file', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'synthetic-owner-')))
+  t.after(() => rm(dir, {recursive:true, force:true}))
+  await assert.rejects(savePins(dir, {invalid:1n}), TypeError)
+  assert.deepEqual(await readdir(dir), [])
 })
 for (const [fault, expected] of Object.entries({
   missing:'writers', offline:'records', rev:'changed', changed:'changed', member:'writers',

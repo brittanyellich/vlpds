@@ -1,5 +1,6 @@
 // Private owner terminal only. No tool registration or default network action.
-import { open, lstat, realpath } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { open, lstat, realpath, link, unlink } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -15,11 +16,20 @@ export async function savePins(dir, result) {
   const st = await lstat(dir)
   requireSafe(st.isDirectory() && st.uid === process.getuid() && (st.mode & 0o777) === 0o700 &&
     await realpath(dir) === dir)
-  const file = await open(join(dir, 'owner-pins.json'), 'wx', 0o600)
+  const directory = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
   try {
-    await file.writeFile(JSON.stringify(result))
-    await file.sync()
-  } finally { await file.close() }
+    const temp = join(dir, '.owner-pins.' + randomUUID() + '.tmp')
+    const file = await open(temp, 'wx', 0o600)
+    try {
+      try {
+        await file.writeFile(JSON.stringify(result))
+        await file.sync()
+      } finally { await file.close() }
+      // Publish the complete file without replacing a concurrent export.
+      await link(temp, join(dir, 'owner-pins.json'))
+    } finally { await unlink(temp) }
+    await directory.sync()
+  } finally { await directory.close() }
 }
 
 async function run() {

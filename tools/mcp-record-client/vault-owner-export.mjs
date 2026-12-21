@@ -48,7 +48,7 @@ async function inventory(c, api, space, stage) {
   check(info.space === space && info.policy.$type === 'com.atproto.memberspace.policy' &&
     info.policy.publicRead === false && info.policy.publicWrite === false)
   stage.code = 'membership'
-  const members = await drain(api.members, 'members', m => m.did, 32, 32)
+  const members = await drain(api.members, 'members', m => m.did, c.roster.length + 1, 32)
   const audience = new Set(), writers = new Set([c.owner])
   for (const m of members) {
     check(did(m.did) && !audience.has(m.did) && typeof m.read === 'boolean' && typeof m.write === 'boolean')

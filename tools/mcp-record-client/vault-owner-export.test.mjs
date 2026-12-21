@@ -139,3 +139,22 @@ test('synthetic owner session and signed per-writer requests only',async()=>{
   })
   assert.deepEqual(await exportPins(c,api),await exportPins(c,fake()))
 })
+
+test('both inventories drain 128 roster members plus the owner in bounded pages', async () => {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567'
+  const roster = [agent, ...Array.from({length:127}, (_, i) =>
+    'did:plc:' + 'c'.repeat(22) + alphabet[i >> 5] + alphabet[i % 32])]
+  const members = [owner, ...roster].sort().map(did => ({did, read:true, write:did === agent}))
+  const api = fake()
+  const sizes = []
+  api.members = ({cursor, limit}) => {
+    assert.equal(limit, 32)
+    const start = cursor ? members.findIndex(m => m.did === cursor) + 1 : 0
+    const rows = members.slice(start, start + limit)
+    sizes.push(rows.length)
+    return rows.length ? {members:rows, cursor:rows.at(-1).did} : {members:[]}
+  }
+  assert.deepEqual(await exportPins({...c, roster}, api), await exportPins(c, fake()))
+  const scan = [32,32,32,32,1,0]
+  assert.deepEqual(sizes, [...scan, ...scan])
+})

@@ -27,7 +27,7 @@ export function checkPorts(c, rows) {
 export function displayPair(input, jkt) {
   const c = pairPlan(input)
   check(typeof jkt === 'string' && /^[A-Za-z0-9_-]{43}$/.test(jkt))
-  return [
+  const display = [
     'Read-only access. No writes.',
     'Reader DID: ' + c.agent, 'Owner DID: ' + c.owner, 'Vault skey: ' + c.skey,
     'Client ID: ' + c.clientId, 'JKT: ' + jkt.match(/.{1,4}/g).join(' '),
@@ -37,6 +37,10 @@ export function displayPair(input, jkt) {
     'Other agents on this Mac user can use this access. Audit identifies the client, not the asking agent.',
     'Compare every field and all 43 fingerprint characters at ' + c.issuer + '/account/vault-approval.',
   ].join('\n')
+  // No free-form names or handles. Keep the complete trusted display compatible
+  // with the native helper, refusing rather than normalizing or truncating.
+  check(!/[^\x20-\x7e\n]/.test(display) && Buffer.byteLength(display) <= 16384)
+  return display
 }
 
 export function pairServer(input, read, audit, signal, terminate = () => {}) {

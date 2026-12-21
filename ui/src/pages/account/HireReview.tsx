@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Field, Loading, Notice, Panel } from '../../components/ui'
 import { useLoad } from '../../lib/hooks'
 import { call, getSession } from '../../lib/xrpc'
-import { accountId, buildHirePreview, type HirePlan, type ProvisioningQuota, type VaultPlan } from '../../lib/hirePreview'
+import { accountId, currentMembers, buildHirePreview, type HirePlan, type ProvisioningQuota, type VaultPlan } from '../../lib/hirePreview'
 import { parseUnfinished, type Rechecked } from '../../lib/hireRecovery'
 import { HirePreview } from './HirePreview'
 import type { SessionInfo } from './Overview'
@@ -100,7 +100,7 @@ function Draft({ owner, suggested, signup }: { owner: string; suggested: string;
   const [kind, setKind] = useState<HirePlan['identity']['kind']>('new')
   const [target, setTarget] = useState(suggested.length <= 253 ? suggested : '')
   const [fields, setFields] = useState({ role: '', host: '', incrementalCost: '', costCentre: '' })
-  const [drafts, setDrafts] = useState<{ key: string; title: string; id: string; members: string }[]>([])
+  const [drafts, setDrafts] = useState<{ key: string; title: string; id: string; members: string; confirmedEmpty: boolean }[]>([])
   const [revision, refresh] = useState(0)
   useEffect(() => {
     function reload() {
@@ -116,9 +116,9 @@ function Draft({ owner, suggested, signup }: { owner: string; suggested: string;
   const capacity = quota.error || quota.loading ? null : quota.data
   let preview
   try {
-    const vaults: VaultPlan[] = drafts.map(({ id, title, members }) => ({
+    const vaults: VaultPlan[] = drafts.map(({ id, title, members, confirmedEmpty }) => ({
       id, title,
-      current: members.split(',').map(value => ({ id: accountId(value.trim()) })),
+      current: currentMembers(members, confirmedEmpty),
       requested: [{ id: target }],
     }))
     preview = buildHirePreview({
@@ -173,18 +173,23 @@ function Draft({ owner, suggested, signup }: { owner: string; suggested: string;
         {([['title', 'Vault name'], ['id', 'Vault ID'], ['members', 'Current DIDs or handles, separated by commas']] as const)
           .map(([key, label]) => <Field key={key} label={label}>
             <input maxLength={key === 'members' ? 8192 : key === 'id' ? 512 : 160} value={draft[key]}
-              onChange={e => setDrafts(drafts.map(row => row === draft ? { ...row, [key]: e.target.value } : row))} />
+              onChange={e => setDrafts(drafts.map(row => row === draft ? { ...row, [key]: e.target.value, confirmedEmpty: false } : row))} />
           </Field>)}
+        {!draft.members.trim() && <label>
+          <input type="checkbox" checked={draft.confirmedEmpty}
+            onChange={e => setDrafts(drafts.map(row => row === draft ? { ...row, confirmedEmpty: e.target.checked } : row))} />
+          I confirmed vault {i + 1} has no current members
+        </label>}
         <button type="button" className="btn" onClick={() => setDrafts(drafts.filter(row => row !== draft))}>Remove vault {i + 1}</button>
       </section>)}
       <button type="button" className="btn" disabled={drafts.length >= 32}
         onClick={() => {
           setEdited(true)
-          setDrafts([...drafts, { key: crypto.randomUUID(), title: '', id: '', members: '' }])
+          setDrafts([...drafts, { key: crypto.randomUUID(), title: '', id: '', members: '', confirmedEmpty: false }])
         }}>Add vault</button>
       <button type="button" className="btn" onClick={() => { list.reload(); quota.reload(); refresh(n => n + 1) }}>Refresh recovery and capacity</button>
     </Panel>
-    {preview ? <HirePreview preview={preview} /> : <Notice kind="warn">Enter a valid identity and check the vault list for invalid or repeated IDs.</Notice>}
+    {preview ? <HirePreview preview={preview} /> : <Notice kind="warn">Enter a valid identity and enter current members or confirm an empty list for each vault. Check for invalid or repeated IDs.</Notice>}
     {preview && <Panel title="Next steps">
       {kind === 'manual' ? <p>Ask the coworker to confirm their existing account. Review each proposed vault invitation separately.</p>
         : kind === 'reused' ? <p>Verify the existing agent’s DID and owner binding before setting up its host or approving vault access.</p>

@@ -9,8 +9,10 @@ const address = server.httpServer.address()
 const origin = `http://127.0.0.1:${address.port}`
 let browser
 try {
-  browser = await chromium.launch()
+  browser = await chromium.launch({ headless: true, args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] })
   const page = await browser.newPage({ viewport: { width: 375, height: 812 } })
+  await page.context().route('**/*', route => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort())
   page.setDefaultTimeout(4000)
   const log = []
   const writes = []
@@ -28,7 +30,7 @@ try {
       sessionStorage.setItem('vlpds.agent.provision.did:plc:alice', JSON.stringify({ operationId: 'lost123', handle: 'researcher.example' }))
     }
   })
-  await page.route('**/xrpc/**', route => {
+  await page.route(origin + '/xrpc/**', route => {
     const request = route.request()
     const url = new URL(request.url())
     const user = request.headers().authorization?.split(' ')[1]
@@ -127,6 +129,24 @@ try {
   await expectSignup('linked.example')
   await page.goto(oldLink)
   await page.getByText('Add vault').click()
+  await page.getByLabel('Vault name').fill('Unshared')
+  const vaultId = page.getByLabel('Vault ID')
+  await vaultId.fill('solo')
+  const empty = page.getByLabel('I confirmed vault 1 has no current members')
+  const members = page.getByLabel('Current DIDs')
+  assert.equal(await link.count(), 0)
+  await empty.check()
+  await see('Needs its own approval')
+  await expectSignup('linked.example')
+  await vaultId.fill('different')
+  assert.equal(await empty.isChecked(), false)
+  assert.equal(await link.count(), 0)
+  await empty.check()
+  await members.fill('alice.example,')
+  assert.equal(await link.count(), 0)
+  await members.fill('')
+  assert.equal(await empty.isChecked(), false)
+  assert.equal(await link.count(), 0)
   await page.getByText('Remove vault 1').click()
   await expectSignup('linked.example')
   for (const kind of ['manual', 'reused']) {

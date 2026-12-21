@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { buildHirePreview, type HirePlan, type ProvisioningQuota } from '../src/lib/hirePreview.ts'
+import { currentMembers, buildHirePreview, type HirePlan, type ProvisioningQuota } from '../src/lib/hirePreview.ts'
 import { HirePreview } from '../src/pages/account/HirePreview.ts'
 
 const owner = { id: 'did:plc:testowner0000000000000000', label: 'Owner' }
@@ -179,4 +179,14 @@ test('paused, full and unresolved recovery drafts never suggest starting signup'
     assert.equal(preview.nextIrreversibleStep, undefined)
     assert.equal(preview.steps.some(step => step.startsWith('Sign up')), false)
   }
+})
+
+test('blank membership requires confirmation and malformed entries cannot be skipped', () => {
+  for (const blank of ['', '   ']) {
+    assert.throws(() => currentMembers(blank, false), /Unknown vault membership/)
+    assert.deepEqual(currentMembers(blank, true), [])
+  }
+  for (const value of [',', 'alice.example,', 'alice.example, ,bob.example', 'bad id'])
+    assert.throws(() => currentMembers(value, true))
+  assert.deepEqual(currentMembers(' alice.example, did:plc:bob ', false), [{ id: 'alice.example' }, { id: 'did:plc:bob' }])
 })

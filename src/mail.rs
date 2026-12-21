@@ -386,9 +386,10 @@ fn pick(v: Option<String>, k: &str) -> Option<String> {
     v.filter(|v| !v.is_empty()).or_else(|| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }
 
+type Job = (u64, Mail, Option<tokio::sync::oneshot::Sender<()>>);
 /// A bounded queue in front of one transport.
 pub struct QueueMailer {
-    tx: mpsc::Sender<(u64, Mail)>,
+    tx: mpsc::Sender<Job>,
 }
 
 impl QueueMailer {
@@ -422,10 +423,6 @@ fn parse_from(from: &str) -> anyhow::Result<Mailbox> {
 }
 
 pub(crate) const VAULT_PURPOSE: &str = "vault_read_alert";
-fn alert_failed() {
-    #[cfg(feature = "mcp-vault-list")]
-    crate::xrpc::vault_gate::dropped();
-}
 #[cfg(all(test, feature = "mcp-vault-list"))]
 pub(crate) fn stopped_mailer() -> SharedMailer {
     let (tx, _) = mpsc::channel(1);
@@ -433,12 +430,21 @@ pub(crate) fn stopped_mailer() -> SharedMailer {
 }
 impl Mailer for QueueMailer {
     fn send(&self, mail: &Mail) {
+        self.enqueue(mail, None);
+    }
+    #[cfg(feature = "mcp-vault-list")]
+    fn send_alert(&self, mail: &Mail, accepted: tokio::sync::oneshot::Sender<()>) {
+        self.enqueue(mail, Some(accepted));
+    }
+}
+impl QueueMailer {
+    fn enqueue(&self, mail: &Mail, accepted: Option<tokio::sync::oneshot::Sender<()>>) {
         let id = MAIL_LOG.queued(
             &mail.purpose,
             mail.did.as_deref(),
             if mail.purpose == VAULT_PURPOSE { "" } else { &mail.to },
         );
-        match self.tx.try_send((id, mail.clone())) {
+        match self.tx.try_send((id, mail.clone(), accepted)) {
             Ok(()) => MAIL_QUEUE.inc(),
             Err(e) => {
                 let why = match e {
@@ -448,7 +454,7 @@ impl Mailer for QueueMailer {
                 MAIL_LOG.finish(id, "dropped", 0, Some(why));
                 MAIL_MESSAGES.with_label_values(&["dropped", &mail.purpose]).inc();
                 if mail.purpose == VAULT_PURPOSE {
-                    return alert_failed();
+                    return;
                 }
                 tracing::warn!(to = %mail.to, purpose = %mail.purpose, "mail dropped: {why}");
             }
@@ -710,13 +716,13 @@ impl Sender {
     }
 }
 
-async fn run(mut rx: mpsc::Receiver<(u64, Mail)>, sender: Arc<Sender>, concurrency: usize) {
+async fn run(mut rx: mpsc::Receiver<Job>, sender: Arc<Sender>, concurrency: usize) {
     let slots = Arc::new(Semaphore::new(concurrency));
-    while let Some((id, mail)) = rx.recv().await {
+    while let Some((id, mail, accepted)) = rx.recv().await {
         let Ok(slot) = slots.clone().acquire_owned().await else { break };
         let sender = sender.clone();
         tokio::spawn(async move {
-            send_one(&sender, id, mail).await;
+            send_one(&sender, id, mail, accepted).await;
             MAIL_QUEUE.dec();
             drop(slot);
         });
@@ -745,14 +751,14 @@ fn jitter(d: Duration) -> Duration {
     d.mul_f64(0.75 + rand::random::<f64>() * 0.5)
 }
 
-async fn send_one(s: &Sender, id: u64, mail: Mail) {
+async fn send_one(s: &Sender, id: u64, mail: Mail, accepted: Option<tokio::sync::oneshot::Sender<()>>) {
     let started = std::time::Instant::now();
     let fail = |why: &str, attempts: usize| {
         let why = if mail.purpose == VAULT_PURPOSE { "delivery failed" } else { why };
         MAIL_LOG.finish(id, "failed", attempts as u32, Some(why));
         MAIL_MESSAGES.with_label_values(&["failed", &mail.purpose]).inc();
         if mail.purpose == VAULT_PURPOSE {
-            return alert_failed();
+            return;
         }
         tracing::warn!(to = %mail.to, purpose = %mail.purpose, attempts, "mail not sent: {why}");
     };
@@ -765,6 +771,9 @@ async fn send_one(s: &Sender, id: u64, mail: Mail) {
         attempt += 1;
         let f = match tokio::time::timeout(SEND_TIMEOUT, s.attempt(&p)).await {
             Ok(Ok(())) => {
+                if let Some(tx) = accepted {
+                    let _ = tx.send(());
+                }
                 MAIL_LOG.finish(id, "sent", attempt as u32, None);
                 MAIL_MESSAGES.with_label_values(&["sent", &mail.purpose]).inc();
                 MAIL_SEND_SECONDS.observe(started.elapsed().as_secs_f64());

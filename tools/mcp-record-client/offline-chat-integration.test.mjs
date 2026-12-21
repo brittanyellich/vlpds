@@ -173,3 +173,23 @@ test('edits cannot acquire old authorization or cause a second action', async ()
   }
   assert.equal(src.effects.length,1)
 })
+
+test('a different channel suppresses replay without inheriting pending claim details', async () => {
+  const state = fixtureState()
+  const open = room => actionBox({
+    state, binding:{reader,vault,channel:room,generation:'first'},
+    current:()=>true, verify:()=>true,
+  })
+  const original = open(channel)
+  assert.equal(await original.run(message,async ()=>false),'uncertain')
+  const [{id,row}] = original.pending()
+  const moved = {...message,channel:'elsewhere',cid:'synthetic-revision-2'}
+  const second = open(moved.channel)
+  let effects = 0
+  assert.equal(await second.run(moved,async ()=>{ effects++; return true }),'uncertain')
+  assert.equal(effects,0)
+  assert.equal(state.actions.size,1)
+  assert.deepEqual(second.pending(),[])
+  assert.equal(second.confirm(id,moved),false)
+  assert.equal(original.confirm(id,row),true)
+})

@@ -624,6 +624,9 @@ pub struct Mail {
 
 pub trait Mailer: Send + Sync {
     fn send(&self, mail: &Mail);
+    /// Only transport acceptance completes this receipt. Unsupported mailers fail closed.
+    #[cfg(feature = "mcp-vault-list")]
+    fn send_alert(&self, _mail: &Mail, _accepted: tokio::sync::oneshot::Sender<()>) {}
 }
 
 pub struct LogMailer;

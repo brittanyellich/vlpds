@@ -19,7 +19,7 @@ export function HirePreview({ preview }: { preview: Preview }) {
       'div',
       { className: 'body' },
       ...p.warnings.map((w, index) =>
-        h('div', { key: index, className: `notice ${w.level === 'block' ? 'err' : 'warn'}`, role: w.level === 'block' ? 'alert' : 'status' },
+        h('div', { key: `warning-${index}`, className: `notice ${w.level === 'block' ? 'err' : 'warn'}`, role: w.level === 'block' ? 'alert' : 'status' },
           h('div', null, h('p', null, w.text))),
       ),
       h(
@@ -34,10 +34,11 @@ export function HirePreview({ preview }: { preview: Preview }) {
       ),
       h('h3', null, 'Vault access'),
       h('div', { className: 'notice warn', role: 'note' }, h('div', null, h('p', null, p.vaultNotice))),
-      ...p.vaults.map(v =>
+      // Keyed by position: vault IDs are display text and must never collapse two rows.
+      ...p.vaults.map((v, index) =>
         h(
           'article',
-          { key: v.id, className: 'hire-vault' },
+          { key: `vault-${index}`, className: 'hire-vault' },
           h('h4', null, v.name),
           h('p', null, h('strong', null, v.exposure)),
           h('p', null, v.approval),

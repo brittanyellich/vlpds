@@ -190,3 +190,27 @@ test('blank membership requires confirmation and malformed entries cannot be ski
     assert.throws(() => currentMembers(value, true))
   assert.deepEqual(currentMembers(' alice.example, did:plc:bob ', false), [{ id: 'alice.example' }, { id: 'did:plc:bob' }])
 })
+
+const siblingKeys = (node: unknown, out: string[][] = []): string[][] => {
+  if (!node || typeof node !== 'object' || !('props' in node)) return out
+  const kids = ([] as unknown[]).concat((node as { props: { children?: unknown } }).props.children ?? [])
+  out.push(kids.flatMap(k => k && typeof k === 'object' && 'key' in k && k.key !== null ? [String(k.key)] : []))
+  for (const k of kids) siblingKeys(k, out)
+  return out
+}
+
+test('repeated display text and vault IDs keep every vault row and member under unique keys', () => {
+  const same = { ...exploration.vaults[0], title: 'Same', current: [owner, coworker] }
+  const built = buildHirePreview({ ...exploration, macSteps: ['Repeat', 'Repeat'],
+    vaults: [{ ...same, id: '0' }, { ...same, id: 'vault-test-0002' }] },
+  { ...room, states: { ...room.states, needsReconciliation: 1 } })
+  // The builder refuses repeated IDs; a preview that bypasses it must still show every vault.
+  const preview = { ...built, vaults: [...built.vaults, built.vaults[0]] }
+  assert.ok(preview.warnings.length > 0)
+  for (const keys of siblingKeys(HirePreview({ preview }))) assert.equal(new Set(keys).size, keys.length, keys.join())
+  const html = renderToStaticMarkup(createElement(HirePreview, { preview }))
+  assert.equal(html.match(/<article/g)?.length, 3)
+  assert.equal(html.match(/<h4>Same \(0\)<\/h4>/g)?.length, 2)
+  assert.equal(html.match(/<li>did:plc:testcoworker000000000000<\/li>/g)?.length, 6)
+  assert.equal(html.match(/<li>Repeat<\/li>/g)?.length, 2)
+})

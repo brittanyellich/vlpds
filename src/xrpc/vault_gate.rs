@@ -395,11 +395,20 @@ async fn handle(
         return deny();
     }
     let Ok(old) = app.get_private(&g.agent, KEY).await else { return deny() };
-    let terms = g.terms(&f.jkt, f.expires);
+    // Show the actual stored key and expiry even after the client has exited.
+    let terms = if f.action == "review-current" {
+        let Some(a) = old.as_ref().and_then(|raw| serde_json::from_slice::<Approval>(raw).ok()) else { return deny() };
+        if a.terms != g.terms(&a.terms.jkt, a.terms.expires) {
+            return deny();
+        }
+        a.terms
+    } else {
+        g.terms(&f.jkt, f.expires)
+    };
     let digest =
         sha256(serde_json::to_vec(&("vault-read/v1", &terms, sha256(old.as_deref().unwrap_or_default()))).unwrap());
     let csrf = oauth::device_csrf(&app, &id, &hex::encode(digest));
-    if f.action == "review" {
+    if matches!(f.action.as_str(), "review" | "review-current") {
         return (
             cache,
             Json(serde_json::json!({"terms":terms,"csrf":csrf,"access":format!("Whole vault including channels and messages. {}",SHARED_CALLER_WARNING)})),

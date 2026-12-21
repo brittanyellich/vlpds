@@ -340,6 +340,10 @@ async fn withdraw(app: &App, g: &Gate, router: &Router) {
     let review = post(&body, "same-origin", cookie).await.unwrap();
     assert_eq!(review.status(), 200);
     let data: Value = serde_json::from_slice(&to_bytes(review.into_body(), 4096).await.unwrap()).unwrap();
+    let current = json!({"action":"review-current","jkt":"","expires":0});
+    let r = post(&current, "same-origin", cookie).await.unwrap();
+    let shown: Value = serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(shown, data);
     body["action"] = json!("revoke");
     assert_eq!(post(&body, "same-origin", cookie).await.unwrap().status(), 403);
     body["csrf"] = data["csrf"].clone();

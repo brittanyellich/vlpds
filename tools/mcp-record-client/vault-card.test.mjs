@@ -66,7 +66,7 @@ async function fixture(t, tool = 'read_page', fault = '') {
   }
   const file = join(dir, card.trial + '.jsonl')
   const state = { count: 0, reads: 0, revokes: 0 }
-  let csrf
+  let csrf, shown
   const browser = globalThis.fetch
   // Browser requests stay on the ephemeral local callback. Every SDK request is intercepted.
   t.mock.method(globalThis, 'fetch', async (req) => {
@@ -123,6 +123,9 @@ async function fixture(t, tool = 'read_page', fault = '') {
     }
     const form = new URLSearchParams(await req.text())
     if (u.pathname === '/oauth/par') {
+      state.par = true
+      const { crv, kty, x, y } = JSON.parse(Buffer.from(req.headers.get('dpop').split('.')[0], 'base64url')).jwk
+      assert.equal(shown, createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url'))
       assert.equal(form.get('scope'), scope)
       assert.equal(form.get('redirect_uri'), callback)
       csrf = form.get('state')
@@ -142,7 +145,7 @@ async function fixture(t, tool = 'read_page', fault = '') {
       sub: fault === 'wrong reader' ? owner : agent,
       scope: fault === 'broad' ? scope + ' transition:generic' : scope,
       token_type: 'DPoP',
-      expires_in: 3600,
+      expires_in: fault === 'overlong' ? 901 : 900,
       access_token: marker,
       refresh_token: 'refresh-private',
     })
@@ -154,7 +157,12 @@ async function fixture(t, tool = 'read_page', fault = '') {
       return browser(callback + '?' + new URLSearchParams({ iss: base, state: csrf, code: marker }))
     })
   }
-  return { card, file, state, run: () => trial(card, open) }
+  return { card, file, state, run: () => trial(card, open, async jkt => {
+    assert.equal(state.par, undefined)
+    assert.match(jkt, /^[A-Za-z0-9_-]{43}$/)
+    shown = jkt
+    return fault !== 'cancel'
+  }) }
 }
 
 for (const tool of [...meta, 'read_page'])
@@ -180,6 +188,7 @@ for (const tool of [...meta, 'read_page'])
 for (const fault of [
   'second',
   'broad',
+  'overlong',
   'wrong vault',
   'snapshot',
   'extra',
@@ -192,7 +201,7 @@ for (const fault of [
     const f = await fixture(t, fault === 'second' ? 'list_vaults' : 'read_page', fault)
     await assert.rejects(f.run(), { message: 'Trial incomplete. Check grant and cleanup privately.' })
     assert.equal(f.state.revokes, 1)
-    assert.equal(f.state.reads, ['broad', 'extra'].includes(fault) ? 0 : 1)
+    assert.equal(f.state.reads, ['broad', 'overlong', 'extra'].includes(fault) ? 0 : 1)
     const log = await readFile(f.file, 'utf8')
     assert.ok(!log.includes(marker))
     assert.ok(log.includes(fault === 'revoke' ? 'revoke-unconfirmed' : 'revoke-acknowledged'))
@@ -224,4 +233,11 @@ test('no access without exact pins and gates', async (t) => {
     await assert.rejects(f.run(), /Trial incomplete/)
   }
   assert.equal(f.state.count, 0)
+})
+
+test('owner cancellation before PAR sends no authorization request', async t => {
+  const f = await fixture(t, 'list_vaults', 'cancel')
+  await assert.rejects(f.run(), /Trial incomplete/)
+  assert.equal(f.state.par, undefined)
+  assert.equal(f.state.reads, 0)
 })

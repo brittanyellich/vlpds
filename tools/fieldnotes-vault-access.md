@@ -120,8 +120,8 @@ do not clear this gate.
 ## Single-use client and audit
 
 `tools/mcp-record-client/vault-card.mjs` exports a host-side trial function.
-It is disabled by default and has no command line, model tool or automatic
-browser launch. Run one card per isolated native process, then exit. The
+It is disabled by default. Only the trusted terminal wrapper below opens a
+browser. Run one card per native process, then exit. The
 trusted operator host supplies the card and a local browser opener. Never
 take either from a model, a page or an untrusted IPC caller. Approval fields
 record verified prerequisites. They cannot establish human consent by
@@ -163,7 +163,30 @@ never from an agent. On a trusted computer, POST review to
 returned field and the whole-vault warning. Approval requires the account
 session, bound browser device, same origin, review CSRF, fresh password and
 TOTP. Revoke needs the session, device and a current review, without fresh
-factors. The browser UI and client thumbprint display before PAR remain separate work.
+factors. The owner UI and the agent OAuth consent are separate steps.
+
+### One-shot owner drill
+
+1. After the activation gates below, use a trusted, reviewed Mac checkout
+   and a private 0600 JSON card in a 0700 directory. Match the fields in
+   the synthetic vault-card fixture to the independently verified pins.
+   Do not put passwords, tokens or private keys there. Check there is no
+   other grant reaching the vault. Use an unrecorded local terminal.
+2. Sign in as the owner at the PDS account page and at `/oauth/account`
+   in the same browser profile. Navigate directly to `/account/vault-approval`.
+   Run `node tools/mcp-record-client/vault-review.mjs /absolute/path/to/card.json`.
+   Copy the displayed fingerprint directly into the owner page. No link,
+   agent message or URL parameter supplies it.
+3. Check the owner, reader, vault, client, fingerprint, read action and
+   expiry. The drill requests one hour and replaces any current approval.
+   Confirm with owner password and TOTP only on the verified PDS origin.
+   Only after success type `APPROVED` in that same terminal within five
+   minutes. Otherwise cancel and check the current approval.
+4. The default browser opens the local start link. Sign in as the agent,
+   not the owner. Stop on an unexpected identity, issuer or scope. The
+   client compares one snapshot and requests revocation. To withdraw even
+   after client exit, review the current approval on the owner page, check
+   the displayed key and revoke. Complete the separate closure checks below.
 
 One approval reserves one PAR and one session. A failed exchange may require
 a new approval. The issuer checks the proof key twice and conditions both
@@ -213,6 +236,8 @@ any failure. Reconcile each trial
 operation and unexplained extras against private evidence.
 
 ### Shared-user read pilot activation checklist
+
+Require a non-mail alert on `vlpds_vault_alerts_dropped_total > 0`. The Ansible stack has Prometheus metrics and vmalert (`ops/alerts.yml`). A production Cloudflare non-mail route is unconfirmed and must be demonstrated before activation.
 
 1. Start with one non-public agent's own vault. Before consent verify no
    ordinary Space grant reaches it, including wildcard and first-party

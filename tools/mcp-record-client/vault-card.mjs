@@ -92,7 +92,7 @@ async function receipt(c) {
 }
 
 // Observe the actual issuer response. SDK signOut alone suppresses revoke errors.
-function transport(c) {
+function transport(c, approvedKey) {
   let accessHash,
     acknowledged = false,
     issued = false,
@@ -110,7 +110,12 @@ function transport(c) {
         form = new URLSearchParams(await request.clone().text())
         requireThat(form.get('client_id') === c.clientId)
       }
-      if (path === '/oauth/par') requireThat(form.get('scope') === c.scope)
+      if (path === '/oauth/par') {
+        const header = JSON.parse(Buffer.from(request.headers.get('dpop').split('.')[0], 'base64url'))
+        const { crv, kty, x, y } = header.jwk
+        const jkt = createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url')
+        requireThat(jkt === approvedKey() && form.get('scope') === c.scope)
+      }
       if (path === '/oauth/token') requireThat(!issued && form.get('grant_type') === 'authorization_code')
       if (path === '/mcp') {
         const auth = request.headers.get('authorization')
@@ -152,7 +157,7 @@ function transport(c) {
           body.token_type === 'DPoP' &&
           Number.isSafeInteger(body.expires_in) &&
           body.expires_in > 0 &&
-          body.expires_in <= 14 * 86400
+          body.expires_in <= 900
       }
       if (token && digest(token) === accessHash && res.status === 200) acknowledged = true
       return res
@@ -171,7 +176,7 @@ async function verify(c, session, audit) {
         [c.issuer, c.issuer + '/'].includes(info.aud) &&
         info.expired === false &&
         info.expiresAt?.getTime() > Date.now() &&
-        info.expiresAt.getTime() <= Date.now() + 14 * 86400000,
+        info.expiresAt.getTime() <= Date.now() + 900000,
     )
   }
   async function rpc(id, method, params) {
@@ -235,16 +240,17 @@ async function verify(c, session, audit) {
 }
 
 // Caller supplies independently reviewed private pins and a trusted local browser opener.
-export async function trial(input, openBrowser) {
+export async function trial(input, openBrowser, confirmKey) {
   let audit,
     wire,
     matched = false
   try {
-    requireThat(typeof openBrowser === 'function')
+    requireThat(typeof openBrowser === 'function' && typeof confirmKey === 'function')
     const c = plan(input)
     audit = await receipt(c)
     await audit.record('started')
-    wire = transport(c)
+    let approved
+    wire = transport(c, () => approved)
     await withGrant(
       c.issuer,
       c.agent,
@@ -257,6 +263,11 @@ export async function trial(input, openBrowser) {
       undefined,
       openBrowser,
       c.port,
+      async (jkt) => {
+        requireThat(!approved && (await confirmKey(jkt)) === true)
+        approved = jkt
+        return true
+      },
     )
   } catch {
     matched = false

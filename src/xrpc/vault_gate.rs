@@ -1,4 +1,5 @@
 //! Single-card pilot. Reserved sessions must also fail closed on feature rollback.
+pub mod startup;
 use super::{
     agent_phone::{OwnerAuthentication, PasswordApproval},
     cas::{Cond, Op},
@@ -41,8 +42,6 @@ static DROPPED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
 });
 
 async fn alert(tx: &tokio::sync::mpsc::Sender<Alert>, event: Alert) {
-    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
-    static NEXT: AtomicI64 = AtomicI64::new(0);
     // Retry a full channel once with a bounded wait. A closed channel cannot recover.
     use tokio::sync::mpsc::error::TrySendError;
     let delivered = match tx.try_send(event) {
@@ -53,12 +52,17 @@ async fn alert(tx: &tokio::sync::mpsc::Sender<Alert>, event: Alert) {
         }
     };
     if !delivered {
-        DROPPED.inc();
-        let now = now_secs();
-        let next = NEXT.load(Relaxed);
-        if now >= next && NEXT.compare_exchange(next, now + 60, Relaxed, Relaxed).is_ok() {
-            tracing::warn!(parent: None, "vault alert dropped");
-        }
+        dropped();
+    }
+}
+fn dropped() {
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    static NEXT: AtomicI64 = AtomicI64::new(0);
+    DROPPED.inc();
+    let now = now_secs();
+    let next = NEXT.load(Relaxed);
+    if now >= next && NEXT.compare_exchange(next, now + 60, Relaxed, Relaxed).is_ok() {
+        tracing::warn!(parent: None, "vault alert dropped");
     }
 }
 
@@ -391,6 +395,14 @@ async fn handle(
     }
     (StatusCode::NO_CONTENT, cache).into_response()
 }
+pub(super) async fn withdrawal_audit_failure(app: &App, did: &str) {
+    if let Some(g) = &app.config.vault_gate {
+        if did == g.agent {
+            alert(&g.private_alert, Alert::AuditFailure).await;
+        }
+    }
+}
+
 // Never keep authority alive because the receipt store failed.
 pub(super) async fn closed(app: &App, did: &str, sid: &str, operation: &'static str) {
     let Some(g) = &app.config.vault_gate else { return };

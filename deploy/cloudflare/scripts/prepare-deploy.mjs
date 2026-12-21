@@ -39,7 +39,15 @@ export function prepareDeployment(env, artifact, { preflight = false } = {}) {
   // Never inherit a previous pilot from the saved deployment configuration.
   // Shared documents also compile self reads, so defer that build until the features split.
   const feature = env.MCP_FEATURE || 'base';
-  if (feature !== 'base' && (!env.MCP_READ_DID || ![
+  const vault = ['mcp-vault-list', 'mcp-vault-page'].includes(feature);
+  delete config.vars.MCP_VAULT_FEATURE;
+  for (const name of ['MCP_VAULT_CARD', 'MCP_VAULT_AUDIT_KEY', 'MCP_VAULT_ALERT']) {
+    if (Object.hasOwn(config.vars, name)) throw new Error('Vault secrets cannot be plain vars');
+  }
+  if (vault) {
+    if (env.MCP_READ_DID || OPERATION !== 'deploy' || runtime !== 'pds-runtime') throw new Error('Invalid vault selection');
+    config.vars.MCP_VAULT_FEATURE = feature;
+  } else if (feature !== 'base' && (!env.MCP_READ_DID || ![
     'mcp-space-revision', 'mcp-document-read',
     'mcp-chat-read', 'mcp-projects-read', 'mcp-planner-read',
   ].includes(feature))) throw new Error('Invalid MCP build selection');
@@ -63,7 +71,7 @@ export function prepareDeployment(env, artifact, { preflight = false } = {}) {
     if (!/^[a-f0-9]{40}$/.test(env.GITHUB_SHA ?? '')) throw new Error('Exact source revision required');
     if (preflight) {
       config.containers[0].images.pds = { dockerfile: '../../Dockerfile', build_context: '../..',
-        build_vars: { ...(env.MCP_READ_DID ? { VLPDS_FEATURES: feature === 'base' ? 'mcp-record-pilot' : feature } : {}), VLPDS_RUNTIME_STAGE: runtime, VLPDS_GIT_REV: env.GITHUB_SHA } };
+        build_vars: { ...(vault || env.MCP_READ_DID ? { VLPDS_FEATURES: feature === 'base' ? 'mcp-record-pilot' : feature } : {}), VLPDS_RUNTIME_STAGE: runtime, VLPDS_GIT_REV: env.GITHUB_SHA } };
       return config;
     }
     validateArtifact(artifact, runtime, env.GITHUB_SHA);

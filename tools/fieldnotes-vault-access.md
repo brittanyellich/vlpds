@@ -52,11 +52,11 @@ Start with the designated non-public-posting preview agent in a dedicated non-se
 
 ## Metadata pilot (off by default)
 
-Build only `mcp-vault-list`. Require the reviewed public client ID, owner and exact vault key in server Config.vault_gate
-and the agent subject in `VLPDS_MCP_READ_DID`. Do not activate until the
+Build only `mcp-vault-list`. The [manual selector](../deploy/cloudflare/README.md#optional-single-vault-read-build)
+takes the approved agent, owner, vault and client together from one private
+binding. Leave the ordinary MCP DID input blank. Do not activate until the
 existing-grant check confirms no ordinary Space access to this vault, independent client
-review, per-card approval and stored-log checks above. No deployment selector
-is added here.
+review, per-card approval and stored-log checks above.
 
 The [public client session lifetime](../src/oauth/client.rs) is 14 days.
 In [the issuer](../src/xrpc/oauth.rs), `refresh_grant` checks the original
@@ -101,8 +101,7 @@ substitute an older version. An explicit empty string remains empty.
 The per-record ceiling is 8 KiB, with at most 64
 visible blocks and 32 KiB of serialized page data. Exceeding those limits
 returns only an incomplete marker. Writer lookup and policy errors deny
-the request. The two-pass comparison is not a transaction. This build
-does not add a deployment option or authorize model delivery.
+the request. The two-pass comparison is not a transaction. Selecting this build does not authorize model delivery.
 
 ### Required before activation
 
@@ -157,7 +156,7 @@ redaction, audit review and per-card approval are complete.
 ## Server approval and audit pilot
 
 The embedding server may configure one dedicated public client and one exact
-agent, owner and vault. The standalone binary leaves the gate absent. The
+agent, owner and vault. The standalone binary defaults to off. The
 owner reads the actual key thumbprint directly from the client,
 never from an agent. On a trusted computer, POST review to
 `/account/vault-read` with that thumbprint and absolute expiry. Compare every

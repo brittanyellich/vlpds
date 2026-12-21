@@ -15,14 +15,14 @@ on:
         required: true
         options: [pds-runtime, agent-a2a]
       mcp_read_did:
-        description: Optional single did:plc for the selected read pilot (blank disables MCP)
+        description: Optional single did:plc for non-vault reads (leave blank for vault builds)
         type: string
         required: false
       mcp_feature:
         description: Optional single read feature (base preserves DID-only public reads)
         type: choice
         default: base
-        options: [base, mcp-space-revision, mcp-document-read, mcp-chat-read, mcp-projects-read, mcp-planner-read]
+        options: [base, mcp-space-revision, mcp-document-read, mcp-chat-read, mcp-projects-read, mcp-planner-read, mcp-vault-list, mcp-vault-page]
       rollback_image:
         description: For rollback only, full registry.cloudflare.com/.../vlpds@sha256:... reference
         type: string

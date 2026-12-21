@@ -258,3 +258,40 @@ Check the verifier clock before changing JWT validation. The public Date header 
 Exit 0 means the measured range is within five seconds, 1 means it is wholly outside tolerance, and 2 means inconclusive. If drift is confirmed, check host time synchronization or arrange a guarded restart of the current image. Verify the clock again and retest a freshly minted credential from a separate authority. Preserve expiry, signature and revocation checks. Do not log credentials.
 
 For an approved maintenance restart, use **Complete a published PDS deployment** from main with the exact digest, revision and UI asset from the last verified deployment and select **restart_current**. This mode refuses to switch versions. It checks the public revision and UI and reads running and desired image state again before the single restart request. Leave it unchecked for regular deployment completion.
+
+### Optional single-vault read build
+
+Default is off. A production dispatch requires separate owner approval.
+Choose the ordinary runtime, leave the public MCP DID input blank and
+select only `mcp-vault-list` (metadata) or `mcp-vault-page` (also page
+reads). The latter includes listing. No other runtime receives vault
+bindings. A base deploy or rollback removes the selector. Close both the
+approval and OAuth grant before switching off or rotating keys. A build
+change alone does not revoke a session. No schema migration is required.
+
+**Owner creates these** as encrypted Worker secrets on the PDS Worker,
+never as workflow inputs, plain variables or entries in the deployment JSON.
+Use the dashboard directly. Do not put secret values in a shell command,
+transcript or build output.
+
+- `MCP_VAULT_CARD` — one JSON object with exactly four strings. Set
+  `agent` and `owner` to distinct verified PLC DIDs, `skey` to one vault
+  key and `client` to the reviewed native client's exact loopback ID.
+  Verify its sole callback is http://127.0.0.1:<port>/callback on a fixed
+  unprivileged port. Its scope must be exactly
+  `atproto space:ink.fieldnotes.vault?authority=<owner-did>&skey=<key>&action=read`.
+- `MCP_VAULT_AUDIT_KEY` — use a trusted local password manager to generate
+  32 independent random bytes encoded as 64 hex digits. Never reuse a PDS
+  or storage key. Follow the [rotation and activation checklist](../../tools/fieldnotes-vault-access.md).
+- `MCP_VAULT_ALERT` — pending private receiver review. The proposed interface
+  is a JSON object with `url` (the approved receiver's HTTPS origin followed
+  by `/vault-alert`) and `bearer` (a dedicated receiver-issued token from
+  32 random bytes, unpadded base64url). No credentials in URLs. Do not
+  provision until the receiver and operator delivery path are reviewed.
+
+The private receiver must accept authenticated JSON POSTs with only
+`code` (denied, audit_failure, admission_limit or network_changed). Require
+2xx within five seconds, no redirects, and no credential or request logging.
+Delivery failures count as dropped alerts. Verify a synthetic alert reaches
+the operator before granting access. A missing or invalid binding keeps
+the vault routes off. A healthy PDS alone does not prove activation.

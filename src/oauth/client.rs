@@ -365,6 +365,14 @@ fn is_loopback_redirect_uri(uri: &str) -> bool {
     reqwest::Url::parse(uri).map(|u| matches!(host_str(&u).as_str(), "127.0.0.1" | "[::1]")).unwrap_or(false)
 }
 
+#[cfg(feature = "mcp-vault-list")]
+pub(crate) fn vault_loopback(id: &str, expected: &str) -> bool {
+    let Ok(ClientIdKind::Loopback { scope, redirect_uris }) = parse_client_id(id, false) else { return false };
+    let [uri] = redirect_uris.as_slice() else { return false };
+    let Ok(url) = reqwest::Url::parse(uri) else { return false };
+    scope == expected && url.port().is_some_and(|p| p >= 1024 && *uri == format!("http://127.0.0.1:{p}/callback"))
+}
+
 enum ClientIdKind {
     /// `http://localhost[/][?scope=...&redirect_uri=...]`
     Loopback {

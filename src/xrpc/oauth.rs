@@ -2251,13 +2251,16 @@ async fn revoke(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Resp
 }
 
 async fn withdraw_session(app: &App, did: &str, sid: &str) -> Result<(), OAuthError> {
+    // Classification is best effort. Even a corrupt row must be removable.
     #[cfg(feature = "mcp-vault-list")]
-    let card = sid.starts_with(super::vault_gate::PREFIX)
-        && store::get_session(app, did, sid).await?.is_some_and(|s| s.id == sid && s.did == did);
+    let card =
+        if sid.starts_with(super::vault_gate::PREFIX) { store::get_session(app, did, sid).await } else { Ok(None) };
     store::delete_session(app, did, sid).await?;
     #[cfg(feature = "mcp-vault-list")]
-    if card {
-        super::vault_gate::closed(app, did, sid, "grant_revoked").await;
+    match card {
+        Ok(Some(s)) if s.id == sid && s.did == did => super::vault_gate::closed(app, did, sid, "grant_revoked").await,
+        Err(_) => super::vault_gate::withdrawal_audit_failure(app, did).await,
+        _ => {}
     }
     Ok(())
 }
@@ -3161,7 +3164,12 @@ async fn xrpc_revoke_session(
     Json(inp): Json<RevokeSessionIn>,
 ) -> XResult<Json<J>> {
     let did = full_session(&creds)?;
-    if store::get_session(&app, &did, &inp.id).await.map_err(|e| XrpcError::internal(e.description))?.is_none() {
+    let lookup = store::get_session(&app, &did, &inp.id).await;
+    #[cfg(feature = "mcp-vault-list")]
+    let skip_failed_lookup = inp.id.starts_with(super::vault_gate::PREFIX) && lookup.is_err();
+    #[cfg(not(feature = "mcp-vault-list"))]
+    let skip_failed_lookup = false;
+    if !skip_failed_lookup && lookup.map_err(|e| XrpcError::internal(e.description))?.is_none() {
         return Err(XrpcError::bad("SessionNotFound", "no such OAuth session"));
     }
     withdraw_session(&app, &did, &inp.id).await.map_err(|e| XrpcError::internal(e.description))?;
@@ -3200,4 +3208,24 @@ pub(super) async fn vault_session(
         && now >= s.created_at
         && now - s.created_at < 14 * 86400)
         .then_some(())
+}
+
+#[cfg(all(test, feature = "mcp-vault-list"))]
+#[tokio::test]
+async fn vault_gate_withdrawal_removes_an_unreadable_session() {
+    use super::cas::Op;
+    let app = crate::server::build(crate::server::Config::default()).await.unwrap();
+    let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+    let sid = "ses-vault1-unreadable";
+    let key = store::session_key(sid);
+    assert!(
+        app.private_cas(did, vec![], vec![Op::put(&key, Some(bytes::Bytes::from_static(b"broken")))])
+            .await
+            .ok()
+            .unwrap()
+            .applied
+    );
+    assert!(store::get_session(&app, did, sid).await.is_err());
+    withdraw_session(&app, did, sid).await.unwrap();
+    assert!(app.get_private(did, &key).await.ok().unwrap().is_none());
 }

@@ -3,13 +3,14 @@ import { permitted, forwarded, containerRequest, chatPrivateRequest } from "./ro
 import { OperatorGateway, operatorPath, secure } from "./operator.ts";
 import { agentEnabled, agentEnvironment, runtimeEntrypoint } from "./runtime.ts";
 
-interface Env {
+import { vaultEnvironment, type VaultBindings } from "./vault.ts";
+
+interface Env extends VaultBindings {
   PDS: DurableObjectNamespace<Pds>;
   CHAT_PRIVATE_ENABLED?: string;
   CHAT_PROFILE?: string;
   CHAT_BRIDGE_TOKEN?: string;
   PUBLIC_HOST: string;
-  MCP_READ_DID?: string;
   AGENT_A2A_ENABLED?: string;
   AGENT_A2A_REQUIRE_OWNER_CONSENT?: string;
   AGENT_A2A_EXPIRES_AT?: string;
@@ -95,7 +96,7 @@ export class Pds extends DurableObject<Env> {
       VLPDS_PLC_RECOVERY_DID_KEY: e.PLC_RECOVERY_DID_KEY,
       VLPDS_EMAIL_FROM_ADDRESS: e.EMAIL_FROM_ADDRESS,
       VLPDS_EMAIL_API_URL: e.EMAIL_API_URL, VLPDS_EMAIL_API_TOKEN: e.EMAIL_API_TOKEN,
-      ...(e.MCP_READ_DID ? { VLPDS_MCP_READ_DID: e.MCP_READ_DID } : {}),
+      ...vaultEnvironment(e),
       VLPDS_SPACES: "true", VLPDS_INVITE_REQUIRED: "true",
       VLPDS_MAX_BLOB_OVERRIDE_MB: "300",
       VLPDS_NODE_ID: "single", VLPDS_SHARDS: "1", VLPDS_LEASE_TTL_MS: "60000",

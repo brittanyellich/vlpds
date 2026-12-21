@@ -263,3 +263,62 @@ plain-text projection and provenance, not the original Crate conversion.
 For separate closure drills use fresh list_vaults cards with an independent
 expected hash of the exact response text, explicit policy and closure set
 to withdraw or oauth. Follow the [owner checklist](../fieldnotes-vault-access.md).
+
+### Independent owner snapshot (review only, HOLD)
+
+This is a separate owner OAuth read, never an agent MCP result. Account sign-in alone
+does not authorize it. Before use obtain security review and explicit owner permission,
+verify the audience, existing grants and complete agent roster, and pause edits. Use a
+verified detached release checkout outside /private/tmp and a trusted absolute Node path in the owner's terminal.
+Do not run in an agent shell, share the files or capture the terminal. Unix modes
+cannot isolate other programs running under the same user. The process handles
+vault content in memory. Disconnect all agent UI automation from the default
+browser before starting and keep it disconnected throughout consent and cleanup.
+
+The exporter bypasses MCP and the vault gate for an independent comparison.
+It still trusts the same PDS. Space requests are signed. The listRecords responses
+have no record MAC or independent signature. CID and writer digest checks detect
+inconsistencies but cannot establish the honesty of that server.
+
+1. In a new private directory (0700, physical absolute path) prepare a 0600 JSON file
+   with exactly these fields. Use the HTTPS origin for `issuer`, owner and reader PLC
+   DIDs for `owner` and `agent`, the approved DID array for `roster`, the exact vault
+   key for `skey`, one to six distinct page keys for `selected`, and a dedicated free
+   integer loopback `port` from 1024 to 49151. No credentials. Check the file privately.
+2. After approval only, use the following from tools/mcp-record-client.
+
+       /absolute/path/to/node vault-owner-review.mjs --owner-snapshot /absolute/private/owner-request.json
+
+   Compare every displayed field before typing EXPORT. Approve as owner only for
+   that vault, read only, including channels and messages. Cancel on any difference.
+3. The exporter uses owner getSpace/listMembers, a temporary delegation and
+   authorizeSpaceSync, then signed listWriters and listRecords at the same PDS.
+   It reconciles all collection metadata against each writer digest and fetches only
+   page/block values. Missing writers (even uninitialized writers), incomplete pages,
+   public access, changed inventories or invalid CIDs stop the export. Two scans are
+   not an atomic snapshot. Discard on any intervening membership or content change.
+4. Verify OAuth closure independently in Connected apps even on failure. A revoke
+   response does not prove denial or invalidate an already issued Space credential.
+   Keep the short-lived signing key in memory only and let the credential expire.
+   Only use a successful, newly created 0600 owner-pins.json with equal before/after
+   space revisions. Keep both revisions private. Copy only its pages array into
+   the matching private drill card. The converter is vault-snapshot.mjs at the
+   reviewed revision (SHA-256 over recursively key-sorted UTF-8 JSON, array order
+   preserved). Require every pin to match. Stop on any missing or mismatched result.
+   Never send keys, hashes, titles, content or raw results to shared logs or a model.
+
+### Owner drill stop codes
+
+Use the verified detached release outside /private/tmp, with browser automation
+disconnected. The independent comparison checks MCP against the same trusted
+PDS, using signed requests and unsigned list responses. It cannot verify the PDS
+itself. On any stop, discard partial files and verify owner grant closure first.
+Report only the category. Never send browser traces or private files.
+
+- `policy` — verify the exact private members vault and both public flags.
+- `membership` — check the roster, assigned reader and complete member list.
+- `writers` — reconcile writer permissions and available repositories.
+- `records` — check completeness, selected pages, limits and record integrity.
+- `changed` — the revision or inventory differed. Do not reuse those pins.
+- `grant` — check local prerequisites, consent, credential and sign-out status.
+  This is also the fallback for failures outside the scan, including output setup.

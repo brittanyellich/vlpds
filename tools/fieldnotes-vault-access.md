@@ -167,17 +167,29 @@ factors. The owner UI and the agent OAuth consent are separate steps.
 
 ### One-shot owner drill
 
-1. After the activation gates below, use a trusted, reviewed Mac checkout
-   and a private 0600 JSON card in a 0700 directory. Match the fields in
+1. After the activation gates below, use a fresh, detached Mac checkout of
+   the reviewed green main commit used for deployment. From its root,
+   compare `git rev-parse HEAD` with the full approved SHA and require
+   `git status --porcelain --untracked-files=all` to succeed with no output.
+   Stop on any mismatch. Install the locked client dependencies in this
+   fresh tree with `npm ci --ignore-scripts --prefix tools/mcp-record-client`.
+   Recheck the clean tree. Verify the trusted Node executable and use its
+   absolute path below, never a shell alias or PATH lookup.
+   Use a private 0600 JSON card outside the checkout in a 0700 directory. Match the fields in
    the synthetic vault-card fixture to the independently verified pins.
    Do not put passwords, tokens or private keys there. Check there is no
    other grant reaching the vault. Use an unrecorded local terminal.
 2. Sign in as the owner at the PDS account page and at `/oauth/account`
    in the same browser profile. Navigate directly to `/account/vault-approval`.
-   Run `node tools/mcp-record-client/vault-review.mjs /absolute/path/to/card.json`.
+   From the checkout root, substitute both absolute paths and run
+   `/absolute/path/to/node tools/mcp-record-client/vault-review.mjs /absolute/path/to/card.json`.
    Copy the displayed fingerprint directly into the owner page. No link,
    agent message or URL parameter supplies it.
-3. Check the owner, reader, vault, client, fingerprint, read action and
+3. **Before entering the password**, compare all 43 fingerprint characters
+   on the review page with the original terminal display, character by
+   character. Ignore only the spaces between groups. Case, hyphens and
+   underscores matter. Stop on any difference. Check the owner, reader,
+   vault, client, read action and
    expiry. The drill requests one hour and replaces any current approval.
    Confirm with owner password and TOTP only on the verified PDS origin.
    Only after success type `APPROVED` in that same terminal within five
@@ -237,7 +249,10 @@ operation and unexplained extras against private evidence.
 
 ### Shared-user read pilot activation checklist
 
-Require a non-mail alert on `vlpds_vault_alerts_dropped_total > 0`. The Ansible stack has Prometheus metrics and vmalert (`ops/alerts.yml`). A production Cloudflare non-mail route is unconfirmed and must be demonstrated before activation.
+- [ ] Verify a non-mail alert on `vlpds_vault_alerts_dropped_total > 0`.
+  The Ansible stack has Prometheus metrics and vmalert (`ops/alerts.yml`).
+  The Cloudflare route is unconfirmed. Block activation until a synthetic
+  drop reaches the operator independently of email. Record pass/fail only.
 
 1. Start with one non-public agent's own vault. Before consent verify no
    ordinary Space grant reaches it, including wildcard and first-party

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { getSession, type Session } from '../../lib/xrpc'
-import { review, decide, type Review } from '../../lib/vaultApproval'
+import { review, decide, groupedFingerprint, type Review } from '../../lib/vaultApproval'
 
 export function VaultApproval({ session }: {session: Session}) {
   const [view, show] = useState<Review>()
@@ -37,8 +37,9 @@ export function VaultApproval({ session }: {session: Session}) {
     </> : <>
       <p>{view.access}</p>
       <dl style={{overflowWrap:'anywhere'}}>
-        {Object.entries(view.terms).map(([k,v]) => <div key={k}><dt>{k}</dt>
-          <dd>{k === 'expires' ? new Date(Number(v)*1000).toISOString() : v}</dd></div>)}
+        {Object.entries(view.terms).map(([k,v]) => <div key={k}><dt>{k === 'jkt' ? 'Client fingerprint (jkt)' : k}</dt>
+          <dd>{k === 'jkt' ? <code dir="ltr">{groupedFingerprint(view.terms.jkt)}</code>
+            : k === 'expires' ? new Date(Number(v)*1000).toISOString() : v}</dd></div>)}
       </dl>
       {view.current ?
         <button disabled={busy} onClick={() => void run(async signal => {
@@ -56,7 +57,9 @@ export function VaultApproval({ session }: {session: Session}) {
             show(undefined); report('Approved. Continue in the local client.')
           })
         }}>
-          <p>Check every field. Approving replaces any current approval.</p>
+          <p>Before entering your password, compare every fingerprint character with your terminal.
+            Ignore only the grouping spaces. Stop on any difference. Check every other field.
+            Approving replaces any current approval.</p>
           <label>Owner password <input required type="password" name="password" autoComplete="current-password" /></label>
           <label>Authenticator code <input required name="factor" inputMode="numeric" autoComplete="one-time-code" /></label>
           <button disabled={busy}>Approve read access</button>

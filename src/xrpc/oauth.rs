@@ -2251,18 +2251,30 @@ async fn revoke(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Resp
 }
 
 async fn withdraw_session(app: &App, did: &str, sid: &str) -> Result<(), OAuthError> {
-    // Classification is best effort. Even a corrupt row must be removable.
-    #[cfg(feature = "mcp-vault-list")]
-    let card =
-        if sid.starts_with(super::vault_gate::PREFIX) { store::get_session(app, did, sid).await } else { Ok(None) };
     store::delete_session(app, did, sid).await?;
     #[cfg(feature = "mcp-vault-list")]
-    match card {
-        Ok(Some(s)) if s.id == sid && s.did == did => super::vault_gate::closed(app, did, sid, "grant_revoked").await,
-        Err(_) => super::vault_gate::withdrawal_audit_failure(app, did).await,
-        _ => {}
-    }
+    super::vault_gate::closed(app, did, sid, "grant_revoked").await;
     Ok(())
+}
+
+// Browser callers supply the identifier themselves. Do not mint a receipt
+// for a nonexistent session. A failed lookup must not prevent deletion.
+async fn withdraw_named(app: &App, did: &str, sid: &str) -> Result<bool, OAuthError> {
+    match store::get_session(app, did, sid).await {
+        Ok(None) => Ok(false),
+        Ok(Some(s)) if s.id == sid && s.did == did => {
+            withdraw_session(app, did, sid).await?;
+            Ok(true)
+        }
+        #[cfg(feature = "mcp-vault-list")]
+        Err(_) | Ok(Some(_)) if sid.starts_with(super::vault_gate::PREFIX) => {
+            store::delete_session(app, did, sid).await?;
+            super::vault_gate::withdrawal_audit_failure(app, did).await;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+        Ok(Some(_)) => Ok(false),
+    }
 }
 
 async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(), OAuthError> {
@@ -2276,6 +2288,8 @@ async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(),
     }
     let k = keys(app);
     // invalid or unknown tokens are not an error (RFC 7009 §2.2)
+    // Routing fields alone never authorize deletion. A refresh MAC needs
+    // the stored salt. If unavailable, use owner withdrawal or signed access.
     if let Some(r) = store::parse_refresh_token(tok) {
         if let Some(s) = store::get_session(app, &r.did, &r.session_id).await? {
             if r.authentic(&k.refresh, &s) && s.client_id == client.id {
@@ -2284,6 +2298,13 @@ async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(),
         }
     } else if let Ok(jwt) = k.server.verify(tok, "at+jwt") {
         if let (Some(did), Some(sid)) = (jwt.claim_str("sub"), jwt.claim_str("sid")) {
+            #[cfg(feature = "mcp-vault-list")]
+            if sid.starts_with(super::vault_gate::PREFIX) {
+                if jwt.claim_str("client_id") == Some(client.id.as_str()) {
+                    withdraw_session(app, did, sid).await?;
+                }
+                return Ok(());
+            }
             if let Some(s) = store::get_session(app, did, sid).await? {
                 if s.client_id == client.id {
                     withdraw_session(app, did, sid).await?;
@@ -3104,7 +3125,15 @@ async fn account_revoke(State(app): AppState, headers: HeaderMap, body: AxBytes)
             "You are not signed in to that account on this device.",
         );
     }
-    if let Err(e) = withdraw_session(&app, &did, &sid).await {
+    #[cfg(feature = "mcp-vault-list")]
+    let result = if sid.starts_with(super::vault_gate::PREFIX) {
+        withdraw_named(&app, &did, &sid).await.map(|_| ())
+    } else {
+        withdraw_session(&app, &did, &sid).await
+    };
+    #[cfg(not(feature = "mcp-vault-list"))]
+    let result = withdraw_session(&app, &did, &sid).await;
+    if let Err(e) = result {
         return server_error_page(&app, "Error", &e.description);
     }
     redirect_to("/oauth/account")
@@ -3164,15 +3193,9 @@ async fn xrpc_revoke_session(
     Json(inp): Json<RevokeSessionIn>,
 ) -> XResult<Json<J>> {
     let did = full_session(&creds)?;
-    let lookup = store::get_session(&app, &did, &inp.id).await;
-    #[cfg(feature = "mcp-vault-list")]
-    let skip_failed_lookup = inp.id.starts_with(super::vault_gate::PREFIX) && lookup.is_err();
-    #[cfg(not(feature = "mcp-vault-list"))]
-    let skip_failed_lookup = false;
-    if !skip_failed_lookup && lookup.map_err(|e| XrpcError::internal(e.description))?.is_none() {
+    if !withdraw_named(&app, &did, &inp.id).await.map_err(|e| XrpcError::internal(e.description))? {
         return Err(XrpcError::bad("SessionNotFound", "no such OAuth session"));
     }
-    withdraw_session(&app, &did, &inp.id).await.map_err(|e| XrpcError::internal(e.description))?;
     Ok(Json(json!({})))
 }
 
@@ -3226,6 +3249,6 @@ async fn vault_gate_withdrawal_removes_an_unreadable_session() {
             .applied
     );
     assert!(store::get_session(&app, did, sid).await.is_err());
-    withdraw_session(&app, did, sid).await.unwrap();
+    assert!(withdraw_named(&app, did, sid).await.unwrap());
     assert!(app.get_private(did, &key).await.ok().unwrap().is_none());
 }

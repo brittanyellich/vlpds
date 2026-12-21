@@ -108,14 +108,18 @@ async fn seed(app: &App, g: &Gate, key: &SigningKey, card: bool) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grant_closure() {
-    exercise(false).await;
+    exercise(false, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_withdrawal_with_corrupt_session() {
+    exercise(false, true).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_closure() {
-    exercise(true).await;
+    exercise(true, false).await;
 }
 
-async fn exercise(withdraw_approval: bool) {
+async fn exercise(withdraw_approval: bool, corrupt: bool) {
     let (tx, mut alerts) = tokio::sync::mpsc::channel(32);
     let mut g = Gate {
         agent: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(),
@@ -235,6 +239,20 @@ async fn exercise(withdraw_approval: bool) {
     assert_eq!(status, 400);
     assert_eq!(body["error"], "InvalidDelegationToken");
     assert!(body.get("credential").is_none());
+    if corrupt {
+        let key = store::session_key(&trial_sid);
+        assert!(
+            app.private_cas(&g.agent, vec![], vec![Op::put(&key, Some(Bytes::from_static(b"broken")))])
+                .await
+                .ok()
+                .unwrap()
+                .applied
+        );
+        // A different client cannot withdraw with the signed token.
+        let wrong = format!("client_id={}&token={}", enc(&control.client), enc(access));
+        assert_eq!(control.send("/oauth/revoke", None, Some(wrong), IP).await.0, 200);
+        assert!(app.get_private(&g.agent, &key).await.ok().unwrap().is_some());
+    }
     if withdraw_approval {
         withdraw(&app, &g, &client.router).await;
     } else {
@@ -250,6 +268,9 @@ async fn exercise(withdraw_approval: bool) {
                 .0,
             200
         );
+    }
+    if corrupt {
+        assert!(app.get_private(&g.agent, &store::session_key(&trial_sid)).await.ok().unwrap().is_none());
     }
     // Repeated close notifications for the same operation must be idempotent.
     let expected = if withdraw_approval { "approval_revoked" } else { "grant_revoked" };

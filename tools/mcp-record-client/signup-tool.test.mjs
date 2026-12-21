@@ -50,7 +50,7 @@ test('discovery is offline and only the operator controls owner and destination'
   assert.equal(result.isError, false)
   assert.equal(paths.length, 3)
   const url = new URL(result.content[0].text.split(' ').at(-1))
-  assert.equal(url.origin + url.pathname, base + '/account/agents/new')
+  assert.equal(url.origin + url.pathname, base + '/account/agents/signup')
   assert.deepEqual([...url.searchParams], [['owner', owner], ['handle', handle]])
 })
 

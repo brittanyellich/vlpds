@@ -1,6 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { CopyText, Field, Notice, Panel } from '../../components/ui'
 import { call, getSession, XrpcError, type CallOpts } from '../../lib/xrpc'
+import { listUnfinished, recheck, rememberOperation, type ReadCall, type Rechecked, type UnfinishedOperation } from '../../lib/hireRecovery'
+import { HireRecovery } from './HireRecovery'
 
 type Operation = { operationId: string; handle: string }
 type Provisioning = Operation & { status: 'reserved' | 'pending' | 'needsReconciliation' | 'ready'; did?: string }
@@ -34,6 +36,48 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
   const [missing, setMissing] = useState(false)
   const [error, setError] = useState('')
   const differentHandle = !!(operation && suggestedHandle && operation.handle !== suggestedHandle)
+  const [typedHandle, setTypedHandle] = useState(suggestedHandle ?? '')
+  const [unfinished, setUnfinished] = useState<UnfinishedOperation[]>([])
+  const [selected, setSelected] = useState<string>()
+  const [rechecked, setRechecked] = useState<Rechecked>()
+  const [rechecking, setRechecking] = useState(false)
+  const [recoveryError, setRecoveryError] = useState('')
+  const read: ReadCall = (method, params) => ownerCall(owner, method, { params })
+
+  // Lost tab: no stored operation, so offer the owner's unfinished ones.
+  useEffect(() => {
+    if (operation) return
+    let live = true
+    listUnfinished(read).then(list => { if (live) setUnfinished(list) }, () => { if (live) setUnfinished([]) })
+    return () => { live = false }
+  }, [owner, !operation])
+
+  async function recheckSelected(operationId: string) {
+    setSelected(operationId)
+    setRechecked(undefined)
+    setRecoveryError('')
+    setRechecking(true)
+    try {
+      setRechecked(await recheck(read, unfinished, operationId))
+    } catch {
+      setRecoveryError('Could not check that signup. Try checking again; do not start another signup yet.')
+    } finally {
+      setRechecking(false)
+    }
+  }
+
+  function resume(op: Rechecked) {
+    try {
+      rememberOperation(sessionStorage, key, op)
+    } catch {
+      setRecoveryError('Enable session storage to resume this operation.')
+      return
+    }
+    setOperation({ operationId: op.operationId, handle: op.handle })
+    setResult(op)
+    setMissing(false)
+    setError('')
+  }
 
   async function check(saved: Operation, signal?: AbortSignal) {
     setBusy(true)
@@ -156,10 +200,15 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
       {operation && result?.status !== 'ready' && (
         <button type="button" className="btn" disabled={busy} onClick={() => void check(operation)}>Check status</button>
       )}
+      {!operation && (
+        <HireRecovery operations={unfinished} selected={selected} rechecked={rechecked} checking={rechecking}
+          error={recoveryError} typedHandle={typedHandle} onSelect={id => void recheckSelected(id)} onResume={resume} />
+      )}
       {canSubmit && (
-        <form onSubmit={submit} autoComplete="off">
+        <form key={operation?.operationId ?? 'new'} onSubmit={submit} autoComplete="off">
           <Field label="Agent handle">
-            <input name="handle" required defaultValue={operation?.handle ?? suggestedHandle} readOnly={result?.status === 'reserved'} />
+            <input name="handle" required defaultValue={operation?.handle ?? suggestedHandle} readOnly={result?.status === 'reserved'}
+              onInput={event => setTypedHandle(event.currentTarget.value)} />
           </Field>
           <Field label="Agent email">
             <input name="email" type="email" required />

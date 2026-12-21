@@ -191,6 +191,7 @@ async fn import_space_meta(
     let mut muts = Vec::new();
     for (m, row) in &members {
         muts.push(put(state::space_member_key(&did, &space.sid, m), row.encode()));
+        muts.push(put(state::vault_membership_key(&did, &space.sid, m), rand::random::<[u8; 16]>().to_vec().into()));
         if muts.len() >= BATCH {
             write_private_local(&p, std::mem::take(&mut muts)).await?;
         }

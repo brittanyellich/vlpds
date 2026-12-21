@@ -370,7 +370,10 @@ pub(crate) fn vault_loopback(id: &str, expected: &str) -> bool {
     let Ok(ClientIdKind::Loopback { scope, redirect_uris }) = parse_client_id(id, false) else { return false };
     let [uri] = redirect_uris.as_slice() else { return false };
     let Ok(url) = reqwest::Url::parse(uri) else { return false };
-    scope == expected && url.port().is_some_and(|p| p >= 1024 && *uri == format!("http://127.0.0.1:{p}/callback"))
+    let encode = super::util::form_encode_component;
+    scope == expected
+        && id == format!("http://localhost?scope={}&redirect_uri={}", encode(expected), encode(uri))
+        && url.port().is_some_and(|p| (1024..49152).contains(&p) && *uri == format!("http://127.0.0.1:{p}/callback"))
 }
 
 enum ClientIdKind {

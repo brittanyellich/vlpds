@@ -171,6 +171,7 @@ test('build selector emits only one feature or a fixed refusal, never input or c
   assert.ok(workflow.includes('features="$(node scripts/prepare-deploy.mjs --build-feature)"'));
   for (const [input, expected] of [[{}, ''], [reader, 'mcp-record-pilot'],
     ...vaults.map(feature => [{ MCP_FEATURE: feature }, feature]),
+    ...vaults.map(feature => [{ ...reader, MCP_FEATURE: feature }, feature]),
     ...features.map(feature => [{ ...reader, MCP_FEATURE: feature }, feature])]) {
     const result = select(input);
     assert.equal(result.status, 0);
@@ -181,7 +182,7 @@ test('build selector emits only one feature or a fixed refusal, never input or c
     assert.equal(preflight.stdout + preflight.stderr, '');
   }
   for (const input of [{ MCP_FEATURE: features[0] },
-    { ...reader, MCP_FEATURE: vaults[0] }, { MCP_FEATURE: vaults[1], RUNTIME: 'agent-a2a' },
+    { MCP_FEATURE: vaults[1], RUNTIME: 'agent-a2a' },
     { MCP_FEATURE: vaults[0], OPERATION: 'rollback', ROLLBACK_IMAGE: remote },
     { ...reader, MCP_FEATURE: 'mcp-shared-document' },
     { ...reader, MCP_FEATURE: features.join(',') },
@@ -204,7 +205,7 @@ test('vault selection clears stale pins and forbids secrets as vars', () => {
   assert.equal(prepareDeployment(input, bound('pds-runtime')).vars.MCP_VAULT_FEATURE, undefined);
   assert.equal(prepareDeployment({...input, OPERATION:'rollback',ROLLBACK_IMAGE:remote}).vars.MCP_VAULT_FEATURE, undefined);
   assert.equal(prepareDeployment({...input,MCP_FEATURE:'mcp-vault-list'},bound('pds-runtime')).vars.MCP_VAULT_FEATURE,'mcp-vault-list');
-  for (const key of ['MCP_VAULT_CARD','MCP_VAULT_AUDIT_KEY']) {
+  for (const key of ['MCP_VAULT_AGENTS', 'MCP_VAULT_CARD','MCP_VAULT_AUDIT_KEY']) {
     const unsafe=config();
     unsafe.vars[key]='synthetic-private-marker';
     assert.throws(()=>prepareDeployment(env('pds-runtime',unsafe),undefined,{preflight:true}), /cannot be plain vars/);

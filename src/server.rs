@@ -427,11 +427,13 @@ async fn build_inner(cfg: Config, offline: bool) -> anyhow::Result<Arc<xrpc::App
     if let Some(g) = &cfg.vault_gate {
         anyhow::ensure!(
             cfg.spaces
-                && cfg.mcp_read_did.as_ref() == Some(&g.agent)
-                && g.owner != g.agent
-                && vlatproto::syntax::valid_did(&g.owner)
-                && vlatproto::syntax::valid_rkey(&g.skey)
-                && !g.client.is_empty()
+                && !cfg.dev_mode
+                && (g.agent.is_empty()
+                    || (cfg.mcp_read_did.as_ref() == Some(&g.agent)
+                        && g.owner != g.agent
+                        && vlatproto::syntax::valid_did(&g.owner)
+                        && vlatproto::syntax::valid_rkey(&g.skey)
+                        && !g.client.is_empty()))
                 && g.audit_key != [0; 32]
                 && !g.private_alert.is_closed(),
             "Invalid vault gate"

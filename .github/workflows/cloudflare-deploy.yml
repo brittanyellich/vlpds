@@ -15,7 +15,7 @@ on:
         required: true
         options: [pds-runtime, agent-a2a]
       mcp_read_did:
-        description: Optional single did:plc for non-vault reads (leave blank for vault builds)
+        description: Optional independent public MCP reader DID (also supported with vault reads)
         type: string
         required: false
       mcp_feature:

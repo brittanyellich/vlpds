@@ -76,7 +76,7 @@ test('actual Worker startup binds environment and entrypoint to one lease snapsh
   for(const [deadline,enabled] of [[now+1,true],[now+601,false]]){
    let captured,calls=0;
    Date.now=()=>1000*(now+calls++);
-   const env=new Proxy({...base,ENABLED:'true',CF_ACCOUNT_ID:'a'.repeat(32),AGENT_A2A_CAPACITY:'1000',AGENT_A2A_REQUIRE_OWNER_CONSENT:'true',AGENT_A2A_EXPIRES_AT:String(deadline)},{get:(v,k)=>v[k]??'synthetic'});
+   const env=new Proxy({...base,ENABLED:'true',CF_ACCOUNT_ID:'a'.repeat(32),AGENT_A2A_CAPACITY:'1000',AGENT_A2A_REQUIRE_OWNER_CONSENT:'true',AGENT_A2A_EXPIRES_AT:String(deadline)},{get:(v,k)=>k==='MCP_VAULT_FEATURE'?undefined:v[k]??'synthetic'});
    const container={running:false,images:{pds:'synthetic-image'},start:c=>{captured=c;},setInactivityTimeout:async()=>{}};
    const pds=new Pds({container,storage:{setAlarm:async()=>{}}},env);
    await pds.ensureRunning();

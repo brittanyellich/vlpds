@@ -2133,6 +2133,10 @@ async fn issue_tokens(
     guard: store::SessionGuard,
 ) -> Result<J, OAuthError> {
     let now = now_secs();
+    #[cfg(feature = "mcp-vault-list")]
+    if !s.id.starts_with(super::vault_gate::PREFIX) && super::vault_gate::restricted(app, s) {
+        return Err(OAuthError::invalid_grant("Approval required"));
+    }
     let lifetime = ACCESS_TOKEN_TTL.min(s.created_at + client.session_lifetime() - now);
     if lifetime <= 1 {
         store::delete_session(app, &s.did, &s.id).await?;
@@ -2159,6 +2163,10 @@ async fn issue_tokens(
     let access = keys(app).server.sign("at+jwt", &claims).map_err(|e| unavailable(&e.to_string()))?;
     if !store::put_session_if(app, s, guard).await? {
         return Err(OAuthError::invalid_grant("The session was revoked"));
+    }
+    #[cfg(feature = "mcp-vault-list")]
+    if s.id.starts_with(super::vault_gate::PREFIX) && super::vault_gate::guard(app, s).await.is_none() {
+        return Err(OAuthError::invalid_grant("Approval ended"));
     }
     let mut out = json!({
         "access_token": access,
@@ -2269,7 +2277,7 @@ async fn withdraw_named(app: &App, did: &str, sid: &str) -> Result<bool, OAuthEr
         #[cfg(feature = "mcp-vault-list")]
         Err(_) | Ok(Some(_)) if sid.starts_with(super::vault_gate::PREFIX) => {
             store::delete_session(app, did, sid).await?;
-            super::vault_gate::withdrawal_audit_failure(app, did).await;
+            super::vault_gate::withdrawal_audit_failure(app, did, sid).await;
             Ok(true)
         }
         Err(e) => Err(e),
@@ -2486,6 +2494,10 @@ pub(super) async fn verify_dpop_session(app: &App, token: &str, parts: &Parts) -
     }
     match s {
         Some(s) if s.token_id == jti && s.client_id == client_id => {
+            #[cfg(feature = "mcp-vault-list")]
+            if !s.id.starts_with(super::vault_gate::PREFIX) && super::vault_gate::restricted(app, &s) {
+                return Err(dpop_fail("invalid_token", "Access denied"));
+            }
             if s.id.starts_with("ses-vault1-") {
                 #[cfg(not(feature = "mcp-vault-list"))]
                 return Err(dpop_fail("invalid_token", "Access denied"));
@@ -3209,12 +3221,15 @@ pub(super) async fn vault_session(
     client: &str,
     scope: &str,
     operation: Option<&str>,
-) -> Option<()> {
+) -> Option<super::vault_gate::Pages> {
     let token = headers.get("authorization")?.to_str().ok()?.strip_prefix("DPoP ")?;
     let jwt = super::authn::verify_access_token(&keys(app).server, token).ok()?;
     let s = store::get_session(app, did, jwt.claim_str("sid")?).await.ok()??;
+    if !s.id.starts_with(super::vault_gate::PREFIX) {
+        return None;
+    }
     if let Some(op) = operation {
-        super::vault_gate::authorize(app, &s, "/mcp", op).await.then_some(())?
+        super::vault_gate::authorize(app, &s, "/mcp", op).await.then_some(())?;
     } else {
         super::vault_gate::guard(app, &s).await?;
     }
@@ -3230,7 +3245,8 @@ pub(super) async fn vault_session(
         && jwt.claim_i64("exp")? > now
         && now >= s.created_at
         && now - s.created_at < 14 * 86400)
-        .then_some(())
+        .then_some(())?;
+    super::vault_gate::policy(app, &s).await
 }
 
 #[cfg(all(test, feature = "mcp-vault-list"))]

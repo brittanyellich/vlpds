@@ -305,7 +305,8 @@ pub fn router(app: Arc<App>) -> Router {
     #[cfg(feature = "mcp-vault-list")]
     let r = if app.config.vault_gate.is_some() { r.merge(vault_gate::routes()) } else { r };
     #[cfg(feature = "mcp-record-pilot")]
-    let r = if app.config.mcp_read_did.is_some()
+    let r = if repo::pilot::vault_available(&app)
+        || app.config.mcp_read_did.is_some()
         || app.config.dev_mode
             && app
                 .public_url

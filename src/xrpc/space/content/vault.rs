@@ -33,8 +33,10 @@ pub(super) fn pinned(creds: &Credentials, reader: &str, uri: &str, client: &str)
     Some(s)
 }
 pub(in crate::xrpc) fn configured(app: &App, c: &Credentials) -> Option<Space> {
-    let g = app.config.vault_gate.as_ref()?;
-    pinned(c, app.config.mcp_read_did.as_deref()?, &g.uri(), &g.client)
+    app.config.vault_gate.as_ref()?;
+    let Credentials::OAuth { did, client_id, scopes } = c else { return None };
+    let p = scopes.single_space_permission()?;
+    pinned(c, did, &format!("at:space/{}/{KIND}/{}", p.authority, p.skey), client_id)
 }
 pub(super) fn tools() -> J {
     let names = ["list_vaults", "get_vault_info", "list_pages"];
@@ -42,6 +44,11 @@ pub(super) fn tools() -> J {
     #[cfg(feature = "mcp-vault-page")]
     let result = page::with_tool(result);
     result
+}
+pub(in crate::xrpc) async fn live_member(app: &App, uri: &str, did: &str, allowed: &[String]) -> Option<()> {
+    let s = Space::parse(uri).ok()?;
+    gate(app, &s, did).await?;
+    writers(app, &s, Some(allowed)).await.map(|_| ())
 }
 async fn gate(app: &App, s: &Space, did: &str) -> Option<()> {
     if app.account(&s.authority).await.ok()?.status.is_some() || !live_space(app, s).await.ok()?.policy.is_memberspace()
@@ -51,7 +58,7 @@ async fn gate(app: &App, s: &Space, did: &str) -> Option<()> {
     visible(app, s, did, &s.authority, "ink.fieldnotes.info/self").await
 }
 
-async fn writers(app: &App, s: &Space) -> Option<Vec<String>> {
+async fn writers(app: &App, s: &Space, ceiling: Option<&[String]>) -> Option<Vec<String>> {
     let mut out = vec![s.authority.clone()];
     let prefix = state::space_prefix(state::SPACE_MEMBER_FAMILY, &s.authority, &s.sid);
     let p = app.partition(&s.authority).ok()?;
@@ -66,7 +73,14 @@ async fn writers(app: &App, s: &Space) -> Option<Vec<String>> {
             return None;
         }
         let author = std::str::from_utf8(&row.key[prefix.len()..]).ok()?;
-        if crate::space::rows::MemberRow::decode(&row.value).ok()?.write && author != s.authority {
+        let member = crate::space::rows::MemberRow::decode(&row.value).ok()?;
+        if author != s.authority
+            && (member.read || member.write)
+            && ceiling.is_some_and(|a| !a.iter().any(|d| d == author))
+        {
+            return None;
+        }
+        if member.write && author != s.authority {
             if !vlatproto::syntax::valid_did(author) || app.account(author).await.ok()?.status.is_some() {
                 return None;
             }
@@ -115,7 +129,7 @@ pub(super) async fn snapshot(app: &App, s: &Space, did: &str, name: &str) -> Opt
     }
     let mut pages = BTreeMap::new();
     let mut revisions = Vec::new();
-    let authors = writers(app, s).await?;
+    let authors = writers(app, s, None).await?;
     for author in &authors {
         let p = app.partition(author).ok()?;
         let base = state::space_prefix(state::SPACE_RECORD_FAMILY, author, &s.sid);
@@ -185,7 +199,7 @@ pub(super) async fn checked_snapshot(
 
 pub(in crate::xrpc) async fn current(app: &App, c: &Credentials, s: &Space, h: &HeaderMap) -> Option<()> {
     let Credentials::OAuth { did, client_id, .. } = c else { return None };
-    crate::xrpc::oauth::vault_session(app, h, did, client_id, &scope(s), None).await
+    crate::xrpc::oauth::vault_session(app, h, did, client_id, &scope(s), None).await.map(|_| ())
 }
 
 pub(in crate::xrpc) async fn call(
@@ -199,18 +213,30 @@ pub(in crate::xrpc) async fn call(
     let output = async {
         let name = params["name"].as_str()?;
         let Credentials::OAuth { did, client_id, .. } = c else { return None };
-        crate::xrpc::oauth::vault_session(app, h, did, client_id, &scope(s), Some(name)).await?;
+        let pages = crate::xrpc::oauth::vault_session(app, h, did, client_id, &scope(s), Some(name)).await?;
         #[cfg(feature = "mcp-vault-page")]
         if name == "read_page" {
-            let pin = std::env::var("VLPDS_MCP_PAGE_RKEY").ok()?;
-            let key = page::request(&params["arguments"], &pin)?;
-            return Some(page::checked(app, s, c.did()?, key, current(app, c, s, h)).await?.to_string());
+            let pin = params["arguments"]["rkey"].as_str()?;
+            if !pages.permits(pin) {
+                return None;
+            }
+            let key = page::request(&params["arguments"], pin)?;
+            let output = page::checked(app, s, c.did()?, key, current(app, c, s, h)).await?.to_string();
+            current(app, c, s, h).await?;
+            return Some(output);
         }
         if !params["arguments"].as_object()?.is_empty() {
             return None;
         }
-        let a = checked_snapshot(app, s, c.did()?, name, current(app, c, s, h)).await?;
-        Some(a.to_string())
+        let mut a = checked_snapshot(app, s, c.did()?, name, current(app, c, s, h)).await?;
+        if let Some(rows) = a.get_mut("pages").and_then(J::as_array_mut) {
+            rows.retain(|row| row["rkey"].as_str().is_some_and(|k| pages.permits(k)))
+        }
+        let output = a.to_string();
+        #[cfg(test)]
+        crate::xrpc::cas::pause_point("vault_release", did).await;
+        current(app, c, s, h).await?;
+        Some(output)
     }
     .await;
     let result = match output {

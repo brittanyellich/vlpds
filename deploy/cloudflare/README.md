@@ -259,36 +259,65 @@ Exit 0 means the measured range is within five seconds, 1 means it is wholly out
 
 For an approved maintenance restart, use **Complete a published PDS deployment** from main with the exact digest, revision and UI asset from the last verified deployment and select **restart_current**. This mode refuses to switch versions. It checks the public revision and UI and reads running and desired image state again before the single restart request. Leave it unchecked for regular deployment completion.
 
-### Optional single-vault read build
+### Concurrent vault reads
 
-Default is off. A production dispatch requires separate owner approval.
-Choose the ordinary runtime, leave the public MCP DID input blank and
-select only `mcp-vault-list` (metadata) or `mcp-vault-page` (also page
-reads). The latter includes listing. No other runtime receives vault
-bindings. A base deploy or rollback removes the selector. Close both the
-approval and OAuth grant before switching off or rotating keys. A build
-change alone does not revoke a session. No schema migration is required.
+The base build leaves vault access disabled. With owner authorization choose
+the ordinary PDS runtime and `mcp-vault-page` for the combined build. Keep
+the existing approved public reader in `mcp_read_did` if public profile
+access should continue. A metadata-only build uses `mcp-vault-list`.
+The public DID never grants access to a vault.
 
-**Owner creates these** as encrypted Worker secrets on the PDS Worker,
-never as workflow inputs, plain variables or entries in the deployment JSON.
-Use the dashboard directly. Do not put secret values in a shell command,
-transcript or build output.
+Configure the review roster as an encrypted Worker binding named
+`MCP_VAULT_AGENTS`. Use 1–128 comma-separated agent PLC DIDs without spaces.
+Include every agent whose password is accessible on the shared Mac, even
+those without vault approvals. A vault with an outside reader or writer is
+ineligible. Roster changes require a reviewed, owner-authorized deployment.
+An absent or malformed roster or audit key stops the selected vault runtime
+at startup. A syntactically valid but incomplete roster cannot be detected
+automatically. In a base build the roster-based restriction on ordinary
+web-client vault grants is absent. Inspect existing grants and memberships
+before switching modes. Listing a DID does not issue a grant. For this shared
+Mac pilot use only owner-controlled vaults and obtain the principal's explicit
+approval before considering any agent-owned vault.
 
-- `MCP_VAULT_CARD` — one JSON object with exactly four strings. Set
-  `agent` and `owner` to distinct verified PLC DIDs, `skey` to one vault
-  key and `client` to the reviewed native client's exact loopback ID.
-  Verify its sole callback is http://127.0.0.1:<port>/callback on a fixed
-  unprivileged port. Its scope must be exactly
-  `atproto space:ink.fieldnotes.vault?authority=<owner-did>&skey=<key>&action=read`.
-- `MCP_VAULT_AUDIT_KEY` — use a trusted local password manager to generate
-  32 independent random bytes encoded as 64 hex digits. Never reuse a PDS
-  or storage key. Follow the [rotation and activation checklist](../../tools/fieldnotes-vault-access.md).
+The owner also supplies the encrypted Worker secret `MCP_VAULT_AUDIT_KEY`,
+generated privately as 32 independent random bytes encoded in hex. Keep it
+outside agent-readable accounts, logs, build inputs and shell histories.
+Never reuse a storage or signing key. The v2 Worker ignores the old
+`MCP_VAULT_CARD`. Each owner manages individual approvals at
+`/account/vault-approval`. Adding or withdrawing a pair requires no
+redeployment. Existing v1 approvals do not transfer.
 
-Alerts reuse the normal account mailer (`EMAIL_FROM_ADDRESS`,
-`EMAIL_API_URL`, `EMAIL_API_TOKEN` on the Worker). No alert credential,
-address binding, DNS change or external receiver is required. The server
-resolves the vault owner's verified email at startup and again at delivery.
-Missing or malformed card/key configuration leaves the vault off. With a
-valid card and key, a missing mailer or unverified owner refuses startup.
-Check these prerequisites before selecting a vault build and keep a base
-build available. Follow the private delivery drill in the activation checklist.
+Verify the mailer, verified owner inbox, trusted proxy, log redaction and
+[activation checks](../../tools/fieldnotes-vault-access.md) before using real
+data. Check that ordinary public profile access still works during the
+trial. Withdraw approvals and revoke OAuth grants before changing builds
+or rotating secrets. Switching the build alone does not revoke sessions.
+A forward base deployment with the approved public DID restores public-only
+service. Rollback does not accept the public DID.
+
+#### Preflight and recovery for each roster change
+
+1. Before publishing, compare the full proposed roster privately with the
+   inventory of all agents with password access on the Mac. Confirm each
+   identity independently. Exclude the owner’s own DID. Remove duplicates
+   before counting the 1–128 entries. Each must be
+   `did:plc:` followed by exactly 24 lowercase letters or digits 2–7.
+   Separate entries with a single comma, without spaces or a trailing newline.
+   Confirm the audit key is 64 hexadecimal characters and nonzero. Never
+   print either binding. If the protected values cannot be verified, stop.
+2. Record the last known good Worker version, matching image digest, public
+   DID and protected binding versions. Confirm the owner can restore them.
+   Keep the prior roster available privately. Coordinate a recovery window
+   with the owner. Invalid configuration can prevent **the entire PDS**
+   from starting, including ordinary public access. A warm container can
+   mask that problem until the next cold start.
+3. After the authorized update, verify a fresh start, image digest, health
+   SHA, public profile read and the owner approval list. Stop the rollout
+   if any check fails. Do not create new grants while investigating.
+4. For a bad binding, restore the last verified binding set with owner
+   authorization and start a fresh instance of the matching release.
+   Repeat all checks. If the prior release is needed, obtain approval
+   to restore its matching Worker and image as well. Never rely on an
+   image-only rollback to repair Worker bindings. If public-only recovery
+   is necessary, account for the missing roster enforcement described above.

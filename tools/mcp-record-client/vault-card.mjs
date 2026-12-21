@@ -1,4 +1,5 @@
-// Trusted local host only. No CLI, MCP registration, refresh or model output.
+// Trusted local host only. One-shot verification never refreshes or releases content.
+import { pageHash } from './vault-snapshot.mjs'
 import { createHash } from 'node:crypto'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -14,7 +15,7 @@ function requireThat(ok) {
   if (!ok) throw Error('Card refused')
 }
 
-function plan(input) {
+function binding(input) {
   const c = structuredClone(input)
   requireThat(
     c.enabled === true &&
@@ -34,17 +35,9 @@ function plan(input) {
       c.port <= 65535,
   )
   requireThat([c.agent, c.owner].every((v) => typeof v === 'string' && did.test(v)) && c.owner !== c.agent)
-  requireThat(
-    typeof c.skey === 'string' &&
-      key.test(c.skey) &&
-      typeof c.expected === 'string' &&
-      /^[0-9a-f]{64}$/.test(c.expected),
-  )
+  requireThat(typeof c.skey === 'string' && key.test(c.skey))
   requireThat(['metadata', 'page'].includes(c.build))
   const names = c.build === 'page' ? [...metadata, 'read_page'] : metadata
-  requireThat(names.includes(c.tool))
-  if (c.tool === 'read_page') requireThat(typeof c.rkey === 'string' && key.test(c.rkey))
-  else requireThat(c.rkey === undefined)
   const scope = 'atproto space:ink.fieldnotes.vault?authority=' + c.owner + '&skey=' + c.skey + '&action=read'
   requireThat(c.scope === scope)
   const callback = 'http://127.0.0.1:' + c.port + '/callback'
@@ -61,7 +54,37 @@ function plan(input) {
   return { ...c, names, scope }
 }
 
-async function receipt(c) {
+export function plan(input) {
+  const c = binding(input)
+  const { names } = c
+  requireThat(
+    typeof c.skey === 'string' &&
+      key.test(c.skey) &&
+      (c.pages === undefined ? typeof c.expected === 'string' && /^[0-9a-f]{64}$/.test(c.expected)
+      : c.tool === 'read_page' && c.expected === undefined && c.rkey === undefined &&
+        Array.isArray(c.pages) && c.pages.length > 0 && c.pages.length <= 6 &&
+        c.pages.every(p => p && Object.keys(p).length === 2 && typeof p.rkey === 'string' &&
+          key.test(p.rkey) && typeof p.expected === 'string' && /^[0-9a-f]{64}$/.test(p.expected)) &&
+        new Set(c.pages.map(p => p.rkey)).size === c.pages.length),
+  )
+  requireThat(names.includes(c.tool))
+  if (c.tool === 'read_page' && !c.pages) requireThat(typeof c.rkey === 'string' && key.test(c.rkey))
+  else requireThat(c.rkey === undefined)
+  return c
+}
+
+export function pairPlan(input) {
+  const c = binding(input)
+  requireThat(c.port < 49152 && c.build === 'page' && c.mode === 'pair-v2')
+  requireThat(c.pages === 'whole' || (Array.isArray(c.pages) && c.pages.length >= 1 &&
+    c.pages.length <= 6 && new Set(c.pages).size === c.pages.length &&
+    c.pages.every(k => typeof k === 'string' && key.test(k))))
+  requireThat(Number.isSafeInteger(c.expires) && c.expires * 1000 > Date.now() &&
+    c.expires * 1000 <= Date.now() + 14 * 86400000)
+  return c
+}
+
+export async function receipt(c) {
   const dir = c.auditDirectory
   const stat = await lstat(dir)
   requireThat(
@@ -73,14 +96,14 @@ async function receipt(c) {
   // Exclusive creation also spends the local card before consent.
   const file = await open(join(dir, c.trial + '.jsonl'), 'wx', 0o600)
   return {
-    async record(outcome) {
+    async record(outcome, operation = c.tool) {
       const row = {
         trial: c.trial,
         agent: c.agentRef,
         vault: c.vaultRef,
         client: c.clientRef,
         grant: c.grantRef,
-        operation: c.tool,
+        operation,
         time: new Date().toISOString(),
         outcome,
       }
@@ -92,7 +115,10 @@ async function receipt(c) {
 }
 
 // Observe the actual issuer response. SDK signOut alone suppresses revoke errors.
-function transport(c, approvedKey) {
+export function transport(c, approvedKey, lifetime) {
+  // Only a live pair host can opt into rotation. One-shot cards never do.
+  let refreshHash, refreshAfter, stopped = false
+  const live = () => lifetime && !lifetime.aborted && !stopped && Date.now() < c.expires * 1000
   let accessHash,
     acknowledged = false,
     issued = false,
@@ -110,17 +136,27 @@ function transport(c, approvedKey) {
         form = new URLSearchParams(await request.clone().text())
         requireThat(form.get('client_id') === c.clientId)
       }
-      if (path === '/oauth/par') {
+      {
         const header = JSON.parse(Buffer.from(request.headers.get('dpop').split('.')[0], 'base64url'))
         const { crv, kty, x, y } = header.jwk
         const jkt = createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url')
-        requireThat(jkt === approvedKey() && form.get('scope') === c.scope)
+        requireThat(jkt === approvedKey() && crv === 'P-256' && kty === 'EC')
+        if (path === '/oauth/par') requireThat(form.get('scope') === c.scope)
       }
-      if (path === '/oauth/token') requireThat(!issued && form.get('grant_type') === 'authorization_code')
+      if (path === '/oauth/token') {
+        if (!issued) requireThat(form.get('grant_type') === 'authorization_code')
+        else {
+          requireThat(live() && exact && Date.now() >= refreshAfter &&
+            form.get('grant_type') === 'refresh_token' && form.getAll('refresh_token').length === 1 &&
+            digest(form.get('refresh_token')) === refreshHash && !form.has('scope'))
+          // An ambiguous exchange must not retry the spent refresh token.
+          exact = false
+        }
+      }
       if (path === '/mcp') {
         const auth = request.headers.get('authorization')
         requireThat(
-          exact &&
+          exact && (!lifetime || live()) &&
             auth?.startsWith('DPoP ') &&
             digest(auth.slice(5)) === accessHash &&
             request.headers.has('dpop'),
@@ -145,19 +181,31 @@ function transport(c, approvedKey) {
           ? new URLSearchParams(await req.clone().text()).get('token')
           : null
       const res = await limited(req)
+      if (lifetime && req.url === c.issuer + '/mcp' && [401, 403].includes(res.status)) {
+        const challenge = res.status === 401 && res.headers.has('dpop-nonce') &&
+          res.headers.get('www-authenticate')?.includes('error="use_dpop_nonce"')
+        if (!challenge) stopped = true
+      }
+      if (lifetime && issued && req.url === c.issuer + '/oauth/token' && res.status === 400 &&
+          res.headers.has('dpop-nonce') && (await res.clone().json()).error === 'use_dpop_nonce') {
+        exact = true // The issuer declined the proof before consuming the token.
+      }
       if (req.url === c.issuer + '/oauth/token' && res.status === 200) {
         issued = true
         const body = await res.clone().json()
-        if (typeof body.access_token === 'string' && body.access_token) accessHash = digest(body.access_token)
+        accessHash = typeof body.access_token === 'string' && body.access_token ? digest(body.access_token) : null
+        const next = typeof body.refresh_token === 'string' && body.refresh_token ? digest(body.refresh_token) : null
         // Keep the cleanup path available even on a mismatched response.
         exact =
-          !!accessHash &&
+          !!accessHash && (!lifetime || (live() && !!next && next !== refreshHash)) &&
           body.scope === c.scope &&
           body.sub === c.agent &&
           body.token_type === 'DPoP' &&
           Number.isSafeInteger(body.expires_in) &&
           body.expires_in > 0 &&
           body.expires_in <= 900
+        refreshHash = next
+        refreshAfter = Date.now() + Math.max(1, body.expires_in - 90) * 1000
       }
       if (token && digest(token) === accessHash && res.status === 200) acknowledged = true
       return res
@@ -166,9 +214,15 @@ function transport(c, approvedKey) {
   }
 }
 
-async function verify(c, session, audit) {
-  async function check() {
-    const info = await session.getTokenInfo(false)
+// A scoped tool refusal may be a missing page. Never forward its body.
+export class UnavailablePage extends Error {}
+
+export async function connectVault(c, session, audit, lifetime) {
+  async function check(renew = false) {
+    if (lifetime) requireThat(!lifetime.aborted && Date.now() < c.expires * 1000)
+    let info = await session.getTokenInfo(false)
+    if (lifetime && renew && info.expiresAt?.getTime() <= Date.now() + 60000)
+      info = await session.getTokenInfo(true)
     requireThat(
       info.scope === c.scope &&
         info.sub === c.agent &&
@@ -180,7 +234,7 @@ async function verify(c, session, audit) {
     )
   }
   async function rpc(id, method, params) {
-    await check()
+    await check(true)
     const res = await session.fetchHandler('/mcp', {
       method: 'POST',
       redirect: 'error',
@@ -216,31 +270,48 @@ async function verify(c, session, audit) {
         c.names,
       ),
   )
-  const args = c.tool === 'read_page' ? { rkey: c.rkey } : {}
-  const result = await rpc(3, 'tools/call', { name: c.tool, arguments: args })
-  const text = result.content[0].text
-  requireThat(
-    typeof text === 'string' &&
-      Buffer.byteLength(text) <= 32768 &&
-      equal(result, { content: [{ type: 'text', text }] }),
-  )
-  const data = JSON.parse(text)
-  const target = c.tool === 'list_vaults' ? data.vaults[0] : data
-  if (c.tool === 'list_vaults') requireThat(data.vaults.length === 1)
-  requireThat(
-    data.incomplete === false &&
-      target.incomplete === false &&
-      target.authority === c.owner &&
-      target.skey === c.skey,
-  )
-  if (c.tool === 'read_page')
-    requireThat(data.rkey === c.rkey && Array.isArray(data.blocks) && data.blocks.length <= 64)
-  if (c.tool === 'list_pages') requireThat(Array.isArray(data.pages) && data.pages.length <= 64)
-  requireThat(digest(text) === c.expected)
+  let id = 3
+  return async (tool, rkey) => {
+    requireThat(c.names.includes(tool))
+    const args = tool === 'read_page' ? { rkey } : {}
+    const result = await rpc(id++, 'tools/call', { name: tool, arguments: args })
+    if (result?.isError === true) throw new UnavailablePage()
+    const text = result.content[0].text
+    requireThat(
+      typeof text === 'string' &&
+        Buffer.byteLength(text) <= 32768 &&
+        equal(result, { content: [{ type: 'text', text }] }),
+    )
+    const data = JSON.parse(text)
+    const target = tool === 'list_vaults' ? data.vaults[0] : data
+    if (tool === 'list_vaults') requireThat(data.vaults.length === 1)
+    requireThat(
+      data.incomplete === false &&
+        target.incomplete === false &&
+        target.authority === c.owner &&
+        target.skey === c.skey,
+    )
+    if (tool === 'read_page')
+      requireThat(data.rkey === rkey && Array.isArray(data.blocks) && data.blocks.length <= 64)
+    if (tool === 'list_pages') requireThat(Array.isArray(data.pages) && data.pages.length <= 64)
+    return text
+  }
+}
+
+export async function verify(c, session, audit, report = () => {}) {
+  const read = await connectVault(c, session, audit)
+  let allMatched = true
+  for (const pin of c.pages ?? [c]) {
+    const text = await read(c.tool, pin.rkey)
+    const match = (c.pages ? pageHash(JSON.parse(text)) : digest(text)) === pin.expected
+    if (c.tool === 'read_page') report(pin.rkey, match)
+    allMatched &&= match
+  }
+  requireThat(allMatched)
 }
 
 // Caller supplies independently reviewed private pins and a trusted local browser opener.
-export async function trial(input, openBrowser, confirmKey) {
+export async function trial(input, openBrowser, confirmKey, report) {
   let audit,
     wire,
     matched = false
@@ -257,7 +328,7 @@ export async function trial(input, openBrowser, confirmKey) {
       c.scope,
       wire.send,
       async (session) => {
-        await verify(c, session, audit)
+        await verify(c, session, audit, report)
         matched = true
       },
       undefined,

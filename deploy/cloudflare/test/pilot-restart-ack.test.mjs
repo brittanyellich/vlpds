@@ -16,7 +16,7 @@ const {Pds}=await import('data:text/javascript;base64,'+Buffer.from(stripTypeScr
 
 for(const cold of [false,true])test(`actual handler ACK accepted after ${cold?'cold start race':'warm restart'}, without replay`,async()=>{
  let p,posts=0,starts=0,signals=0,ack,resolveExit;
- const env=new Proxy({ADMIN_HOST:'admin.crate.social',ENABLED:'true',AGENT_A2A_ENABLED:'false',DEPLOY_TOKEN:opts.deployToken,CF_ACCOUNT_ID:opts.account},{get:(v,k)=>v[k]??'synthetic'});
+ const env=new Proxy({ADMIN_HOST:'admin.crate.social',ENABLED:'true',AGENT_A2A_ENABLED:'false',DEPLOY_TOKEN:opts.deployToken,CF_ACCOUNT_ID:opts.account},{get:(v,k)=>k==='MCP_VAULT_FEATURE'?undefined:v[k]??'synthetic'});
  const container={running:true,images:{},inspect:async()=>({image:p.image}),setInactivityTimeout:async()=>{},
   monitor:()=>new Promise(resolve=>{resolveExit=resolve;}),signal(){signals++;this.running=false;resolveExit();},
   start(config){starts++;this.running=true;assert.equal(config.image,p.image);assert.equal(config.env.VLPDS_AGENT_A2A_ENABLED,undefined);assert.equal(config.entrypoint[2],'vlpds');}};

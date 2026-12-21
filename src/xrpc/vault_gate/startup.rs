@@ -1,61 +1,40 @@
-//! One operator-selected card. Never put raw configuration or endpoint values in errors.
+//! Runtime pair approvals. No per-reader deployment inputs.
 use super::{Alert, Gate};
-use serde::Deserialize;
+use crate::xrpc::{server::Mail, App};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Card {
-    agent: String,
-    owner: String,
-    skey: String,
-    client: String,
-}
-
-fn plc(v: &str) -> bool {
-    v.strip_prefix("did:plc:")
-        .is_some_and(|s| s.len() == 24 && s.bytes().all(|c| c.is_ascii_lowercase() || matches!(c, b'2'..=b'7')))
-}
-
-fn parse(feature: &str, raw: &str, key: &str, private_alert: mpsc::Sender<Alert>) -> Option<Gate> {
+pub fn from_environment() -> Option<(Arc<Gate>, mpsc::Receiver<(String, Alert)>)> {
+    let get = |k| std::env::var(k).ok();
+    let (tx, rx) = mpsc::channel(32);
     let expected = if cfg!(feature = "mcp-vault-page") { "mcp-vault-page" } else { "mcp-vault-list" };
-    if feature != expected || raw.len() > 4096 || key.len() != 64 {
+    if get("VLPDS_MCP_VAULT_FEATURE")? != expected {
         return None;
     }
-    let Card { agent, owner, skey, client } = serde_json::from_str(raw).ok()?;
-    if !plc(&agent)
-        || !plc(&owner)
-        || agent == owner
-        || !(1..=128).contains(&skey.len())
-        || !skey.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-    {
-        return None;
-    }
-    let mut audit_key = [0u8; 32];
-    hex::decode_to_slice(key, &mut audit_key).ok()?;
+    let mut audit_key = [0; 32];
+    hex::decode_to_slice(get("VLPDS_MCP_VAULT_AUDIT_KEY")?, &mut audit_key).ok()?;
     if audit_key == [0; 32] {
         return None;
     }
-    let gate = Gate { agent, owner, skey, client, audit_key, private_alert };
-    crate::oauth::client::vault_loopback(&gate.client, &gate.scope()).then_some(gate)
-}
-
-use crate::xrpc::{server::Mail, App};
-use std::sync::Arc;
-
-pub fn from_environment() -> Option<(Arc<Gate>, mpsc::Receiver<Alert>)> {
-    let get = |k| std::env::var(k).ok();
-    let (tx, rx) = mpsc::channel(32);
-    let gate =
-        parse(&get("VLPDS_MCP_VAULT_FEATURE")?, &get("VLPDS_MCP_VAULT_CARD")?, &get("VLPDS_MCP_VAULT_AUDIT_KEY")?, tx)?;
+    let allowed: Vec<String> = get("VLPDS_MCP_VAULT_AGENTS")?.split(',').map(String::from).collect();
+    if allowed.len() > 128 || !allowed.iter().all(|a| super::pairs::plc(a)) {
+        return None;
+    }
+    let gate = Gate {
+        allowed: allowed.into(),
+        agent: String::new(),
+        owner: String::new(),
+        skey: String::new(),
+        client: String::new(),
+        audit_key,
+        private_alert: tx,
+    };
     Some((Arc::new(gate), rx))
 }
 
-async fn recipient(app: &App) -> Option<String> {
-    app.config.mailer.as_ref()?;
-    let gate = app.config.vault_gate.as_ref()?;
-    let account = app.account(&gate.owner).await.ok()?;
-    if account.did != gate.owner || account.status.is_some() || !account.email_confirmed {
+pub(super) async fn owner_email(app: &App, owner: &str) -> Option<String> {
+    let account = app.account(owner).await.ok()?;
+    if account.did != owner || account.status.is_some() || !account.email_confirmed {
         return None;
     }
     let to = account.email?;
@@ -82,11 +61,11 @@ fn render(to: String, event: Alert, now: chrono::DateTime<chrono::Utc>, count: u
 
 // One bounded batch per category. Keep the recipient ceilings but reserve
 // independent capacity from ordinary node/cluster mail. No request waits here.
-pub(super) async fn deliver(app: &App, event: Alert, count: u64) -> bool {
+pub(super) async fn deliver(app: &App, owner: &str, event: Alert, count: u64) -> bool {
     use crate::ratelimit::{MAIL_RECIPIENT_DAY, MAIL_RECIPIENT_HOUR};
     let attempt = async {
-        let to = recipient(app).await?;
-        let bucket = format!("vault_read_alert:{}", event.name());
+        let to = owner_email(app, owner).await?;
+        let bucket = format!("vault_read_alert:{}:{}", owner, event.name());
         app.ratelimit
             .consume_unbypassable(&[&MAIL_RECIPIENT_DAY, &MAIL_RECIPIENT_HOUR], &bucket, "mail:vault_read_alert", false)
             .ok()?;
@@ -107,7 +86,14 @@ const RETRIES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)]
 // A watch counter coalesces arrivals during delivery and the cooldown.
 // Mark only the snapshot included in this batch seen. A pending change
 // wakes this task at the deadline even if no later event arrives.
-async fn drain(app: Weak<App>, event: Alert, mut rx: watch::Receiver<u64>, hour: Duration, retries: [Duration; 2]) {
+async fn drain(
+    app: Weak<App>,
+    owner: String,
+    event: Alert,
+    mut rx: watch::Receiver<u64>,
+    hour: Duration,
+    retries: [Duration; 2],
+) {
     let mut seen = 0u64;
     while rx.changed().await.is_ok() {
         let total = *rx.borrow_and_update();
@@ -116,7 +102,7 @@ async fn drain(app: Weak<App>, event: Alert, mut rx: watch::Receiver<u64>, hour:
         let mut delays = retries.into_iter();
         loop {
             let Some(server) = app.upgrade() else { return };
-            let sent = deliver(&server, event, count).await;
+            let sent = deliver(&server, &owner, event, count).await;
             drop(server);
             if sent {
                 tokio::time::sleep(hour).await;
@@ -132,16 +118,26 @@ async fn drain(app: Weak<App>, event: Alert, mut rx: watch::Receiver<u64>, hour:
     }
 }
 
-pub async fn start(app: &Arc<App>, mut rx: mpsc::Receiver<Alert>) -> anyhow::Result<()> {
-    anyhow::ensure!(recipient(app).await.is_some(), "vault alert delivery unavailable");
-    let channels = [Alert::Denied, Alert::AuditFailure, Alert::AdmissionLimit, Alert::NetworkChanged].map(|event| {
-        let (tx, pending) = watch::channel(0u64);
-        tokio::spawn(drain(Arc::downgrade(app), event, pending, HOUR, RETRIES));
-        tx
-    });
+pub async fn start(app: &Arc<App>, mut rx: mpsc::Receiver<(String, Alert)>) -> anyhow::Result<()> {
+    let gate = app.config.vault_gate.as_ref().ok_or_else(|| anyhow::anyhow!("missing vault service"))?;
+    anyhow::ensure!(
+        app.config.mailer.is_some() && (gate.owner.is_empty() || owner_email(app, &gate.owner).await.is_some()),
+        "vault alert delivery unavailable"
+    );
+    let weak = Arc::downgrade(app);
     tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            let sender = &channels[event as usize];
+        let mut channels = std::collections::HashMap::new();
+        while let Some((owner, event)) = rx.recv().await {
+            let key = (owner.clone(), event as usize);
+            if !channels.contains_key(&key) && channels.len() >= 1024 {
+                super::dropped();
+                continue;
+            }
+            let sender = channels.entry(key).or_insert_with(|| {
+                let (tx, pending) = watch::channel(0u64);
+                tokio::spawn(drain(weak.clone(), owner, event, pending, HOUR, RETRIES));
+                tx
+            });
             if sender.is_closed() {
                 super::dropped();
                 continue;
@@ -155,41 +151,6 @@ pub async fn start(app: &Arc<App>, mut rx: mpsc::Receiver<Alert>) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oauth::util::form_encode_component as enc;
-    use serde_json::json;
-    #[test]
-    fn exact_card_only() {
-        let (tx, _rx) = mpsc::channel(1);
-        let owner = format!("did:plc:{}", "b".repeat(24));
-        let agent = format!("did:plc:{}", "a".repeat(24));
-        let feature = if cfg!(feature = "mcp-vault-page") { "mcp-vault-page" } else { "mcp-vault-list" };
-        let key = "ab".repeat(32);
-        let scope = format!("atproto space:ink.fieldnotes.vault?authority={owner}&skey=demo&action=read");
-        let client =
-            format!("http://localhost?scope={}&redirect_uri={}", enc(&scope), enc("http://127.0.0.1:10485/callback"));
-        let card = json!({"agent":agent,"owner":owner,"skey":"demo","client":client});
-        let valid = |f: &str, c: &serde_json::Value, k: &str| parse(f, &c.to_string(), k, tx.clone()).is_some();
-        assert!(valid(feature, &card, &key));
-        assert!(!valid("base", &card, &key));
-        for bad in ["", "bad", &"00".repeat(32)] {
-            assert!(!valid(feature, &card, bad));
-        }
-        for (field, bad) in [
-            ("agent", owner),
-            ("owner", "self".into()),
-            ("skey", "*".into()),
-            ("skey", "other".into()),
-            ("extra", "x".into()),
-            ("client", client.replace("read", "update")),
-            ("client", client.replace("127.0.0.1", "127.0.0.2")),
-            ("client", format!("{client}&redirect_uri=http://127.0.0.1:1234/callback")),
-        ] {
-            let mut changed = card.clone();
-            changed[field] = json!(bad);
-            assert!(!valid(feature, &changed, &key));
-        }
-    }
-
     #[test]
     fn fixed_mail() {
         let now = chrono::DateTime::from_timestamp(1767225659, 0).unwrap();
@@ -227,6 +188,7 @@ mod tests {
             owner: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".into(),
             skey: "private-skey".into(),
             client: "http://localhost".into(),
+            allowed: vec!["did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into()].into(),
             audit_key: [1; 32],
             private_alert: tx.clone(),
         });
@@ -268,7 +230,7 @@ mod tests {
         start(&app, rx).await.unwrap();
         put("new@example.test", true).await.unwrap();
         for event in [Alert::Denied, Alert::Denied, Alert::AuditFailure, Alert::AdmissionLimit, Alert::NetworkChanged] {
-            super::super::alert(&tx, event);
+            super::super::alert(&tx, &gate.owner, event);
         }
         let mut labels = vec!["Denied", "AuditFailure", "AdmissionLimit", "NetworkChanged"];
         for _ in 0..4 {
@@ -286,6 +248,7 @@ mod tests {
         let (tx, pending) = watch::channel(0u64);
         let task = tokio::spawn(drain(
             Arc::downgrade(&app),
+            gate.owner.clone(),
             Alert::Denied,
             pending,
             Duration::from_millis(100),
@@ -309,7 +272,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(30), received.recv()).await.is_err());
         task.abort();
         put("new@example.test", false).await.unwrap();
-        assert!(!deliver(&app, Alert::Denied, 1).await);
+        assert!(!deliver(&app, &gate.owner, Alert::Denied, 1).await);
         assert!(received.try_recv().is_err());
     }
 }

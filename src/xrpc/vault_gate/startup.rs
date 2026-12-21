@@ -258,11 +258,11 @@ mod tests {
         // Saturate both ordinary account-mail budgets before all four alerts.
         use crate::ratelimit::{MAIL_NODE_HOUR, NODE_KEY};
         let rl = &app.ratelimit;
-        rl.consume_cluster_mail(&app.store, "mail:test", false).await.unwrap();
+        assert!(rl.consume_cluster_mail(&app.store, "mail:test", false).await.is_ok());
         assert!(rl.consume_cluster_mail(&app.store, "mail:test", false).await.is_err());
         let spend = || rl.consume_unbypassable(&[&MAIL_NODE_HOUR], NODE_KEY, "mail:test", false);
         for _ in 0..MAIL_NODE_HOUR.points {
-            spend().unwrap();
+            assert!(spend().is_ok());
         }
         assert!(spend().is_err());
         start(&app, rx).await.unwrap();

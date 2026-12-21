@@ -52,11 +52,11 @@ Start with the designated non-public-posting preview agent in a dedicated non-se
 
 ## Metadata pilot (off by default)
 
-Build only `mcp-vault-list`. Require the reviewed public client ID, owner and exact vault key in server Config.vault_gate
-and the agent subject in `VLPDS_MCP_READ_DID`. Do not activate until the
+Build only `mcp-vault-list`. The [manual selector](../deploy/cloudflare/README.md#optional-single-vault-read-build)
+takes the approved agent, owner, vault and client together from one private
+binding. Leave the ordinary MCP DID input blank. Do not activate until the
 existing-grant check confirms no ordinary Space access to this vault, independent client
-review, per-card approval and stored-log checks above. No deployment selector
-is added here.
+review, per-card approval and stored-log checks above.
 
 The [public client session lifetime](../src/oauth/client.rs) is 14 days.
 In [the issuer](../src/xrpc/oauth.rs), `refresh_grant` checks the original
@@ -101,8 +101,7 @@ substitute an older version. An explicit empty string remains empty.
 The per-record ceiling is 8 KiB, with at most 64
 visible blocks and 32 KiB of serialized page data. Exceeding those limits
 returns only an incomplete marker. Writer lookup and policy errors deny
-the request. The two-pass comparison is not a transaction. This build
-does not add a deployment option or authorize model delivery.
+the request. The two-pass comparison is not a transaction. Selecting this build does not authorize model delivery.
 
 ### Required before activation
 
@@ -157,7 +156,7 @@ redaction, audit review and per-card approval are complete.
 ## Server approval and audit pilot
 
 The embedding server may configure one dedicated public client and one exact
-agent, owner and vault. The standalone binary leaves the gate absent. The
+agent, owner and vault. The standalone binary defaults to off. The
 owner reads the actual key thumbprint directly from the client,
 never from an agent. On a trusted computer, POST review to
 `/account/vault-read` with that thumbprint and absolute expiry. Compare every
@@ -192,17 +191,25 @@ Receipts contain time, fixed operation, admission decision and an HMAC of
 the unique session ID. Denials for authenticated cards aggregate by minute.
 Cap the pilot at 2048 admissions, 256 denial buckets and 256 closure receipts. Purge after 90 days
 on append and hourly while enabled. Purge residual rows administratively
-when retiring the pilot. Failed audit writes block release. Connect the
-bounded alert sender to a private operator channel and test delivery before
-activation. Alerts carry fixed categories only. Compare authenticated access and
+when retiring the pilot. Failed audit writes block release. The bounded channel feeds the existing account mailer under
+`vault_read_alert`. Only the owner's verified account email is eligible.
+Treat mail as unsigned. Open the private audit independently. Compare authenticated access and
 refresh against the original issuance IP using trusted proxy resolution.
 A different known IP alerts privately without denying or resetting the
 baseline. Access and refresh share one notification attempt per session
 per rolling hour. The private budget stores only keyed session references
 and deadlines. Expired entries are pruned on the next claim. Storage errors
 or a full budget count as dropped alerts and never deny a read. Missing addresses give no signal. Never include either IP.
-A full alert channel gets one bounded retry. Monitor the drop counter and
-exercise the actual private sink before activation. Reconcile each trial
+The gate never waits for mail. Count every category before queueing in
+`vlpds_vault_alerts_total{category}`. Monitor `vlpds_vault_alerts_dropped_total`
+for queue, budget and delivery failures. Each category has its own mail
+slot per rolling hour per running sender, subject to global mail limits.
+The next eligible notification includes the count of suppressed repeats.
+Restarting resets these in-memory windows. No inline retries.
+Before activation, trigger synthetic Denied, AuditFailure, AdmissionLimit
+and NetworkChanged events through the real mailer. Have the owner confirm
+inbox delivery for each. Record only pass/fail per category and stop on
+any failure. Reconcile each trial
 operation and unexplained extras against private evidence.
 
 ### Shared-user read pilot activation checklist

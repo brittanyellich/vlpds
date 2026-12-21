@@ -108,14 +108,18 @@ async fn seed(app: &App, g: &Gate, key: &SigningKey, card: bool) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grant_closure() {
-    exercise(false).await;
+    exercise(false, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_withdrawal_with_corrupt_session() {
+    exercise(false, true).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_closure() {
-    exercise(true).await;
+    exercise(true, false).await;
 }
 
-async fn exercise(withdraw_approval: bool) {
+async fn exercise(withdraw_approval: bool, corrupt: bool) {
     let (tx, mut alerts) = tokio::sync::mpsc::channel(32);
     let mut g = Gate {
         agent: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(),
@@ -130,6 +134,7 @@ async fn exercise(withdraw_approval: bool) {
     let g = Arc::new(g);
     let app = crate::server::build(crate::server::Config {
         vault_gate: Some(g.clone()),
+        mailer: Some(crate::mail::stopped_mailer()),
         public_url: BASE.into(),
         dev_mode: false,
         rate_limits_enabled: false,
@@ -139,10 +144,13 @@ async fn exercise(withdraw_approval: bool) {
     })
     .await
     .unwrap();
+    assert!(startup::start(&app, tokio::sync::mpsc::channel(1).1).await.is_err());
     for did in [&g.owner, &g.agent] {
         let (wrapped_signing_key, signing_pubkey) =
             app.secrets.wrap_signing_key(did, &Arc::new(vlatproto::crypto::Keypair::generate())).await.unwrap();
         let acct = state::Account {
+            email: Some("owner@example.test".into()),
+            email_confirmed: true,
             wrapped_signing_key,
             signing_pubkey,
             did: did.clone(),
@@ -200,7 +208,11 @@ async fn exercise(withdraw_approval: bool) {
     let (status, tokens) = client.refresh(&initial, MOVED).await;
     assert_eq!(status, 200, "refresh {:?}", tokens["error"]);
     assert_eq!(tokens["expires_in"], 900);
-    assert!(matches!(alerts.try_recv(), Ok(Alert::NetworkChanged)));
+    let event = alerts.try_recv().unwrap();
+    assert!(matches!(event, Alert::NetworkChanged));
+    let before = DROPPED.get();
+    startup::deliver(&app, event, &mut Default::default()).await.unwrap();
+    assert!(DROPPED.get() > before); // Closed mail queue. The authorized read still succeeds.
     let access = tokens["access_token"].as_str().unwrap();
     let refresh = tokens["refresh_token"].as_str().unwrap();
     let (status, body) = client.call(access, MOVED).await;
@@ -235,6 +247,20 @@ async fn exercise(withdraw_approval: bool) {
     assert_eq!(status, 400);
     assert_eq!(body["error"], "InvalidDelegationToken");
     assert!(body.get("credential").is_none());
+    if corrupt {
+        let key = store::session_key(&trial_sid);
+        assert!(
+            app.private_cas(&g.agent, vec![], vec![Op::put(&key, Some(Bytes::from_static(b"broken")))])
+                .await
+                .ok()
+                .unwrap()
+                .applied
+        );
+        // A different client cannot withdraw with the signed token.
+        let wrong = format!("client_id={}&token={}", enc(&control.client), enc(access));
+        assert_eq!(control.send("/oauth/revoke", None, Some(wrong), IP).await.0, 200);
+        assert!(app.get_private(&g.agent, &key).await.ok().unwrap().is_some());
+    }
     if withdraw_approval {
         withdraw(&app, &g, &client.router).await;
     } else {
@@ -250,6 +276,9 @@ async fn exercise(withdraw_approval: bool) {
                 .0,
             200
         );
+    }
+    if corrupt {
+        assert!(app.get_private(&g.agent, &store::session_key(&trial_sid)).await.ok().unwrap().is_none());
     }
     // Repeated close notifications for the same operation must be idempotent.
     let expected = if withdraw_approval { "approval_revoked" } else { "grant_revoked" };

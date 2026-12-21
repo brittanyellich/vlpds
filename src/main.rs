@@ -1627,6 +1627,22 @@ async fn run(args: Args) -> anyhow::Result<()> {
         !args.no_rate_limits,
     )
     .map_err(|_| anyhow::anyhow!("invalid Chat review configuration"))?;
+    // Never load pilot secrets for maintenance or enable a DID-only fallback
+    // in a vault image. A missing or invalid card leaves the ordinary PDS up.
+    #[cfg(feature = "mcp-vault-list")]
+    let vault_gate = if args.emergency_stop_agent.is_none()
+        && !args.memory_plan
+        && !args.dev_mode
+        && args.spaces
+        && !args.no_rate_limits
+        && args.mcp_read_did.is_none()
+    {
+        vlpds::xrpc::vault_gate::startup::from_environment()
+    } else {
+        None
+    };
+    #[cfg(feature = "mcp-vault-list")]
+    let (vault_gate, vault_rx) = vault_gate.unzip();
     let cfg = Config {
         public_url: args.public_url.clone(),
         preview_oauth_client,
@@ -1638,10 +1654,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
         agent_dispatch: None,
         agent_discovery: None,
         agent_a2a,
-        #[cfg(feature = "mcp-record-pilot")]
+        #[cfg(all(feature = "mcp-record-pilot", not(feature = "mcp-vault-list")))]
         mcp_read_did: args.mcp_read_did.clone(),
         #[cfg(feature = "mcp-vault-list")]
-        vault_gate: None,
+        mcp_read_did: vault_gate.as_ref().map(|g| g.agent.clone()),
+        #[cfg(feature = "mcp-vault-list")]
+        vault_gate,
         agent_contact_pilot: args
             .agent_contact_pilot
             .as_deref()
@@ -1869,6 +1887,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
         None => None,
     };
     let app = server::build(cfg).await?;
+    #[cfg(feature = "mcp-vault-list")]
+    if let Some(rx) = vault_rx {
+        vlpds::xrpc::vault_gate::startup::start(&app, rx).await?;
+    }
     #[cfg(unix)]
     let review = match chat {
         Some(s) => {

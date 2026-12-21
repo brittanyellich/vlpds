@@ -95,6 +95,8 @@ function Draft({ owner, suggested, signup }: { owner: string; suggested: string;
   const [saved] = useState(() => savedReference(owner))
   const [selected, select] = useState(saved)
   const [id, setId] = useState('')
+  // Editing and then restoring a value cannot restore an earlier callback.
+  const [edited, setEdited] = useState(false)
   const [kind, setKind] = useState<HirePlan['identity']['kind']>('new')
   const [target, setTarget] = useState(suggested.length <= 253 ? suggested : '')
   const [fields, setFields] = useState({ role: '', host: '', incrementalCost: '', costCentre: '' })
@@ -128,7 +130,10 @@ function Draft({ owner, suggested, signup }: { owner: string; suggested: string;
     }, capacity, !rows || rows.length > 0 || !!selected)
   } catch { /* Never retain a previous valid draft after an invalid edit. */ }
 
-  const handoff = kind === 'new' && target === suggested && preview ? signup : undefined
+  const legacy = !edited && target === suggested ? signup : undefined
+  const handoff = kind === 'new' && preview
+    ? legacy ?? '/account/agents/signup?' + new URLSearchParams({ owner, handle: target })
+    : undefined
   return <div style={{ overflowWrap: 'anywhere' }}>
     <Panel title="Resume a signup" desc="Check earlier operations before planning another account.">
       {list.loading ? <Loading /> : !rows ? <Notice kind="warn">Recovery unavailable. Pause new signups.</Notice> :
@@ -149,17 +154,18 @@ function Draft({ owner, suggested, signup }: { owner: string; suggested: string;
     <Panel title="Review a hire" desc="This draft stays in this tab until you leave. It creates no accounts or grants.">
       <p>Owner and stop contact · {owner}</p>
       <Field label="Identity"><select value={kind} onChange={e => {
+        setEdited(true)
         setKind(e.target.value as typeof kind)
         setTarget('')
       }}>
         <option value="new">New agent</option><option value="reused">Existing agent</option><option value="manual">Manual coworker</option>
       </select></Field>
       <Field label={kind === 'new' ? 'Proposed handle' : kind === 'reused' ? 'Agent DID' : 'Coworker DID or handle'}>
-        <input maxLength={253} value={target} onChange={e => setTarget(e.target.value)} />
+        <input maxLength={253} value={target} onChange={e => { setEdited(true); setTarget(e.target.value) }} />
       </Field>
       {([['role', 'Role'], ['host', 'Host'], ['incrementalCost', 'Incremental cost'], ['costCentre', 'Cost centre']] as const)
         .map(([key, label]) => <Field key={key} label={label}><input maxLength={160} value={fields[key]}
-          onChange={e => setFields({ ...fields, [key]: e.target.value })} /></Field>)}
+          onChange={e => { setEdited(true); setFields({ ...fields, [key]: e.target.value }) }} /></Field>)}
       <h3>Proposed vault access</h3>
       <p>Each vault would add the identity above. Verify the current members independently before approval.</p>
       {drafts.map((draft, i) => <section key={draft.key}>
@@ -172,10 +178,22 @@ function Draft({ owner, suggested, signup }: { owner: string; suggested: string;
         <button type="button" className="btn" onClick={() => setDrafts(drafts.filter(row => row !== draft))}>Remove vault {i + 1}</button>
       </section>)}
       <button type="button" className="btn" disabled={drafts.length >= 32}
-        onClick={() => setDrafts([...drafts, { key: crypto.randomUUID(), title: '', id: '', members: '' }])}>Add vault</button>
+        onClick={() => {
+          setEdited(true)
+          setDrafts([...drafts, { key: crypto.randomUUID(), title: '', id: '', members: '' }])
+        }}>Add vault</button>
       <button type="button" className="btn" onClick={() => { list.reload(); quota.reload(); refresh(n => n + 1) }}>Refresh recovery and capacity</button>
     </Panel>
     {preview ? <HirePreview preview={preview} /> : <Notice kind="warn">Enter a valid identity and check the vault list for invalid or repeated IDs.</Notice>}
-    {handoff && preview?.identity.signup && <p><a href={handoff}>Continue to separate signup</a></p>}
+    {preview && <Panel title="Next steps">
+      {kind === 'manual' ? <p>Ask the coworker to confirm their existing account. Review each proposed vault invitation separately.</p>
+        : kind === 'reused' ? <p>Verify the existing agent’s DID and owner binding before setting up its host or approving vault access.</p>
+        : handoff && preview.identity.signup ? <>
+          <p>Continue with {target} on the signup page. Only the owner and handle carry over from this draft.
+            Keep the operation ID to check progress here.</p>
+          {edited && signup && <p>This edited draft will not return to the original setup client.</p>}
+          <a href={handoff}>Continue to separate signup</a>
+        </> : <p>Check recovery and capacity above before starting a new signup. Refresh after resolving any earlier operation.</p>}
+    </Panel>}
   </div>
 }

@@ -350,3 +350,49 @@ async fn withdraw(app: &App, g: &Gate, router: &Router) {
     assert_eq!(post(&body, "same-origin", cookie).await.unwrap().status(), 204);
     assert_eq!(post(&body, "same-origin", cookie).await.unwrap().status(), 403);
 }
+
+#[tokio::test]
+async fn attended_counter_is_admin_only() {
+    use base64::Engine;
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let gate = Arc::new(Gate {
+        agent: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        owner: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        skey: "one".into(),
+        client: "http://localhost".into(),
+        audit_key: [1; 32],
+        private_alert: tx,
+    });
+    let app = crate::server::build(crate::server::Config {
+        vault_gate: Some(gate.clone()),
+        mcp_read_did: Some(gate.agent.clone()),
+        spaces: true,
+        dev_mode: false,
+        public_url: BASE.into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let router = crate::xrpc::router(app.clone());
+    let get = |admin: bool| {
+        let mut req = Request::get("/xrpc/vlpds.admin.getNodeMetrics");
+        if admin {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(format!("admin:{}", app.admin_token));
+            req = req.header("authorization", format!("Basic {encoded}"));
+        }
+        router.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    assert!(!get(false).await.unwrap().status().is_success());
+    let sample = || async {
+        let res = get(true).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let data: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+        data["nodes"][0].clone()
+    };
+    let first = sample().await;
+    dropped();
+    let next = sample().await;
+    assert!(first["vaultBoot"].as_str().is_some_and(|s| s.len() == 22));
+    assert_eq!(first["vaultBoot"], next["vaultBoot"]);
+    assert!(next["vaultAlertsDroppedTotal"].as_u64().unwrap() > first["vaultAlertsDroppedTotal"].as_u64().unwrap());
+}

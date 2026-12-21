@@ -991,15 +991,30 @@ struct SinceQ {
     since: Option<u64>,
 }
 
+// Only the authenticated console and its authenticated peer fanout call this.
+// A process incarnation distinguishes a replacement even on the same node.
+fn console_metrics(_app: &App, since: u64) -> XResult<J> {
+    let report = serde_json::to_value(crate::node_metrics::report(since)).map_err(XrpcError::from_err)?;
+    #[cfg(feature = "mcp-vault-list")]
+    if _app.config.vault_gate.is_some() {
+        static BOOT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::oauth::util::random_id("", 16));
+        let mut report = report;
+        report["vaultBoot"] = json!(BOOT.as_str());
+        report["vaultAlertsDroppedTotal"] = json!(super::vault_gate::DROPPED.get());
+        return Ok(report);
+    }
+    Ok(report)
+}
+
 async fn internal_node_metrics(State(app): AppState, headers: HeaderMap, Query(q): Query<SinceQ>) -> XResult<Json<J>> {
     internal::check(&app, &headers)?;
-    Ok(Json(serde_json::to_value(crate::node_metrics::report(q.since.unwrap_or(0))).map_err(XrpcError::from_err)?))
+    Ok(Json(console_metrics(&app, q.since.unwrap_or(0))?))
 }
 
 async fn get_node_metrics(State(app): AppState, Auth(creds): Auth, Query(q): Query<SinceQ>) -> XResult<Json<J>> {
     require_admin(&creds)?;
     let since = q.since.unwrap_or(0);
-    let mine = serde_json::to_value(crate::node_metrics::report(since)).map_err(XrpcError::from_err)?;
+    let mine = console_metrics(&app, since)?;
     let g = internal::gather(&app, "/internal/v1/console/nodeMetrics", &[("since", since.to_string())]).await;
     let (nodes, unreachable) = gathered_nodes(&app, mine, g);
     Ok(Json(with_unreachable(json!({"time": now_ms(), "nodes": nodes}), unreachable)))

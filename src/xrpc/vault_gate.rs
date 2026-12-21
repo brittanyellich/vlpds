@@ -37,7 +37,7 @@ pub struct Gate {
     pub audit_key: [u8; 32],
     pub private_alert: tokio::sync::mpsc::Sender<Alert>,
 }
-static DROPPED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
+pub(super) static DROPPED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
     prometheus::register_int_counter!("vlpds_vault_alerts_dropped_total", "Undelivered vault alerts").unwrap()
 });
 

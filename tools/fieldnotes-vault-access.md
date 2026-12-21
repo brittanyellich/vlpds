@@ -257,8 +257,15 @@ operation and unexplained extras against private evidence.
 
 - [ ] Verify a non-mail alert on `vlpds_vault_alerts_dropped_total > 0`.
   The Ansible stack has Prometheus metrics and vmalert (`ops/alerts.yml`).
-  The Cloudflare route is unconfirmed. Block activation until a synthetic
-  drop reaches the operator independently of email. Record pass/fail only.
+  For a supervised singleton drill verify the Worker sends all traffic
+  to one named container and the authenticated admin Live metrics page
+  shows one reachable node with zero drops. Test the STOP display with a
+  synthetic drop before use. Select **Start attended drill** in a separate
+  visible window. Keep watching until revocation is confirmed. A positive
+  count, missing data, a ten-second gap, a process change, hiding or losing
+  the window means stop and close access. Never re-arm mid-window. The
+  alarm does not revoke grants. Record pass/fail only. Routine use requires
+  independent unattended delivery.
 
 1. Start with one non-public agent's own vault. Before consent verify no
    ordinary Space grant reaches it, including wildcard and first-party

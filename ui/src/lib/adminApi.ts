@@ -331,6 +331,8 @@ export type MetricsPoint = {
 }
 
 export type NodeMetrics = NodeTagged & {
+  vaultBoot?: string
+  vaultAlertsDroppedTotal?: number
   /** Oldest first, one per interval ending after `since`. */
   series?: MetricsPoint[]
   /** The last 10 s. */

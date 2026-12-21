@@ -1,3 +1,4 @@
+import { VaultAlarm } from './VaultAlarm'
 import { useState } from 'react'
 import { Banners, ErrorState, Loading, Mini, Minis, NeedsVersion, PageHead, Panel, PanelBody, Spark, Src, Swatch } from '../../components/console/kit'
 import { toast } from '../../components/console/toast'
@@ -81,6 +82,10 @@ function ChartPanel({ c, nodes, color }: { c: Chart; nodes: NodeSeries[]; color:
 
 export function Metrics() {
   const m = useNodeMetrics()
+  return <><VaultAlarm metrics={m} /><Charts m={m} /></>
+}
+
+function Charts({m}: {m: ReturnType<typeof useNodeMetrics>}) {
   const { view } = useClusterView()
   const [busy, setBusy] = useState(false)
   const color = (n: string) => view?.nodes.find((x) => x.node === n)?.color

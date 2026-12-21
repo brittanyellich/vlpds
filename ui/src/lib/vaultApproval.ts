@@ -35,3 +35,9 @@ export async function decide(s: Owner, signal: AbortSignal, v: Review, proof?: {
     ...(proof && {password: proof.password, factor: proof.factor}) })
   if (r.status !== 204) throw unavailable()
 }
+
+// Display only. Review and decision requests always use the original jkt.
+export function groupedFingerprint(jkt: string) {
+  if (!valid(jkt)) throw unavailable()
+  return jkt.match(/.{1,4}/g)!.join(' ')
+}

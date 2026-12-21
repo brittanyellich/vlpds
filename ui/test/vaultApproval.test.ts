@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { review, decide } from '../src/lib/vaultApproval.ts'
+import { review, decide, groupedFingerprint } from '../src/lib/vaultApproval.ts'
 Object.defineProperty(globalThis, 'location', {value:{protocol:'https:'},configurable:true})
 const owner = {did:'did:plc:owner', accessJwt:'fixture'}
 const pin = {jkt:'a'.repeat(43),expires:1800000000}
@@ -46,4 +46,13 @@ test('refuse changed terms and never replay a rejected password', async t => {
     await assert.rejects(review(owner,signal,pin))
     t.mock.restoreAll()
   }
+})
+
+test('fingerprint grouping preserves case, punctuation and the final three characters', () => {
+  const raw = 'aA0_-Zz9'.repeat(5) + 'b-Q'
+  const display = groupedFingerprint(raw)
+  assert.equal(display, 'aA0_ -Zz9 '.repeat(5) + 'b-Q')
+  assert.equal(display.replaceAll(' ', ''), raw)
+  assert.throws(() => groupedFingerprint(display))
+  assert.throws(() => groupedFingerprint(raw.slice(1)))
 })

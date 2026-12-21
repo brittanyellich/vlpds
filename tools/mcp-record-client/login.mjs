@@ -6,7 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { bridge } from './bridge.mjs'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 
 const scope = 'atproto'
@@ -52,11 +52,23 @@ export function boundedFetch(base, did, send = fetch) {
   }
 }
 
-export function loopback(callback, fetch, requested = scope) {
+export function loopback(callback, fetch, requested = scope, confirmKey) {
+  const stateStore = store()
+  if (confirmKey) {
+    const save = stateStore.set
+    stateStore.set = async (id, value) => {
+      // The SDK stores its actual key before PAR. Only the RFC 7638 public digest leaves here.
+      const { crv, kty, x, y } = value.dpopJwk
+      if (crv !== 'P-256' || kty !== 'EC' || !x || !y) throw Error('Unsupported key')
+      const jkt = createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url')
+      if (await confirmKey(jkt) !== true) throw Error('Approval cancelled')
+      save(id, value)
+    }
+  }
   return new NodeOAuthClient({
     fetch,
     clientMetadata: buildAtprotoLoopbackClientMetadata({ scope: requested, redirect_uris: [callback] }),
-    stateStore: store(), sessionStore: store(), requestLock: requestLocalLock,
+    stateStore, sessionStore: store(), requestLock: requestLocalLock,
   })
 }
 
@@ -181,14 +193,14 @@ async function authorize(base, did, use, signal, ready) {
   if (!ready) console.error('Profile URI and CID matched. Local session cleared and revocation requested.')
 }
 
-export async function withGrant(base, did, requested, limited, use, signal, ready, port = 0) {
+export async function withGrant(base, did, requested, limited, use, signal, ready, port = 0, confirmKey) {
   const server = createServer()
   server.listen(port, '127.0.0.1')
   await once(server, 'listening')
   const origin = 'http://127.0.0.1:' + server.address().port
   const start = '/' + randomUUID()
   try {
-    const oauth = loopback(origin + '/callback', limited, requested)
+    const oauth = loopback(origin + '/callback', limited, requested, confirmKey)
     const auth = await oauth.authorize(did, { scope: requested })
     if (auth.origin !== base) throw new Error('Unexpected authorization server')
     signal?.throwIfAborted()

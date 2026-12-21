@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { vaultEnvironment } from '../src/vault.ts';
 
 test('only explicit, complete vault bindings reach the container', () => {
-  const secrets = { MCP_VAULT_CARD: 'card', MCP_VAULT_AUDIT_KEY: 'key', MCP_VAULT_ALERT: 'destination' };
+  const secrets = { MCP_VAULT_CARD: 'card', MCP_VAULT_AUDIT_KEY: 'key' };
   assert.deepEqual(vaultEnvironment(secrets), {});
   assert.deepEqual(vaultEnvironment({...secrets, MCP_READ_DID:'reader'}), {VLPDS_MCP_READ_DID:'reader'});
   for (const MCP_VAULT_FEATURE of ['mcp-vault-list','mcp-vault-page']) {

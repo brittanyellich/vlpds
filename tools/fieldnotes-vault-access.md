@@ -191,17 +191,25 @@ Receipts contain time, fixed operation, admission decision and an HMAC of
 the unique session ID. Denials for authenticated cards aggregate by minute.
 Cap the pilot at 2048 admissions, 256 denial buckets and 256 closure receipts. Purge after 90 days
 on append and hourly while enabled. Purge residual rows administratively
-when retiring the pilot. Failed audit writes block release. Connect the
-bounded alert sender to a private operator channel and test delivery before
-activation. Alerts carry fixed categories only. Compare authenticated access and
+when retiring the pilot. Failed audit writes block release. The bounded channel feeds the existing account mailer under
+`vault_read_alert`. Only the owner's verified account email is eligible.
+Treat mail as unsigned. Open the private audit independently. Compare authenticated access and
 refresh against the original issuance IP using trusted proxy resolution.
 A different known IP alerts privately without denying or resetting the
 baseline. Access and refresh share one notification attempt per session
 per rolling hour. The private budget stores only keyed session references
 and deadlines. Expired entries are pruned on the next claim. Storage errors
 or a full budget count as dropped alerts and never deny a read. Missing addresses give no signal. Never include either IP.
-A full alert channel gets one bounded retry. Monitor the drop counter and
-exercise the actual private sink before activation. Reconcile each trial
+The gate never waits for mail. Count every category before queueing in
+`vlpds_vault_alerts_total{category}`. Monitor `vlpds_vault_alerts_dropped_total`
+for queue, budget and delivery failures. Each category has its own mail
+slot per rolling hour per running sender, subject to global mail limits.
+The next eligible notification includes the count of suppressed repeats.
+Restarting resets these in-memory windows. No inline retries.
+Before activation, trigger synthetic Denied, AuditFailure, AdmissionLimit
+and NetworkChanged events through the real mailer. Have the owner confirm
+inbox delivery for each. Record only pass/fail per category and stop on
+any failure. Reconcile each trial
 operation and unexplained extras against private evidence.
 
 ### Shared-user read pilot activation checklist

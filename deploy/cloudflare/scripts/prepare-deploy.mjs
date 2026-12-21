@@ -41,7 +41,7 @@ export function prepareDeployment(env, artifact, { preflight = false } = {}) {
   const feature = env.MCP_FEATURE || 'base';
   const vault = ['mcp-vault-list', 'mcp-vault-page'].includes(feature);
   delete config.vars.MCP_VAULT_FEATURE;
-  for (const name of ['MCP_VAULT_CARD', 'MCP_VAULT_AUDIT_KEY', 'MCP_VAULT_ALERT']) {
+  for (const name of ['MCP_VAULT_CARD', 'MCP_VAULT_AUDIT_KEY']) {
     if (Object.hasOwn(config.vars, name)) throw new Error('Vault secrets cannot be plain vars');
   }
   if (vault) {

@@ -40,69 +40,84 @@ fn parse(feature: &str, raw: &str, key: &str, private_alert: mpsc::Sender<Alert>
     crate::oauth::client::vault_loopback(&gate.client, &gate.scope()).then_some(gate)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Destination {
-    url: String,
-    bearer: String,
-}
-fn receiver(raw: &str) -> Option<(reqwest::Url, reqwest::header::HeaderValue)> {
-    if raw.len() > 4096 {
-        return None;
-    }
-    let Destination { url, bearer } = serde_json::from_str(raw).ok()?;
-    let parsed = reqwest::Url::parse(&url).ok()?;
-    // No credentials in the URL (including query strings or secret path segments).
-    if parsed.scheme() != "https"
-        || parsed.domain().is_none_or(|d| !d.contains('.') || d.ends_with(".localhost") || d.ends_with(".local"))
-        || url != format!("{}/vault-alert", parsed.origin().ascii_serialization())
-        || parsed.port().is_some()
-        || !(32..=256).contains(&bearer.len())
-        || !bearer.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return None;
-    }
-    let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {bearer}")).ok()?;
-    header.set_sensitive(true);
-    Some((parsed, header))
-}
+use crate::xrpc::{
+    server::{mail_permit, Mail},
+    App,
+};
+use std::sync::Arc;
 
-fn code(event: Alert) -> &'static str {
-    match event {
-        Alert::Denied => "denied",
-        Alert::AuditFailure => "audit_failure",
-        Alert::AdmissionLimit => "admission_limit",
-        Alert::NetworkChanged => "network_changed",
-    }
-}
-
-pub fn from_environment() -> Option<std::sync::Arc<Gate>> {
+pub fn from_environment() -> Option<(Arc<Gate>, mpsc::Receiver<Alert>)> {
     let get = |k| std::env::var(k).ok();
-    let (tx, mut rx) = mpsc::channel(32);
+    let (tx, rx) = mpsc::channel(32);
     let gate =
         parse(&get("VLPDS_MCP_VAULT_FEATURE")?, &get("VLPDS_MCP_VAULT_CARD")?, &get("VLPDS_MCP_VAULT_AUDIT_KEY")?, tx)?;
-    let (url, auth) = receiver(&get("VLPDS_MCP_VAULT_ALERT")?)?;
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .ok()?;
+    Some((Arc::new(gate), rx))
+}
+
+async fn recipient(app: &App) -> Option<String> {
+    app.config.mailer.as_ref()?;
+    let gate = app.config.vault_gate.as_ref()?;
+    let account = app.account(&gate.owner).await.ok()?;
+    if account.did != gate.owner || account.status.is_some() || !account.email_confirmed {
+        return None;
+    }
+    let to = account.email?;
+    to.parse::<lettre::Address>().ok()?;
+    Some(to)
+}
+
+#[derive(Default, Copy, Clone)]
+pub(super) struct Window {
+    next: i64,
+    repeats: u64,
+}
+impl Window {
+    fn take(&mut self, now: i64) -> Option<u64> {
+        if now < self.next {
+            self.repeats = self.repeats.saturating_add(1);
+            return None;
+        }
+        self.next = now + 3600;
+        Some(std::mem::take(&mut self.repeats))
+    }
+}
+
+fn render(to: String, event: Alert, now: chrono::DateTime<chrono::Utc>, repeats: u64) -> Mail {
+    let minute = now.format("%Y-%m-%d %H:%M UTC");
+    Mail {
+        to,
+        subject: format!("Vault read alert: {}", event.name()),
+        body: format!("{} at {minute}. Earlier repeats: {repeats}. Check the private audit.", event.name()),
+        purpose: crate::mail::VAULT_PURPOSE.into(),
+        did: None,
+        html: None,
+        token: None,
+        sent_at: now.format("%Y-%m-%dT%H:%M:00Z").to_string(),
+    }
+}
+
+pub(super) async fn deliver(app: &App, event: Alert, windows: &mut [Window; 4]) -> Option<()> {
+    let now = chrono::Utc::now();
+    let repeats = windows[event as usize].take(now.timestamp())?;
+    let to = recipient(app).await?;
+    let _permit = mail_permit(app, None, &to, crate::mail::VAULT_PURPOSE, false).await.ok()?;
+    app.config.mailer.as_ref()?.send(&render(to, event, now, repeats));
+    Some(())
+}
+
+pub async fn start(app: &Arc<App>, mut rx: mpsc::Receiver<Alert>) -> anyhow::Result<()> {
+    anyhow::ensure!(recipient(app).await.is_some(), "vault alert delivery unavailable");
+    let weak = Arc::downgrade(app);
     tokio::spawn(async move {
+        let mut windows = [Window::default(); 4];
         while let Some(event) = rx.recv().await {
-            let sent = http
-                .post(url.clone())
-                .header(reqwest::header::AUTHORIZATION, auth.clone())
-                .json(&serde_json::json!({"code":code(event)}))
-                .send()
-                .await;
-            if !sent.is_ok_and(|r| r.status().is_success()) {
+            let Some(app) = weak.upgrade() else { break };
+            if deliver(&app, event, &mut windows).await.is_none() {
                 super::dropped();
             }
         }
     });
-    Some(std::sync::Arc::new(gate))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -144,21 +159,92 @@ mod tests {
     }
 
     #[test]
-    fn secret_destination_has_no_url_credentials() {
-        let raw = |url: &str| json!({"url":url,"bearer":"x".repeat(43)}).to_string();
-        let good = "https://alerts.example/vault-alert";
-        let (_, header) = receiver(&raw(good)).unwrap();
-        assert!(header.is_sensitive());
-        for bad in [
-            "http://alerts.example/vault-alert",
-            "https://127.0.0.1/vault-alert",
-            "https://user@alerts.example/vault-alert",
-            "https://alerts.example/vault-alert?secret",
-            "https://alerts.example/private",
-            "https://alerts.example:8443/vault-alert",
+    fn independent_fixed_mail_and_hourly_coalescing() {
+        let mut windows = [Window::default(); 4];
+        let now = chrono::DateTime::from_timestamp(1767225659, 0).unwrap();
+        for (event, label) in [
+            (Alert::Denied, "Denied"),
+            (Alert::NetworkChanged, "NetworkChanged"),
+            (Alert::AuditFailure, "AuditFailure"),
+            (Alert::AdmissionLimit, "AdmissionLimit"),
         ] {
-            assert!(receiver(&raw(bad)).is_none());
+            let w = &mut windows[event as usize];
+            assert_eq!(w.take(100), Some(0));
+            assert_eq!(w.take(101), None);
+            assert_eq!(w.take(3699), None);
+            let repeats = w.take(3700).unwrap();
+            let m = render("owner@example.test".into(), event, now, repeats);
+            assert_eq!(m.subject, format!("Vault read alert: {label}"));
+            assert_eq!(
+                m.body,
+                format!("{label} at 2026-01-01 00:00 UTC. Earlier repeats: 2. Check the private audit.")
+            );
+            assert!(m.html.is_none() && m.token.is_none() && m.did.is_none());
+            for value in ["did:plc:", "192.0.2.1", "private-skey", "https://"] {
+                assert!(!serde_json::to_string(&m).unwrap().contains(value));
+            }
+            assert_eq!(w.take(7300), Some(0));
         }
-        assert!(receiver(&json!({"url":good,"bearer":""}).to_string()).is_none());
+    }
+    #[tokio::test]
+    async fn verified_owner_only_at_start_and_delivery() {
+        use crate::{mail::SharedMailer, state, xrpc::server::Mailer};
+        struct Capture(mpsc::Sender<Mail>);
+        impl Mailer for Capture {
+            fn send(&self, mail: &Mail) {
+                self.0.try_send(mail.clone()).unwrap();
+            }
+        }
+        let (tx, rx) = mpsc::channel(8);
+        let (out, mut received) = mpsc::channel(8);
+        let gate = Arc::new(Gate {
+            agent: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            owner: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            skey: "private-skey".into(),
+            client: "http://localhost".into(),
+            audit_key: [1; 32],
+            private_alert: tx.clone(),
+        });
+        let app = crate::server::build(crate::server::Config {
+            vault_gate: Some(gate.clone()),
+            mailer: Some(SharedMailer(Arc::new(Capture(out)))),
+            mcp_read_did: Some(gate.agent.clone()),
+            spaces: true,
+            dev_mode: false,
+            public_url: "https://pds.example".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let db = &app.partition(&gate.owner).ok().unwrap().db;
+        let put = |email: &str, verified| {
+            let a = state::Account {
+                did: gate.owner.clone(),
+                email: Some(email.into()),
+                email_confirmed: verified,
+                ..Default::default()
+            };
+            db.put(state::account_key(&gate.owner), serde_json::to_vec(&a).unwrap())
+        };
+        put("old@example.test", false).await.unwrap();
+        assert!(start(&app, mpsc::channel(1).1).await.is_err());
+        put("old@example.test", true).await.unwrap();
+        start(&app, rx).await.unwrap();
+        put("new@example.test", true).await.unwrap();
+        for event in [Alert::Denied, Alert::Denied, Alert::AuditFailure, Alert::AdmissionLimit, Alert::NetworkChanged] {
+            super::super::alert(&tx, event);
+        }
+        for label in ["Denied", "AuditFailure", "AdmissionLimit", "NetworkChanged"] {
+            let m = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
+            assert_eq!(m.to, "new@example.test");
+            assert_eq!(m.subject, format!("Vault read alert: {label}"));
+            assert_eq!(m.purpose, "vault_read_alert");
+            for secret in [&gate.agent, &gate.owner, &gate.skey] {
+                assert!(!serde_json::to_string(&m).unwrap().contains(secret));
+            }
+        }
+        put("new@example.test", false).await.unwrap();
+        assert!(deliver(&app, Alert::Denied, &mut Default::default()).await.is_none());
+        assert!(received.try_recv().is_err());
     }
 }

@@ -1641,6 +1641,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "mcp-vault-list")]
+    let (vault_gate, vault_rx) = vault_gate.unzip();
     let cfg = Config {
         public_url: args.public_url.clone(),
         preview_oauth_client,
@@ -1885,6 +1887,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
         None => None,
     };
     let app = server::build(cfg).await?;
+    #[cfg(feature = "mcp-vault-list")]
+    if let Some(rx) = vault_rx {
+        vlpds::xrpc::vault_gate::startup::start(&app, rx).await?;
+    }
     #[cfg(unix)]
     let review = match chat {
         Some(s) => {

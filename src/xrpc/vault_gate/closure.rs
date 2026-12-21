@@ -134,6 +134,7 @@ async fn exercise(withdraw_approval: bool, corrupt: bool) {
     let g = Arc::new(g);
     let app = crate::server::build(crate::server::Config {
         vault_gate: Some(g.clone()),
+        mailer: Some(crate::mail::stopped_mailer()),
         public_url: BASE.into(),
         dev_mode: false,
         rate_limits_enabled: false,
@@ -143,10 +144,13 @@ async fn exercise(withdraw_approval: bool, corrupt: bool) {
     })
     .await
     .unwrap();
+    assert!(startup::start(&app, tokio::sync::mpsc::channel(1).1).await.is_err());
     for did in [&g.owner, &g.agent] {
         let (wrapped_signing_key, signing_pubkey) =
             app.secrets.wrap_signing_key(did, &Arc::new(vlatproto::crypto::Keypair::generate())).await.unwrap();
         let acct = state::Account {
+            email: Some("owner@example.test".into()),
+            email_confirmed: true,
             wrapped_signing_key,
             signing_pubkey,
             did: did.clone(),
@@ -204,7 +208,11 @@ async fn exercise(withdraw_approval: bool, corrupt: bool) {
     let (status, tokens) = client.refresh(&initial, MOVED).await;
     assert_eq!(status, 200, "refresh {:?}", tokens["error"]);
     assert_eq!(tokens["expires_in"], 900);
-    assert!(matches!(alerts.try_recv(), Ok(Alert::NetworkChanged)));
+    let event = alerts.try_recv().unwrap();
+    assert!(matches!(event, Alert::NetworkChanged));
+    let before = DROPPED.get();
+    startup::deliver(&app, event, &mut Default::default()).await.unwrap();
+    assert!(DROPPED.get() > before); // Closed mail queue. The authorized read still succeeds.
     let access = tokens["access_token"].as_str().unwrap();
     let refresh = tokens["refresh_token"].as_str().unwrap();
     let (status, body) = client.call(access, MOVED).await;

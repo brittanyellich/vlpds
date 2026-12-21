@@ -421,9 +421,23 @@ fn parse_from(from: &str) -> anyhow::Result<Mailbox> {
     from.parse().map_err(|e| anyhow::anyhow!("--email-from-address {from:?}: {e}"))
 }
 
+pub(crate) const VAULT_PURPOSE: &str = "vault_read_alert";
+fn alert_failed() {
+    #[cfg(feature = "mcp-vault-list")]
+    crate::xrpc::vault_gate::dropped();
+}
+#[cfg(all(test, feature = "mcp-vault-list"))]
+pub(crate) fn stopped_mailer() -> SharedMailer {
+    let (tx, _) = mpsc::channel(1);
+    SharedMailer(Arc::new(QueueMailer { tx }))
+}
 impl Mailer for QueueMailer {
     fn send(&self, mail: &Mail) {
-        let id = MAIL_LOG.queued(&mail.purpose, mail.did.as_deref(), &mail.to);
+        let id = MAIL_LOG.queued(
+            &mail.purpose,
+            mail.did.as_deref(),
+            if mail.purpose == VAULT_PURPOSE { "" } else { &mail.to },
+        );
         match self.tx.try_send((id, mail.clone())) {
             Ok(()) => MAIL_QUEUE.inc(),
             Err(e) => {
@@ -433,6 +447,9 @@ impl Mailer for QueueMailer {
                 };
                 MAIL_LOG.finish(id, "dropped", 0, Some(why));
                 MAIL_MESSAGES.with_label_values(&["dropped", &mail.purpose]).inc();
+                if mail.purpose == VAULT_PURPOSE {
+                    return alert_failed();
+                }
                 tracing::warn!(to = %mail.to, purpose = %mail.purpose, "mail dropped: {why}");
             }
         }
@@ -731,8 +748,12 @@ fn jitter(d: Duration) -> Duration {
 async fn send_one(s: &Sender, id: u64, mail: Mail) {
     let started = std::time::Instant::now();
     let fail = |why: &str, attempts: usize| {
+        let why = if mail.purpose == VAULT_PURPOSE { "delivery failed" } else { why };
         MAIL_LOG.finish(id, "failed", attempts as u32, Some(why));
         MAIL_MESSAGES.with_label_values(&["failed", &mail.purpose]).inc();
+        if mail.purpose == VAULT_PURPOSE {
+            return alert_failed();
+        }
         tracing::warn!(to = %mail.to, purpose = %mail.purpose, attempts, "mail not sent: {why}");
     };
     let p = match s.prepare(&mail) {
@@ -747,13 +768,16 @@ async fn send_one(s: &Sender, id: u64, mail: Mail) {
                 MAIL_LOG.finish(id, "sent", attempt as u32, None);
                 MAIL_MESSAGES.with_label_values(&["sent", &mail.purpose]).inc();
                 MAIL_SEND_SECONDS.observe(started.elapsed().as_secs_f64());
+                if mail.purpose == VAULT_PURPOSE {
+                    return;
+                }
                 tracing::info!(to = %mail.to, purpose = %mail.purpose, attempts = attempt, "mail sent");
                 return;
             }
             Ok(Err(f)) => f,
             Err(_) => Failure::transient(format!("send timed out after {SEND_TIMEOUT:?}")),
         };
-        let Some(wait) = s.backoff.get(attempt - 1).filter(|_| f.retry) else {
+        let Some(wait) = s.backoff.get(attempt - 1).filter(|_| f.retry && mail.purpose != VAULT_PURPOSE) else {
             return fail(&f.why, attempt);
         };
         MAIL_RETRIES.inc();

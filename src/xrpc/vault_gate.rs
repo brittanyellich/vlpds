@@ -41,21 +41,21 @@ static DROPPED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
     prometheus::register_int_counter!("vlpds_vault_alerts_dropped_total", "Undelivered vault alerts").unwrap()
 });
 
-async fn alert(tx: &tokio::sync::mpsc::Sender<Alert>, event: Alert) {
-    // Retry a full channel once with a bounded wait. A closed channel cannot recover.
-    use tokio::sync::mpsc::error::TrySendError;
-    let delivered = match tx.try_send(event) {
-        Ok(()) => true,
-        Err(TrySendError::Closed(_)) => false,
-        Err(TrySendError::Full(event)) => {
-            matches!(tokio::time::timeout(std::time::Duration::from_millis(100), tx.send(event)).await, Ok(Ok(())))
-        }
-    };
-    if !delivered {
+static ALERTS: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    prometheus::register_int_counter_vec!(
+        "vlpds_vault_alerts_total",
+        "Vault notifications before delivery limits",
+        &["category"]
+    )
+    .unwrap()
+});
+fn alert(tx: &tokio::sync::mpsc::Sender<Alert>, event: Alert) {
+    ALERTS.with_label_values(&[event.name()]).inc();
+    if tx.try_send(event).is_err() {
         dropped();
     }
 }
-fn dropped() {
+pub(crate) fn dropped() {
     use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
     static NEXT: AtomicI64 = AtomicI64::new(0);
     DROPPED.inc();
@@ -66,11 +66,22 @@ fn dropped() {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum Alert {
     Denied,
     AuditFailure,
     AdmissionLimit,
     NetworkChanged,
+}
+impl Alert {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Denied => "Denied",
+            Self::AuditFailure => "AuditFailure",
+            Self::AdmissionLimit => "AdmissionLimit",
+            Self::NetworkChanged => "NetworkChanged",
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Approval {
@@ -210,7 +221,7 @@ impl Gate {
                 >= if allowed { 2048 } else { 256 }
             {
                 if allowed {
-                    alert(&self.private_alert, Alert::AdmissionLimit).await;
+                    alert(&self.private_alert, Alert::AdmissionLimit);
                     return Some(false);
                 }
                 return None;
@@ -227,7 +238,7 @@ impl Gate {
                 .applied
             {
                 if !allowed && !closing {
-                    alert(&self.private_alert, Alert::Denied).await;
+                    alert(&self.private_alert, Alert::Denied);
                 }
                 return Some(allowed);
             }
@@ -248,7 +259,7 @@ pub(super) async fn authorize(app: &App, s: &Session, path: &str, op: &str) -> b
     if let Some(admitted) = g.append(app, &s.id, allowed.then_some(s), operation).await {
         return admitted;
     }
-    alert(&g.private_alert, Alert::AuditFailure).await;
+    alert(&g.private_alert, Alert::AuditFailure);
     false
 }
 
@@ -296,7 +307,7 @@ pub(super) async fn network(app: &App, s: &Session, current: Option<std::net::Ip
     {
         if original.to_canonical() != current.to_canonical() {
             match claim_network(app, g, &s.id, now_secs()).await {
-                Some(true) => alert(&g.private_alert, Alert::NetworkChanged).await,
+                Some(true) => alert(&g.private_alert, Alert::NetworkChanged),
                 Some(false) => {}
                 None => dropped(),
             }
@@ -317,7 +328,7 @@ pub(crate) fn start(app: &Arc<App>) {
             let Some(app) = weak.upgrade() else { break };
             let Some(g) = &app.config.vault_gate else { break };
             if g.purge(&app).await.is_none() {
-                alert(&g.private_alert, Alert::AuditFailure).await;
+                alert(&g.private_alert, Alert::AuditFailure);
             }
             drop(app);
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
@@ -434,7 +445,7 @@ async fn handle(
 pub(super) async fn withdrawal_audit_failure(app: &App, did: &str) {
     if let Some(g) = &app.config.vault_gate {
         if did == g.agent {
-            alert(&g.private_alert, Alert::AuditFailure).await;
+            alert(&g.private_alert, Alert::AuditFailure);
         }
     }
 }
@@ -443,7 +454,7 @@ pub(super) async fn withdrawal_audit_failure(app: &App, did: &str) {
 pub(super) async fn closed(app: &App, did: &str, sid: &str, operation: &'static str) {
     let Some(g) = &app.config.vault_gate else { return };
     if did == g.agent && sid.starts_with(PREFIX) && g.append(app, sid, None, operation).await.is_none() {
-        alert(&g.private_alert, Alert::AuditFailure).await;
+        alert(&g.private_alert, Alert::AuditFailure);
     }
 }
 
@@ -464,24 +475,18 @@ async fn revoke(app: &App, g: &Gate, old: Option<Bytes>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn retries_full_alert_channel() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        alert(&tx, Alert::Denied).await;
-        let (_, first) = tokio::join!(biased; alert(&tx, Alert::AdmissionLimit), rx.recv());
-        assert!(matches!(first, Some(Alert::Denied)));
-        assert!(matches!(rx.try_recv(), Ok(Alert::AdmissionLimit)));
-    }
-
-    #[tokio::test]
-    async fn counts_full_and_closed_alert_drops() {
+    #[test]
+    fn counts_full_and_closed_alert_drops() {
+        let counter = ALERTS.with_label_values(&["Denied"]);
+        let count = counter.get();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let before = DROPPED.get();
-        alert(&tx, Alert::Denied).await;
-        alert(&tx, Alert::AuditFailure).await;
+        alert(&tx, Alert::Denied);
+        alert(&tx, Alert::AuditFailure);
         drop(rx);
-        alert(&tx, Alert::Denied).await;
-        assert_eq!(DROPPED.get(), before + 2);
+        alert(&tx, Alert::Denied);
+        assert!(DROPPED.get() >= before + 2);
+        assert!(counter.get() >= count + 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -505,6 +510,7 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(startup::start(&app, tokio::sync::mpsc::channel(1).1).await.is_err());
         let jkt = b64u([1; 32]);
         let now = now_secs();
         let a = Approval { terms: g.terms(&jkt, now + 3600), sid: random_id(PREFIX, 16), request: None, issued: false };

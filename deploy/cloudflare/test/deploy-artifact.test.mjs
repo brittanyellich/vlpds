@@ -204,7 +204,7 @@ test('vault selection clears stale pins and forbids secrets as vars', () => {
   assert.equal(prepareDeployment(input, bound('pds-runtime')).vars.MCP_VAULT_FEATURE, undefined);
   assert.equal(prepareDeployment({...input, OPERATION:'rollback',ROLLBACK_IMAGE:remote}).vars.MCP_VAULT_FEATURE, undefined);
   assert.equal(prepareDeployment({...input,MCP_FEATURE:'mcp-vault-list'},bound('pds-runtime')).vars.MCP_VAULT_FEATURE,'mcp-vault-list');
-  for (const key of ['MCP_VAULT_CARD','MCP_VAULT_AUDIT_KEY','MCP_VAULT_ALERT']) {
+  for (const key of ['MCP_VAULT_CARD','MCP_VAULT_AUDIT_KEY']) {
     const unsafe=config();
     unsafe.vars[key]='synthetic-private-marker';
     assert.throws(()=>prepareDeployment(env('pds-runtime',unsafe),undefined,{preflight:true}), /cannot be plain vars/);

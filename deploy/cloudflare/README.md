@@ -283,15 +283,12 @@ transcript or build output.
 - `MCP_VAULT_AUDIT_KEY` — use a trusted local password manager to generate
   32 independent random bytes encoded as 64 hex digits. Never reuse a PDS
   or storage key. Follow the [rotation and activation checklist](../../tools/fieldnotes-vault-access.md).
-- `MCP_VAULT_ALERT` — pending private receiver review. The proposed interface
-  is a JSON object with `url` (the approved receiver's HTTPS origin followed
-  by `/vault-alert`) and `bearer` (a dedicated receiver-issued token from
-  32 random bytes, unpadded base64url). No credentials in URLs. Do not
-  provision until the receiver and operator delivery path are reviewed.
 
-The private receiver must accept authenticated JSON POSTs with only
-`code` (denied, audit_failure, admission_limit or network_changed). Require
-2xx within five seconds, no redirects, and no credential or request logging.
-Delivery failures count as dropped alerts. Verify a synthetic alert reaches
-the operator before granting access. A missing or invalid binding keeps
-the vault routes off. A healthy PDS alone does not prove activation.
+Alerts reuse the normal account mailer (`EMAIL_FROM_ADDRESS`,
+`EMAIL_API_URL`, `EMAIL_API_TOKEN` on the Worker). No alert credential,
+address binding, DNS change or external receiver is required. The server
+resolves the vault owner's verified email at startup and again at delivery.
+Missing or malformed card/key configuration leaves the vault off. With a
+valid card and key, a missing mailer or unverified owner refuses startup.
+Check these prerequisites before selecting a vault build and keep a base
+build available. Follow the private delivery drill in the activation checklist.

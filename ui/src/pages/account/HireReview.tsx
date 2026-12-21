@@ -138,7 +138,7 @@ function Draft({ owner, suggested, signup }: { owner: string; suggested: string;
     <Panel title="Resume a signup" desc="Check earlier operations before planning another account.">
       {list.loading ? <Loading /> : !rows ? <Notice kind="warn">Recovery unavailable. Pause new signups.</Notice> :
         rows.length === 0 ? <p>No unfinished signups found.</p> :
-        rows.map(op => <p key={op.operationId}>
+        rows.map((op, i) => <p key={i}>
           {op.handle} · {op.status} · {op.operationId}{' '}
           <button className="btn" type="button" onClick={() => { select(op); refresh(n => n + 1) }}>Review operation</button>
         </p>)}

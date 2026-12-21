@@ -69,6 +69,14 @@ Run `cargo test --offline --locked --test all owner_agent_reservations_are_atomi
 
 Every journal state appears, including zero counts. Every row holds quota, so `occupied` is the number of journal rows and `remaining` is `limit - occupied`. A retry of an existing operation reuses its row and does not change the counts. The read has no side effects and is served with `Cache-Control: no-store`. It never returns agent DIDs, handles, operation IDs, or credentials.
 
+`GET /xrpc/vlpds.agent.listUnfinishedProvisioning` lists the caller's own operations that are not ready, so an owner who lost the browser tab can find them again. It uses the same active full-session owner check and `401` cases as `getProvisioningQuota`, and reads only the caller's journal. The response holds the operation ID, normalized handle, and status for each `reserved`, `pending`, or `needsReconciliation` row:
+
+```json
+{"operations": [{"operationId": "abc123", "handle": "agent.example.com", "status": "pending"}]}
+```
+
+Ready rows, agent DIDs, owner identity, attempts, and signup credentials are never included. The read does not reconcile, so it never writes, and it is served with `Cache-Control: no-store`. The account UI offers these rows only when it has no saved operation. Selecting one calls `getProvisioningStatus` for that operation ID and nothing else. A `pending` or `needsReconciliation` result says to pause and check, and is never retried. If the typed handle differs from the operation's handle, the UI shows the mismatch and does not resume. Resuming stores only the operation ID and handle in session storage, and any later signup still needs the owner to submit the form.
+
 `GET /xrpc/vlpds.agent.getProvisioningStatus?operationId=…` reads an operation in the caller's owner partition. Repeat the POST with the same operation ID and handle to recover a lost response. Signup writes a private proof of the owner, operation, handle, and attempt alongside the agent account and the initial repo head. A retry checks the existing PDS account for that proof before completing the journal. A handle claim or an account created by a different operation cannot satisfy recovery.
 
 The endpoint can complete ordinary signup synchronously. A failure before any repo or PLC submission returns the signup error and leaves the same reservation available for retry. If a repo submission might have succeeded, an unverified operation stays `pending`. If an error follows possible PLC submission, the endpoint records `needsReconciliation`. Neither path submits another signup. Reconciliation after a partial PLC failure still requires a separate lifecycle step and verified identity evidence.

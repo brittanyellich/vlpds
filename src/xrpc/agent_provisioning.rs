@@ -187,6 +187,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.agent.getProvisioningStatus", get(provision_status))
         .route("/xrpc/vlpds.agent.listAgents", get(list_agents))
         .route("/xrpc/vlpds.agent.getProvisioningQuota", get(provisioning_quota))
+        .route("/xrpc/vlpds.agent.listUnfinishedProvisioning", get(list_unfinished_provisioning))
 }
 
 #[derive(Deserialize)]
@@ -344,6 +345,25 @@ async fn provisioning_quota(
         "states": states,
     });
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)))
+}
+
+/// The caller's own operations that are not ready, so a lost browser tab can
+/// find them again. Read-only: no reconciliation, so no writes. Only the
+/// operation ID, normalized handle and status leave here.
+async fn list_unfinished_provisioning(
+    State(app): AppState,
+    Auth(credentials): Auth,
+) -> XResult<impl axum::response::IntoResponse> {
+    let owner = active_owner(&app, &credentials).await?;
+    let (_, records) = Journal::new(&app, &owner).load().await?;
+    let operations: Vec<Value> = records
+        .iter()
+        .filter(|(_, reservation)| !matches!(reservation.status, Status::Ready { .. }))
+        .map(|(id, reservation)| {
+            json!({"operationId": id, "handle": reservation.handle, "status": status_name(&reservation.status)})
+        })
+        .collect();
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({"operations": operations}))))
 }
 
 async fn list_agents(State(app): AppState, Auth(credentials): Auth) -> XResult<impl axum::response::IntoResponse> {

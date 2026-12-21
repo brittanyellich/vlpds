@@ -140,3 +140,17 @@ test('owner projection resolves moved and deleted blocks before filtering and pr
   assert.throws(()=>ownerPins(vault,['unknown']))
   assert.throws(()=>ownerPins({...vault,records:vault.records.concat(vault.records)},['p']))
 })
+
+test('realistic pinned client display stays ASCII and never incorporates presentation labels', () => {
+  const keys = ['day-2026-12-20', 'abc2345defghi', 'topic_3', 'one', 'two', 'three']
+  const c = card('a', 'project-notes_2026', keys)
+  const jkt = 'aA0_-Zz9'.repeat(5) + 'b-Q'
+  const text = displayPair({ ...c, name: 'Résumé', vaultName: '調査', handle: 'override.example' }, jkt)
+  assert.doesNotMatch(text, /[^\x20-\x7e\n]|override\.example/)
+  assert.equal(text, displayPair(c, jkt))
+  assert.ok(text.includes(c.clientId))
+  assert.ok(text.includes(keys.join(', ')))
+  assert.ok(text.includes('aA0_ -Zz9 '.repeat(5) + 'b-Q'))
+  assert.ok(Buffer.byteLength(text) <= 16384)
+  assert.throws(() => displayPair({ ...c, skey: 'résumé' }, jkt))
+})

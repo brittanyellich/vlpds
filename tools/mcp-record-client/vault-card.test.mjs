@@ -7,12 +7,13 @@ import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { createServer } from 'node:http'
 import { loopback } from './login.mjs'
 import { closeOnce } from './vault-close-once.mjs'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { exchange } from './vault-attended.mjs'
 import { servePair, checkPorts } from './vault-pair.mjs'
 import { pageHash } from './vault-snapshot.mjs'
 import { trial } from './vault-card.mjs'
@@ -108,6 +109,7 @@ async function fixture(t, tool = 'read_page', fault = '', fixed = false, skey = 
       })
     assert.ok(req.headers.has('dpop'))
     if (u.pathname === '/mcp') {
+      state.mcpStarted = true
       if (card.loginOnly) {
         const body = await req.clone().json()
         state.events.push(body.method)
@@ -411,6 +413,35 @@ for (const fault of ['denial', 'shutdown']) test('refresh stops on ' + fault, {t
   if (fault === 'shutdown') assert.equal(f.state.revokes,1)
 })
 
+test('native denial keeps PAR, browser and local and remote MCP closed', async t => {
+  const f = await fixture(t, 'read_page', 'pair')
+  const stop = new AbortController()
+  const card = { ...f.card, mode: 'pair-v2', pages: [f.card.rkey], expires: Math.floor(Date.now() / 1000) + 600,
+    access_token: 'token-canary', privateKey: 'private-key-canary', refresh_token: 'refresh-canary' }
+  const sideEffects = []
+  const local = { start() { sideEffects.push('local MCP') } }
+  let sent
+  const confirm = async display => {
+    const helper = new EventEmitter()
+    helper.stdin = new PassThrough()
+    helper.stdout = new PassThrough()
+    helper.kill = () => {}
+    const pending = exchange(helper, display, stop.signal)
+    sent = JSON.parse(helper.stdin.read().subarray(4))
+    helper.stdout.end('APPROVED')
+    return pending
+  }
+  await assert.rejects(servePair(card, local, () => sideEffects.push('browser'), confirm, stop.signal, [card]))
+  assert.deepEqual(Object.keys(sent), ['nonce', 'display'])
+  assert.doesNotMatch(JSON.stringify(sent), /canary|refresh|privateKey|access_token|auditDirectory|dpop|Bearer/i)
+  for (const field of [card.owner, card.agent, card.clientId, card.rkey, String(card.expires), 'General', 'Other agents'])
+    assert.ok(sent.display.includes(field))
+  assert.match(sent.display, /JKT: (?:[A-Za-z0-9_-]{4} ){10}[A-Za-z0-9_-]{3}\n/)
+  assert.equal(f.state.par, undefined)
+  assert.equal(f.state.reads, 0)
+  assert.equal(f.state.mcpStarted, undefined)
+  assert.deepEqual(sideEffects, [])
+})
 
 for (const fault of ['','wrong reader','broad','extra','revoke','still valid','bad error','challenge','unconfirmed','content','cancel']) {
   test('login only: ' + (fault || 'metadata handshake and immediate closure'), async t => {

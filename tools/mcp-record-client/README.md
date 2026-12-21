@@ -240,7 +240,9 @@ pairs. Existing public profile registrations can remain running.
 Run the reviewed, pinned Node executable with `vault-pair-stdio.mjs` and the
 absolute card path as its only arguments. Use private MCP pipes with a
 controlling Mac terminal. A headless host without a controlling terminal
-cannot approve this flow. Keep terminal recording off. Compare every field
+cannot approve this flow. The separate [attended Mac prototype](attended/README.md)
+is disabled without protected installation pins. There is no automatic fallback.
+Keep terminal recording off. Compare every field
 and all 43 fingerprint characters at the verified owner approval page.
 Approve there with password and TOTP. Typing APPROVED only acknowledges
 the local prompt. It confers no authority. Sign in as the agent in the

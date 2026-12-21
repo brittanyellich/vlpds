@@ -10,7 +10,7 @@ export function loginPlan(input) {
   check(c.loginOnly === true && Array.isArray(c.pages) && c.pages.length === 1 &&
     c.expires <= Math.floor(Date.now()/1000) + 300 &&
     ['expected','rkey','tool','policy','closure'].every(k => !Object.hasOwn(c,k)))
-  return { ...c, tool: 'login-only' }
+  return c
 }
 
 // Check the complete wire body before passing any MCP request to the OAuth transport.
@@ -59,7 +59,7 @@ export async function loginOnly(input, openBrowser, confirmKey, confirmWithdrawa
   try {
     const c = loginPlan(input)
     const live = () => Date.now() < c.expires * 1000
-    audit = await receipt(c)
+    audit = await receipt({ ...c, tool: 'login-only' })
     await audit.record('started')
     let approved, session, tokens, start, sent = false, denied = false, attempted = false
     const wire = transport(c, () => approved)

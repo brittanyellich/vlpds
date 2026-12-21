@@ -418,7 +418,7 @@ for (const fault of ['','wrong reader','broad','extra','revoke','still valid','b
     delete card.tool
     Object.assign(card,{mode:'pair-v2',loginOnly:true,pages:['unused-login-check'],expires:Math.floor(Date.now()/1000)+300})
     Object.assign(state,{events:[],oldAccess:0,refreshes:0})
-    const run = () => loginOnly(card,f.open,f.confirm,async () => {
+    const run = () => loginOnly(loginPlan(card),f.open,f.confirm,async () => {
       assert.equal(state.revokes,0)
       if (fault === 'unconfirmed') return false
       state.events.push('withdraw')

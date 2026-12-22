@@ -337,8 +337,8 @@ code,
   white-space: nowrap;
 }
 /* On the user pages, buttons take the sign-in page's size; .btn.sm below
-   still shrinks them. The operator console keeps its own. */
-.btn:not(.cx *, .docs *) {
+   still shrinks them. The operator console and its login keep their own. */
+.btn:not(.cx *, .docs *, .operator *) {
   padding: 9px 16px;
   font-size: 15px;
 }
@@ -430,9 +430,10 @@ input[type='search'],
 input[type='number'],
 input[type='datetime-local'],
 /* Inputs written without a type are text inputs too. Outside the operator
-   console (.cx) and the docs (.docs), which keep their own look; :where() keeps both at element
+   console and its login (.cx, .operator) and the docs (.docs), which keep
+   their own look; :where() keeps both at element
    weight, so a class still wins. */
-input:where(:not([type]), [type='url'], [type='tel']):where(:not(.cx *, .docs *)),
+input:where(:not([type]), [type='url'], [type='tel']):where(:not(.cx *, .docs *, .operator *)),
 select,
 textarea {
   width: 100%;
@@ -459,23 +460,23 @@ textarea:focus-visible {
   border-color: transparent;
 }
 /* On the user pages, text fields take the sign-in page's size and focus ring.
-   The operator console (.cx) keeps its own. */
-:is(input[type='text'], input[type='password'], input[type='email'], input[type='search'], input[type='number'], input[type='datetime-local'], input[type='url'], input[type='tel'], input:not([type]), select, textarea):not(.cx *, .docs *) {
+   The operator console and its login (.cx, .operator) keep their own. */
+:is(input[type='text'], input[type='password'], input[type='email'], input[type='search'], input[type='number'], input[type='datetime-local'], input[type='url'], input[type='tel'], input:not([type]), select, textarea):not(.cx *, .docs *, .operator *) {
   padding: 10px 12px;
 }
-:is(input, select, textarea):focus-visible:not(.cx *, .docs *) {
+:is(input, select, textarea):focus-visible:not(.cx *, .docs *, .operator *) {
   outline-offset: 2px;
   border-color: var(--rule);
 }
 /* Disabled and read-only text fields read as such (not in the operator
    console, which keeps its own look). */
-:is(input, textarea):where(:not([type]), [type='text'], [type='password'], [type='email'], [type='search'], [type='number'], [type='url'], [type='tel'], [type='datetime-local']):is(:disabled, [readonly]):where(:not(.cx *, .docs *)),
-textarea:is(:disabled, [readonly]):where(:not(.cx *, .docs *)),
-select:disabled:where(:not(.cx *, .docs *)) {
+:is(input, textarea):where(:not([type]), [type='text'], [type='password'], [type='email'], [type='search'], [type='number'], [type='url'], [type='tel'], [type='datetime-local']):is(:disabled, [readonly]):where(:not(.cx *, .docs *, .operator *)),
+textarea:is(:disabled, [readonly]):where(:not(.cx *, .docs *, .operator *)),
+select:disabled:where(:not(.cx *, .docs *, .operator *)) {
   background: var(--sunk);
   color: var(--ink2);
 }
-:is(input, select, textarea):disabled:where(:not(.cx *, .docs *)) {
+:is(input, select, textarea):disabled:where(:not(.cx *, .docs *, .operator *)) {
   cursor: not-allowed;
 }
 input.code {
@@ -648,14 +649,14 @@ input.code {
 }
 /* On the user pages, panels take the sign-in card's surface and spacing. The
    operator console and the docs keep theirs. */
-.panel:not(.cx *, .docs *) {
+.panel:not(.cx *, .docs *, .operator *) {
   border-radius: 8px;
   box-shadow: 0 1px 0 var(--rule);
 }
-.panel:not(.cx *, .docs *) > header {
+.panel:not(.cx *, .docs *, .operator *) > header {
   padding: 20px 22px 0;
 }
-.panel:not(.cx *, .docs *) > .body {
+.panel:not(.cx *, .docs *, .operator *) > .body {
   padding: 16px 22px 22px;
 }
 .panel > .body.flush {

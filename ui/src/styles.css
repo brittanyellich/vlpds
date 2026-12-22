@@ -259,6 +259,14 @@ code,
   background: linear-gradient(var(--accent) 0 2px, transparent 2px 3px, var(--brand2, var(--amber)) 3px 4px);
   opacity: 0.9;
 }
+/* In the signed-in account shell (the bar followed by .app), the strata take the
+   sign-in card's proportions, so signed-in pages read as the same family. The
+   bar on sign-in, recovery and other pages keeps the line above. */
+.strata:has(+ .app) {
+  height: 5px;
+  background: linear-gradient(var(--accent) 0 2px, transparent 2px 3px, var(--brand2, var(--amber)) 3px 4px, transparent 4px);
+  opacity: 1;
+}
 
 .seg {
   display: inline-flex;
@@ -327,6 +335,12 @@ code,
   cursor: pointer;
   text-decoration: none;
   white-space: nowrap;
+}
+/* On the user pages, buttons take the sign-in page's size; .btn.sm below
+   still shrinks them. The operator console keeps its own. */
+.btn:not(.cx *, .docs *) {
+  padding: 9px 16px;
+  font-size: 15px;
 }
 .btn:hover:not(:disabled) {
   border-color: var(--ink3);
@@ -415,6 +429,10 @@ input[type='email'],
 input[type='search'],
 input[type='number'],
 input[type='datetime-local'],
+/* Inputs written without a type are text inputs too. Outside the operator
+   console (.cx) and the docs (.docs), which keep their own look; :where() keeps both at element
+   weight, so a class still wins. */
+input:where(:not([type]), [type='url'], [type='tel']):where(:not(.cx *, .docs *)),
 select,
 textarea {
   width: 100%;
@@ -439,6 +457,26 @@ textarea:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 0;
   border-color: transparent;
+}
+/* On the user pages, text fields take the sign-in page's size and focus ring.
+   The operator console (.cx) keeps its own. */
+:is(input[type='text'], input[type='password'], input[type='email'], input[type='search'], input[type='number'], input[type='datetime-local'], input[type='url'], input[type='tel'], input:not([type]), select, textarea):not(.cx *, .docs *) {
+  padding: 10px 12px;
+}
+:is(input, select, textarea):focus-visible:not(.cx *, .docs *) {
+  outline-offset: 2px;
+  border-color: var(--rule);
+}
+/* Disabled and read-only text fields read as such (not in the operator
+   console, which keeps its own look). */
+:is(input, textarea):where(:not([type]), [type='text'], [type='password'], [type='email'], [type='search'], [type='number'], [type='url'], [type='tel'], [type='datetime-local']):is(:disabled, [readonly]):where(:not(.cx *, .docs *)),
+textarea:is(:disabled, [readonly]):where(:not(.cx *, .docs *)),
+select:disabled:where(:not(.cx *, .docs *)) {
+  background: var(--sunk);
+  color: var(--ink2);
+}
+:is(input, select, textarea):disabled:where(:not(.cx *, .docs *)) {
+  cursor: not-allowed;
 }
 input.code {
   font-family: var(--mono);
@@ -607,6 +645,18 @@ input.code {
 }
 .panel > .body {
   padding: 14px 18px 18px;
+}
+/* On the user pages, panels take the sign-in card's surface and spacing. The
+   operator console and the docs keep theirs. */
+.panel:not(.cx *, .docs *) {
+  border-radius: 8px;
+  box-shadow: 0 1px 0 var(--rule);
+}
+.panel:not(.cx *, .docs *) > header {
+  padding: 20px 22px 0;
+}
+.panel:not(.cx *, .docs *) > .body {
+  padding: 16px 22px 22px;
 }
 .panel > .body.flush {
   padding: 10px 0 4px;

@@ -220,8 +220,11 @@ test('the pre-write recheck bypasses the identity cache and fails closed', async
   const p2 = fakePds()
   p2.refreshFailing.add(REMOTE)
   assert.equal((await lookUp(p2.call, ME, REMOTE)).declares, true)
-  await assert.rejects(endorse(p2.call, ME, REMOTE, REMOTE), /Could not resolve/)
+  await assert.rejects(endorse(p2.call, ME, REMOTE, REMOTE), /Could not resolve.*Nothing was written/)
   // Refresh answers for a different identity.
+  p2.refreshFailing.delete(REMOTE)
+  p2.lying[REMOTE] = { did: OTHER, handle: 'other.test', didDoc: p2.docs[OTHER] }
+  await assert.rejects(endorse(p2.call, ME, REMOTE, REMOTE), /did not match.*Nothing was written/)
   p2.refreshFailing.delete(REMOTE)
   p2.lying[REMOTE] = { did: REMOTE, handle: 'bot.elsewhere.example', didDoc: { ...p2.docs[REMOTE], id: OTHER } }
   await assert.rejects(endorse(p2.call, ME, REMOTE, REMOTE), /did not match/)
@@ -233,6 +236,21 @@ test('the pre-write recheck bypasses the identity cache and fails closed', async
   const writes = p2.log.filter(m => m !== 'com.atproto.identity.resolveHandle')
   assert.deepEqual(writes, ['com.atproto.identity.refreshIdentity', 'com.atproto.repo.createRecord'])
   assert.ok(!p2.refreshed.includes(ME))
+})
+
+test('looking up and listing never refresh; each endorse refreshes exactly once', async () => {
+  const pds = fakePds()
+  await lookUp(pds.call, ME, REMOTE)
+  await lookUp(pds.call, ME, '@agent.test')
+  assert.deepEqual(pds.refreshed, [])
+  await endorse(pds.call, ME, REMOTE, REMOTE)
+  assert.deepEqual(pds.refreshed, [REMOTE])
+  await endorse(pds.call, ME, AGENT, AGENT)
+  assert.deepEqual(pds.refreshed, [REMOTE, AGENT])
+  pds.records.set(OTHER, { $type: 'link.ident.endorsement', agent: OTHER })
+  pds.records.set('bad', { nope: true })
+  await listEndorsements(pds.call, ME)
+  assert.deepEqual(pds.refreshed, [REMOTE, AGENT])
 })
 
 test('a remote agent whose declaration is missing or changed cannot be endorsed and lists as stale', async () => {

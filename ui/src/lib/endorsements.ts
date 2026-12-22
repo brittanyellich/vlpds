@@ -120,7 +120,12 @@ export async function lookUp(call: Call, principal: string, input: string, refre
 export async function endorse(call: Call, principal: string, agent: string, confirmedDid: string) {
   if (confirmedDid !== agent) throw new Error('Confirm the agent DID before endorsing')
   const body = endorsementWrite(principal, agent)
-  const again = await lookUp(call, principal, agent, true)
+  let again: Lookup
+  try {
+    again = await lookUp(call, principal, agent, true)
+  } catch (e) {
+    throw new Error(`Could not recheck the agent’s identity (${e instanceof Error ? e.message : String(e)}). Nothing was written.`)
+  }
   if (!again.declares) throw new Error('This agent no longer declares you as its principal. Nothing was written.')
   return call<{ uri: string; cid: string }>('com.atproto.repo.createRecord', { body })
 }

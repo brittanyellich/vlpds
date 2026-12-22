@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import {
   declaration, endorse, endorsementWrite, listEndorsements, lookUp, parseTarget, removeEndorsement, type Call,
 } from '../src/lib/endorsements.ts'
-import { CandidateList, EndorsementList } from '../src/pages/account/EndorsementList.ts'
+import { CandidateList, EndorsementList, UNCONFIRMED_HANDLE } from '../src/pages/account/EndorsementList.ts'
 
 const ME = 'did:plc:testprincipalaaaaaaaaaaa'
 const AGENT = 'did:plc:testagentbbbbbbbbbbbbbbb'
@@ -26,6 +26,9 @@ function fakePds() {
   const records = new Map<string, unknown>()
   const failing = new Set<string>()
   const lying: Record<string, unknown> = {}
+  const cached: Record<string, any> = {}
+  const refreshFailing = new Set<string>()
+  const refreshed: string[] = []
   const log: string[] = []
   const flight = { now: 0, max: 0 }
   const call = (async (method: string, { params, body }: { params?: Record<string, string>; body?: any }) => {
@@ -37,13 +40,22 @@ function fakePds() {
       case 'com.atproto.identity.resolveHandle':
         if (!handles[params!.handle]) throw new Error('Unable to resolve handle')
         return { did: handles[params!.handle] }
-      case 'com.atproto.identity.resolveIdentity': {
+      case 'com.atproto.identity.resolveIdentity':
+      case 'com.atproto.identity.refreshIdentity': {
         // Like vlpds identity_info: any DID, local or remote; "handle.invalid" unless the
-        // document's first at:// handle resolves back to the DID.
-        const did = params!.identifier
-        if (failing.has(did)) throw new Error('Could not resolve DID')
+        // document's first at:// handle resolves back to the DID. resolveIdentity may
+        // answer from the cache; refreshIdentity (a POST) re-resolves and replaces it.
+        const refresh = method === 'com.atproto.identity.refreshIdentity'
+        if (refresh) {
+          assert.equal(params, undefined)
+          assert.deepEqual(Object.keys(body), ['identifier'])
+          refreshed.push(body.identifier)
+        }
+        const did = refresh ? body.identifier : params!.identifier
+        if (failing.has(did) || (refresh && refreshFailing.has(did))) throw new Error('Could not resolve DID')
         if (lying[did]) return lying[did]
-        const doc = docs[did]
+        if (refresh) delete cached[did]
+        const doc = cached[did] ?? docs[did]
         if (!doc) throw new Error('DID not found')
         const claimed = (doc.alsoKnownAs ?? []).find((a: string) => a.startsWith('at://'))?.slice(5)
         return { did, handle: claimed && handles[claimed] === did ? claimed : 'handle.invalid', didDoc: doc }
@@ -66,7 +78,7 @@ function fakePds() {
     }
     throw new Error(`unexpected ${method}`)
   }) as Call
-  return { call, docs, handles, records, log, flight, failing, lying }
+  return { call, docs, handles, records, log, flight, failing, lying, cached, refreshFailing, refreshed }
 }
 
 test('parseTarget accepts a handle or a did:plc and nothing else', () => {
@@ -162,9 +174,65 @@ test('agents on another PDS are looked up, endorsed and listed like local ones',
   assert.deepEqual(entries.map(e => [e.rkey, e.handle, e.status]), [
     [REMOTE, 'bot.elsewhere.example', 'paired'], [AGENT, 'agent.test', 'paired'],
   ])
-  // Only existing read endpoints: never resolveDid (local-only) or refreshIdentity (has side effects).
+  // resolveDid only answers for local accounts; refreshIdentity is only used for the
+  // pre-write recheck of the confirmed agent DID, never the principal's own.
   assert.ok(!pds.log.includes('com.atproto.identity.resolveDid'))
-  assert.ok(!pds.log.includes('com.atproto.identity.refreshIdentity'))
+  assert.deepEqual(pds.refreshed, [REMOTE, AGENT])
+})
+
+test('a remote agent that declares you can be endorsed from the candidate row', async () => {
+  const pds = fakePds()
+  const found = await lookUp(pds.call, ME, REMOTE)
+  const html = renderToStaticMarkup(createElement(CandidateList, { candidates: [found], onEndorse: () => {} }))
+  assert.match(html, /@bot\.elsewhere\.example/)
+  assert.match(html, /<button[^>]*>Endorse…<\/button>/)
+  assert.ok(!/disabled/.test(html))
+  const res = await endorse(pds.call, ME, REMOTE, REMOTE)
+  assert.equal(res.uri, `at://${ME}/link.ident.endorsement/${REMOTE}`)
+  assert.deepEqual(pds.records.get(REMOTE), { $type: 'link.ident.endorsement', agent: REMOTE })
+})
+
+test('a remote agent whose handle does not match is shown without one, as not confirmed', async () => {
+  const pds = fakePds()
+  // The document names a handle that points somewhere else.
+  pds.handles['bot.elsewhere.example'] = OTHER
+  const byDid = await lookUp(pds.call, ME, REMOTE)
+  assert.deepEqual(byDid, { did: REMOTE, handle: undefined, declares: true })
+  const html = renderToStaticMarkup(createElement(CandidateList, { candidates: [byDid], onEndorse: () => {} }))
+  assert.ok(!html.includes('@'))
+  assert.ok(html.includes(REMOTE))
+  // A literal handle.invalid answer is never shown either.
+  pds.lying[REMOTE] = { did: REMOTE, handle: 'handle.invalid', didDoc: { id: REMOTE, alsoKnownAs: ['at://handle.invalid', declaration(ME)] } }
+  assert.equal((await lookUp(pds.call, ME, REMOTE)).handle, undefined)
+  assert.equal(UNCONFIRMED_HANDLE, 'Not confirmed by the agent’s DID document')
+})
+
+test('the pre-write recheck bypasses the identity cache and fails closed', async () => {
+  const pds = fakePds()
+  // The cache still has the declaration; the agent has since withdrawn it.
+  pds.cached[REMOTE] = { id: REMOTE, alsoKnownAs: ['at://bot.elsewhere.example', declaration(ME)] }
+  pds.docs[REMOTE].alsoKnownAs = ['at://bot.elsewhere.example']
+  assert.equal((await lookUp(pds.call, ME, REMOTE)).declares, true)
+  await assert.rejects(endorse(pds.call, ME, REMOTE, REMOTE), /no longer declares/)
+  assert.ok(!pds.log.includes('com.atproto.repo.createRecord'))
+
+  // Refresh unavailable: no fallback to the cached answer.
+  const p2 = fakePds()
+  p2.refreshFailing.add(REMOTE)
+  assert.equal((await lookUp(p2.call, ME, REMOTE)).declares, true)
+  await assert.rejects(endorse(p2.call, ME, REMOTE, REMOTE), /Could not resolve/)
+  // Refresh answers for a different identity.
+  p2.refreshFailing.delete(REMOTE)
+  p2.lying[REMOTE] = { did: REMOTE, handle: 'bot.elsewhere.example', didDoc: { ...p2.docs[REMOTE], id: OTHER } }
+  await assert.rejects(endorse(p2.call, ME, REMOTE, REMOTE), /did not match/)
+  assert.ok(!p2.log.includes('com.atproto.repo.createRecord'))
+  // The refresh comes after confirmation and right before the write, for the agent only.
+  delete p2.lying[REMOTE]
+  p2.log.length = 0
+  await endorse(p2.call, ME, REMOTE, REMOTE)
+  const writes = p2.log.filter(m => m !== 'com.atproto.identity.resolveHandle')
+  assert.deepEqual(writes, ['com.atproto.identity.refreshIdentity', 'com.atproto.repo.createRecord'])
+  assert.ok(!p2.refreshed.includes(ME))
 })
 
 test('a remote agent whose declaration is missing or changed cannot be endorsed and lists as stale', async () => {

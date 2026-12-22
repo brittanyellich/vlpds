@@ -16,6 +16,8 @@ export function statusText(status: EntryStatus): { kind: 'ok' | 'warn' | 'bad' |
   }
 }
 
+export const UNCONFIRMED_HANDLE = 'Not confirmed by the agent’s DID document'
+
 export type Candidate = { did: string; handle?: string; declares: boolean }
 
 function who(did: string, handle?: string) {

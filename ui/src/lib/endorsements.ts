@@ -57,14 +57,19 @@ function aliases(doc: any): string[] {
 type Identity = { doc: any; handle?: string }
 
 /**
- * The agent's DID document as this PDS currently resolves it, for agents on
- * any PDS. resolveDid only answers for accounts hosted here. The PDS may serve
- * a cached document.
+ * The agent's DID document as this PDS resolves it, for agents on any PDS
+ * (resolveDid only answers for accounts hosted here). resolveIdentity may
+ * answer from the PDS's cache; `refresh` uses refreshIdentity instead, which
+ * re-resolves without the cache. Called with the principal's session for
+ * another account's DID, refreshIdentity announces nothing.
  */
-async function resolveDoc(call: Call, did: string): Promise<Identity> {
-  const res = await call<{ did?: unknown; handle?: unknown; didDoc?: any }>('com.atproto.identity.resolveIdentity', { params: { identifier: did } })
+async function resolveDoc(call: Call, did: string, refresh = false): Promise<Identity> {
+  const res = refresh
+    ? await call<{ did?: unknown; handle?: unknown; didDoc?: any }>('com.atproto.identity.refreshIdentity', { body: { identifier: did } })
+    : await call<{ did?: unknown; handle?: unknown; didDoc?: any }>('com.atproto.identity.resolveIdentity', { params: { identifier: did } })
   if (res?.did !== did || res.didDoc?.id !== did) throw new Error('The agent’s identity did not match its DID')
-  return { doc: res.didDoc, handle: typeof res.handle === 'string' ? res.handle.toLowerCase() : undefined }
+  const handle = typeof res.handle === 'string' ? res.handle.toLowerCase() : undefined
+  return { doc: res.didDoc, handle: handle === 'handle.invalid' ? undefined : handle }
 }
 
 /**
@@ -82,8 +87,11 @@ async function verifiedHandle(call: Call, did: string, identity: Identity): Prom
   }
 }
 
-/** Resolve the agent again and check whether its DID document declares `principal`. */
-export async function lookUp(call: Call, principal: string, input: string): Promise<Lookup> {
+/**
+ * Resolve the agent and check whether its DID document declares `principal`.
+ * `refresh` bypasses the PDS's identity cache.
+ */
+export async function lookUp(call: Call, principal: string, input: string, refresh = false): Promise<Lookup> {
   const target = parseTarget(input)
   if ('error' in target) throw new Error(target.error)
   let did: string
@@ -94,7 +102,7 @@ export async function lookUp(call: Call, principal: string, input: string): Prom
     did = resolved.did
   }
   if (did === principal) throw new Error('That is your own account. Enter your agent’s handle or DID.')
-  const identity = await resolveDoc(call, did)
+  const identity = await resolveDoc(call, did, refresh)
   const handle = await verifiedHandle(call, did, identity)
   return {
     did,
@@ -105,13 +113,14 @@ export async function lookUp(call: Call, principal: string, input: string): Prom
 
 /**
  * Write one endorsement after the person confirmed this exact DID. The
- * declaration is rechecked just before the write, and createRecord refuses an
- * existing rkey, so a stale form never overwrites anything.
+ * declaration is rechecked just before the write without the PDS's identity
+ * cache; if that check fails for any reason nothing is written. createRecord
+ * refuses an existing rkey, so a stale form never overwrites anything.
  */
 export async function endorse(call: Call, principal: string, agent: string, confirmedDid: string) {
   if (confirmedDid !== agent) throw new Error('Confirm the agent DID before endorsing')
   const body = endorsementWrite(principal, agent)
-  const again = await lookUp(call, principal, agent)
+  const again = await lookUp(call, principal, agent, true)
   if (!again.declares) throw new Error('This agent no longer declares you as its principal. Nothing was written.')
   return call<{ uri: string; cid: string }>('com.atproto.repo.createRecord', { body })
 }

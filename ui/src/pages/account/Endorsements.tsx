@@ -3,7 +3,7 @@ import { ErrorNotice, Field, Loading, Notice, Panel, Spinner } from '../../compo
 import { useAction, useLoad } from '../../lib/hooks'
 import { call, getSession, type CallOpts } from '../../lib/xrpc'
 import { endorse, listEndorsements, lookUp, removeEndorsement, type Call, type Lookup } from '../../lib/endorsements'
-import { CandidateList, EndorsementList } from './EndorsementList'
+import { CandidateList, EndorsementList, UNCONFIRMED_HANDLE } from './EndorsementList'
 
 function principalCall(principal: string): Call {
   return <T,>(method: string, options: CallOpts) => {
@@ -70,7 +70,7 @@ export function Endorsements({ principal }: { principal: string }) {
             <dt>DID</dt>
             <dd className="mono break">{confirming.did}</dd>
             <dt>Handle</dt>
-            <dd>{confirming.handle ? `@${confirming.handle}` : <span className="muted">Not confirmed by the agent’s DID document</span>}</dd>
+            <dd>{confirming.handle ? `@${confirming.handle}` : <span className="muted">{UNCONFIRMED_HANDLE}</span>}</dd>
           </dl>
           <label className="row">
             <input type="checkbox" checked={checked} disabled={!confirming.declares} onChange={e => setChecked(e.target.checked)} />

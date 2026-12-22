@@ -24,9 +24,9 @@ function who(did: string, handle?: string) {
 
 export function EndorsementList({ entries, onRemove, busy }: { entries: Entry[]; onRemove: (rkey: string) => void; busy?: boolean }) {
   if (!entries.length) return h('p', { className: 'muted' }, 'You have not endorsed any agents.')
-  return h('ul', { className: 'endorsements' }, entries.map((entry, i) => {
+  return h('ul', { className: 'endorsements' }, entries.map(entry => {
     const s = statusText(entry.status)
-    return h('li', { key: `${i}:${entry.rkey}` },
+    return h('li', { key: entry.rkey },
       who(entry.did ?? entry.rkey, entry.handle), ' ',
       h('span', { className: `status ${s.kind}` }, s.text), ' ',
       h('button', { type: 'button', className: 'btn small', disabled: busy, onClick: () => onRemove(entry.rkey) }, 'Remove'))
@@ -36,8 +36,8 @@ export function EndorsementList({ entries, onRemove, busy }: { entries: Entry[];
 /** Looked-up agents that are not endorsed yet. Unverified by definition. */
 export function CandidateList({ candidates, onEndorse, busy }: { candidates: Candidate[]; onEndorse: (did: string) => void; busy?: boolean }) {
   if (!candidates.length) return null
-  return h('ul', { className: 'endorsement-candidates' }, candidates.map((c, i) =>
-    h('li', { key: `${i}:${c.did}` },
+  return h('ul', { className: 'endorsement-candidates' }, candidates.map(c =>
+    h('li', { key: c.did },
       who(c.did, c.handle), ' ',
       c.declares
         ? [h('span', { key: 'l', className: 'status warn' }, 'Claims to be your agent'), ' ',

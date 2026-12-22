@@ -36,8 +36,12 @@ async fn the_space_meta_archive_round_trips() {
     put_member(&alice, &space, &dan, true, false).await.ok();
     write(&bob, &space, W::new().text("from bob")).await.ok();
     write(&alice, &space, W::new().text("from alice")).await.ok();
-    let writers = net.writer_dids(&alice, &space).await;
-    assert_eq!(writers.len(), 2);
+    // both writes reach the writer set asynchronously
+    let writers = retry("both writers in the writer set", || async {
+        let w = net.writer_dids(&alice, &space).await;
+        (w.len() == 2).then_some(w)
+    })
+    .await;
     let archive = export(&alice, &space).await;
     let read = meta::read(&archive).unwrap();
     assert_eq!(read.space, space);

@@ -620,9 +620,10 @@ impl App {
         kem_did_key: Option<&str>,
         handle: &str,
         recovery_key: Option<&str>,
+        alias: Option<&str>,
     ) -> Result<(String, serde_json::Value), XrpcError> {
         for _ in 0..10_000 {
-            let (did, op) = plc.genesis(signing_did_key, kem_did_key, handle, &self.public_url, recovery_key)?;
+            let (did, op) = plc.genesis(signing_did_key, kem_did_key, handle, &self.public_url, recovery_key, alias)?;
             if self.cluster.is_none() || self.partitions.for_key(&did).is_some() {
                 return Ok((did, op));
             }

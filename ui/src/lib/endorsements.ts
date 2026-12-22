@@ -184,3 +184,66 @@ export async function listEndorsements(call: Call, principal: string, maxPages =
   })
   return { entries, more: !!cursor }
 }
+
+// Linking a newly created agent, whose genesis operation may already declare
+// the owner: read what the network shows, then endorse the DID the person confirmed.
+
+/**
+ * `unconfirmed` never means "not declared": while the directory is unreachable
+ * the PDS answers with its own document, which can't show a declaration.
+ */
+export type LinkState =
+  | { step: 'linked' }
+  | { step: 'endorsed' }
+  | { step: 'invalidRecord' }
+  | { step: 'confirm'; handle?: string }
+  | { step: 'unconfirmed' }
+
+type Endorsement = 'present' | 'invalid' | 'absent'
+
+async function readEndorsement(call: Call, owner: string, agent: string): Promise<Endorsement> {
+  try {
+    const { value } = await call<{ value?: Record<string, unknown> }>('com.atproto.repo.getRecord', {
+      params: { repo: owner, collection: COLLECTION, rkey: agent },
+    })
+    const expected = endorsementRecord(agent)
+    return value && Object.keys(value).length === 2 && value.$type === expected.$type && value.agent === expected.agent ? 'present' : 'invalid'
+  } catch (cause) {
+    if ((cause as { error?: unknown })?.error === 'RecordNotFound') return 'absent'
+    throw cause
+  }
+}
+
+/** Only the server's own two-way check (listAgents) counts as linked. */
+export async function checkLink(call: Call, owner: string, agent: string): Promise<LinkState> {
+  try {
+    const { agents } = await call<{ agents?: { did?: unknown }[] }>('vlpds.agent.listAgents', {})
+    if (agents?.some(a => a.did === agent)) return { step: 'linked' }
+  } catch {
+    // The steps below still say how far linking got.
+  }
+  try {
+    const endorsement = await readEndorsement(call, owner, agent)
+    if (endorsement !== 'absent') return { step: endorsement === 'present' ? 'endorsed' : 'invalidRecord' }
+    const found = await lookUp(call, owner, agent, true)
+    return found.declares ? { step: 'confirm', handle: found.handle } : { step: 'unconfirmed' }
+  } catch {
+    return { step: 'unconfirmed' }
+  }
+}
+
+/**
+ * Endorse the DID the person confirmed, then read back the result. A lost
+ * response can still have written the record, so the read decides, and `failed`
+ * is set only when it finds no endorsement.
+ */
+export async function confirmLink(call: Call, owner: string, agent: string, confirmedDid: string): Promise<{ state: LinkState; failed: boolean }> {
+  let failed = false
+  try {
+    await endorse(call, owner, agent, confirmedDid)
+  } catch {
+    failed = true
+  }
+  const state = await checkLink(call, owner, agent)
+  return { state, failed: failed && (state.step === 'confirm' || state.step === 'unconfirmed') }
+}

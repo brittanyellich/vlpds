@@ -963,7 +963,8 @@ impl Plc {
     }
 
     /// Reference `formatDidAndPlcOp`, including its rotation key order, and
-    /// its `createPlcOp`: the `#atproto_kem` key beside `atproto`.
+    /// its `createPlcOp`: the `#atproto_kem` key beside `atproto`. `alias` is
+    /// listed after the handle.
     pub fn genesis(
         &self,
         signing_did_key: &str,
@@ -971,6 +972,7 @@ impl Plc {
         handle: &str,
         pds: &str,
         user_recovery_key: Option<&str>,
+        alias: Option<&str>,
     ) -> Result<(String, J), PlcError> {
         let rotation_keys: Vec<String> = user_recovery_key
             .map(str::to_string)
@@ -981,6 +983,9 @@ impl Plc {
         let mut unsigned = format_atproto_op(signing_did_key, handle, pds, &rotation_keys, None);
         if let Some(k) = kem_did_key {
             unsigned["verificationMethods"][KEM_METHOD] = J::String(k.to_string());
+        }
+        if let Some(alias) = alias {
+            unsigned["alsoKnownAs"].as_array_mut().expect("an array").push(J::String(alias.to_string()));
         }
         let op = sign(unsigned, &self.key)?;
         Ok((did_for_genesis(&op)?, op))
@@ -1331,7 +1336,7 @@ mod tests {
         let plc = Plc::new("http://127.0.0.1:1", rot.clone(), Some(recovery.clone()));
         let user = Keypair::generate().did_key();
         let signing = Keypair::generate().did_key();
-        let (did, op) = plc.genesis(&signing, None, "alice.test", "https://pds.example", Some(&user)).unwrap();
+        let (did, op) = plc.genesis(&signing, None, "alice.test", "https://pds.example", Some(&user), None).unwrap();
         assert!(valid_plc_did(&did), "{did}");
         // reference ordering: user recovery key, server recovery key, server rotation key
         assert_eq!(rotation_keys(&op), vec![user.clone(), recovery.clone(), rot.did_key()]);
@@ -1357,7 +1362,7 @@ mod tests {
         let mut log = PlcLog::new(&did);
         log.apply(op.clone(), 1).unwrap();
         // a hedged signature: signing again gives another op and DID
-        let (did2, _) = plc.genesis(&signing, None, "alice.test", "https://pds.example", Some(&user)).unwrap();
+        let (did2, _) = plc.genesis(&signing, None, "alice.test", "https://pds.example", Some(&user), None).unwrap();
         assert_ne!(did, did2);
         // update: prev is the CID of the last op
         let upd = plc

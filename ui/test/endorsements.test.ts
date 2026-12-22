@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
-  declaration, endorse, endorsementWrite, listEndorsements, lookUp, parseTarget, removeEndorsement, type Call,
+  checkLink, confirmLink, declaration, endorse, endorsementWrite, listEndorsements, lookUp, parseTarget, removeEndorsement, type Call,
 } from '../src/lib/endorsements.ts'
 import { CandidateList, EndorsementList, UNCONFIRMED_HANDLE } from '../src/pages/account/EndorsementList.ts'
 
@@ -31,6 +31,7 @@ function fakePds() {
   const refreshed: string[] = []
   const log: string[] = []
   const flight = { now: 0, max: 0 }
+  const net = { down: false, listDown: false, readDown: false, refuseWrites: false, loseWrites: false }
   const call = (async (method: string, { params, body }: { params?: Record<string, string>; body?: any }) => {
     log.push(method)
     flight.max = Math.max(flight.max, ++flight.now)
@@ -55,15 +56,26 @@ function fakePds() {
         if (failing.has(did) || (refresh && refreshFailing.has(did))) throw new Error('Could not resolve DID')
         if (lying[did]) return lying[did]
         if (refresh) delete cached[did]
-        const doc = cached[did] ?? docs[did]
+        // An unreachable directory: vlpds answers with its own document, which has no declaration.
+        const doc = net.down ? { id: did, alsoKnownAs: docs[did].alsoKnownAs.slice(0, 1) } : cached[did] ?? docs[did]
         if (!doc) throw new Error('DID not found')
         const claimed = (doc.alsoKnownAs ?? []).find((a: string) => a.startsWith('at://'))?.slice(5)
         return { did, handle: claimed && handles[claimed] === did ? claimed : 'handle.invalid', didDoc: doc }
       }
+      case 'vlpds.agent.listAgents':
+        if (net.listDown) throw new Error('unavailable')
+        // Two-way, like the server: a declaration it can read and an exact record.
+        return { agents: net.down ? [] : [...records.keys()].filter(did => docs[did]?.alsoKnownAs.includes(declaration(ME))).map(did => ({ did })) }
+      case 'com.atproto.repo.getRecord':
+        if (net.readDown) throw new Error('unavailable')
+        if (!records.has(params!.rkey)) throw Object.assign(new Error('Could not locate record'), { error: 'RecordNotFound' })
+        return { value: records.get(params!.rkey) }
       case 'com.atproto.repo.createRecord':
         assert.equal(body.repo, ME)
+        if (net.refuseWrites) throw new Error('refused')
         if (records.has(body.rkey)) throw new Error('Record already exists')
         records.set(body.rkey, body.record)
+        if (net.loseWrites) throw new Error('connection reset')
         return { uri: `at://${ME}/${body.collection}/${body.rkey}`, cid: 'bafy' }
       case 'com.atproto.repo.deleteRecord':
         assert.equal(body.repo, ME)
@@ -78,7 +90,7 @@ function fakePds() {
     }
     throw new Error(`unexpected ${method}`)
   }) as Call
-  return { call, docs, handles, records, log, flight, failing, lying, cached, refreshFailing, refreshed }
+  return { call, docs, handles, records, log, flight, failing, lying, cached, refreshFailing, refreshed, net }
 }
 
 test('parseTarget accepts a handle or a did:plc and nothing else', () => {
@@ -324,4 +336,56 @@ test('every row has its own action, unverified agents are labelled as claims, an
   assert.match(candidates, /Does not declare you/)
   assert.doesNotMatch(list + candidates, />(Endorse|Remove) (all|every)/i)
   assert.match(renderToStaticMarkup(createElement(EndorsementList, { entries: [], onRemove: () => {} })), /not endorsed any agents/)
+})
+
+const writes = (pds: ReturnType<typeof fakePds>) => pds.log.filter(m => m === 'com.atproto.repo.createRecord').length
+
+test('a declared agent is linked only after the exact DID is confirmed', async () => {
+  const pds = fakePds()
+  pds.cached[AGENT] = { id: AGENT, alsoKnownAs: ['at://agent.test'] }
+  assert.deepEqual(await checkLink(pds.call, ME, AGENT), { step: 'confirm', handle: 'agent.test' })
+  assert.deepEqual(pds.refreshed, [AGENT])
+  assert.equal((await confirmLink(pds.call, ME, AGENT, OTHER)).failed, true)
+  assert.equal(writes(pds), 0)
+  assert.deepEqual(await confirmLink(pds.call, ME, AGENT, AGENT), { state: { step: 'linked' }, failed: false })
+  assert.equal(writes(pds), 1)
+})
+
+test('an unreachable or lagging directory is unconfirmed and writes nothing', async () => {
+  const pds = fakePds()
+  pds.net.down = true
+  assert.deepEqual(await checkLink(pds.call, ME, AGENT), { step: 'unconfirmed' })
+  // It went down between the check and the confirmation.
+  assert.deepEqual(await confirmLink(pds.call, ME, AGENT, AGENT), { state: { step: 'unconfirmed' }, failed: true })
+  assert.equal(writes(pds), 0)
+  pds.net.down = false
+  pds.refreshFailing.add(AGENT)
+  assert.deepEqual(await checkLink(pds.call, ME, AGENT), { step: 'unconfirmed' })
+  pds.refreshFailing.delete(AGENT)
+  assert.equal((await checkLink(pds.call, ME, AGENT)).step, 'confirm')
+})
+
+test('a lost endorsement response is settled by reading back', async () => {
+  const pds = fakePds()
+  pds.net.loseWrites = true
+  assert.deepEqual(await confirmLink(pds.call, ME, AGENT, AGENT), { state: { step: 'linked' }, failed: false })
+  assert.equal(writes(pds), 1)
+
+  const refused = fakePds()
+  refused.net.refuseWrites = true
+  const result = await confirmLink(refused.call, ME, AGENT, AGENT)
+  assert.equal(result.failed, true)
+  assert.equal(result.state.step, 'confirm')
+})
+
+test('only the server list says linked, and an existing record is never offered again', async () => {
+  const pds = fakePds()
+  pds.records.set(AGENT, { $type: 'link.ident.endorsement', agent: AGENT })
+  pds.net.listDown = true
+  assert.deepEqual(await checkLink(pds.call, ME, AGENT), { step: 'endorsed' })
+  pds.records.set(AGENT, { $type: 'link.ident.endorsement', agent: OTHER })
+  assert.deepEqual(await checkLink(pds.call, ME, AGENT), { step: 'invalidRecord' })
+  // An unreadable repository is not an absent endorsement.
+  pds.net.readDown = true
+  assert.deepEqual(await checkLink(pds.call, ME, AGENT), { step: 'unconfirmed' })
 })

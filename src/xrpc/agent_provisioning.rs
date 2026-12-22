@@ -220,6 +220,9 @@ struct ProvisionInput {
     email: String,
     password: String,
     invite_code: Option<String>,
+    /// The owner's own DID, to declare it in the agent's genesis operation.
+    /// Confirms the session's DID and never replaces it.
+    declare_principal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -236,6 +239,21 @@ pub(super) async fn active_owner(app: &App, credentials: &Credentials) -> XResul
         return Err(XrpcError::auth("An active owner account is required"));
     }
     Ok(did.clone())
+}
+
+/// The declaration to publish, built from the session's `owner`. Checked
+/// before reserving, so a refusal holds no quota.
+fn declaration(app: &App, owner: &str, requested: Option<&str>) -> XResult<Option<String>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    if requested != owner {
+        return Err(XrpcError::bad("PrincipalMismatch", "An agent can only declare the signed-in owner"));
+    }
+    if app.plc.is_none() || !vlatproto::plc::valid_plc_did(owner) {
+        return Err(XrpcError::bad("DeclarationUnsupported", "This account cannot be declared at signup"));
+    }
+    Ok(Some(format!("https://ident.link/agent-of/{owner}")))
 }
 
 fn proof(owner: &str, id: &str, attempt: u64, handle: &str) -> String {
@@ -310,6 +328,7 @@ async fn provision(
     Json(input): Json<ProvisionInput>,
 ) -> XResult<Json<Value>> {
     let owner = active_owner(&app, &credentials).await?;
+    let declaration = declaration(&app, &owner, input.declare_principal.as_deref())?;
     let journal = Journal::new(&app, &owner);
     let id = &input.operation_id;
     let handle = server::normalize_handle(&input.handle)?;
@@ -327,7 +346,12 @@ async fn provision(
         ..Default::default()
     };
     let mut potentially_applied = false;
-    match server::create_agent_account(&app, signup, &marker, &mut potentially_applied).await {
+    let agent = server::AgentSignup {
+        provenance: &marker,
+        declaration: declaration.as_deref(),
+        potentially_applied: &mut potentially_applied,
+    };
+    match server::create_agent_account(&app, signup, agent).await {
         Ok(account) => {
             super::cas::pause_point("agent_provisioning_before_settlement", &owner).await;
             let record = journal.settle(id, attempt, SignupOutcome::Created { did: account.did }).await?;

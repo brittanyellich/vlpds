@@ -1513,15 +1513,24 @@ fn signup_refusal(e: &XrpcError) -> &'static str {
     }
 }
 
+/// Provisioning's own signup inputs. Kept out of [`CreateAccountIn`], which
+/// public createAccount deserializes.
+pub(super) struct AgentSignup<'a> {
+    pub provenance: &'a str,
+    /// The agent-of alias for the genesis operation. The caller builds it
+    /// from the owner's session.
+    pub declaration: Option<&'a str>,
+    pub potentially_applied: &'a mut bool,
+}
+
 /// The claimed provisioning reservation satisfies the invite requirement.
 /// Signup records its proof alongside the new account and first repo head.
 pub(super) async fn create_agent_account(
     app: &App,
     input: CreateAccountIn,
-    provenance: &str,
-    potentially_applied: &mut bool,
+    agent: AgentSignup<'_>,
 ) -> XResult<Account> {
-    count_signup(create_account_checked(app, input, None, false, Some((provenance, potentially_applied))).await)
+    count_signup(create_account_checked(app, input, None, false, Some(agent)).await)
 }
 
 async fn create_account_checked(
@@ -1529,7 +1538,7 @@ async fn create_account_checked(
     inp: CreateAccountIn,
     requester: Option<&str>,
     operator: bool,
-    mut provisioning: Option<(&str, &mut bool)>,
+    mut provisioning: Option<AgentSignup<'_>>,
 ) -> XResult<Account> {
     if inp.plc_op.is_some() {
         return Err(invalid_request("Unsupported input: \"plcOp\""));
@@ -1572,6 +1581,7 @@ async fn create_account_checked(
     // with --spaces only, so a node without Spaces publishes no Spaces key
     let kem = app.config.spaces.then(crate::secrets::generate_kem_key);
     let kem_did_key = kem.as_ref().map(|k| format!("did:key:{}", crate::secrets::kem_multibase(&k.public_key())));
+    let declaration = provisioning.as_ref().and_then(|p| p.declaration);
     let mut genesis: Option<(Arc<crate::plc::Plc>, J)> = None;
     let (did, external) = match inp.did.as_deref() {
         Some(d) => {
@@ -1592,8 +1602,14 @@ async fn create_account_checked(
             ensure_service_handle(app, &handle, false)?;
             match &app.plc {
                 Some(plc) => {
-                    let (did, op) =
-                        app.mint_plc_did(plc, &key.did_key(), kem_did_key.as_deref(), &handle, recovery_key)?;
+                    let (did, op) = app.mint_plc_did(
+                        plc,
+                        &key.did_key(),
+                        kem_did_key.as_deref(),
+                        &handle,
+                        recovery_key,
+                        declaration,
+                    )?;
                     genesis = Some((plc.clone(), op));
                     (did, false)
                 }
@@ -1681,8 +1697,8 @@ async fn create_account_checked(
     }
     // the reference too registers the DID before writing the account
     if let Some((plc, op)) = &genesis {
-        if let Some((_, potentially_applied)) = &mut provisioning {
-            **potentially_applied = true;
+        if let Some(agent) = &mut provisioning {
+            *agent.potentially_applied = true;
         }
         if let Err(err) = plc.create(&did, op).await {
             release(true, true, claim).await;
@@ -1724,8 +1740,9 @@ async fn create_account_checked(
     if let Some(code) = &invite {
         set_extra(&mut acct, "invitedBy", json!(code));
     }
-    if genesis.is_some() && recovery_key.is_some() {
-        // the user's own rotation key can change the DID without us
+    if genesis.is_some() && (recovery_key.is_some() || declaration.is_some()) {
+        // the user's own rotation key can change the DID without us; a
+        // declaration is only in the directory's document, never in ours
         set_extra(&mut acct, super::identity::PLC_EXTERNAL, json!(true));
     }
     if external {
@@ -1735,9 +1752,9 @@ async fn create_account_checked(
         set_extra(&mut acct, "deactivatedAt", json!(vlatproto::events::now_rfc3339()));
         recompute_status(&mut acct);
     }
-    if let Some((marker, potentially_applied)) = provisioning {
-        set_extra(&mut acct, super::agent_provisioning::ACCOUNT_MARKER, json!(marker));
-        *potentially_applied = true;
+    if let Some(agent) = provisioning {
+        set_extra(&mut acct, super::agent_provisioning::ACCOUNT_MARKER, json!(agent.provenance));
+        *agent.potentially_applied = true;
     }
     let created = create_repo(app, &did, &handle, key, &acct).await;
     if let Err((e, false)) = &created {

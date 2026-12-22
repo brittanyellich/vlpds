@@ -108,7 +108,7 @@ export function Endorsements({ principal }: { principal: string }) {
         </>
       )}
       <p className="small muted">
-        Paired means the two-way identity check passes right now: you endorse the agent and it declares you. Pairing alone gives the agent no access. It lets you add the agent to things like chats later, and removing the endorsement ends that.
+        Paired means the two-way identity check passed when this list loaded: you endorse the agent and its DID document, as this server resolved it, declares you. Pairing alone gives the agent no access. It lets you add the agent to things like chats later, and removing the endorsement ends that.
         Agents you created but have not endorsed are not listed here. Look one up by its handle or DID.
       </p>
     </Panel>

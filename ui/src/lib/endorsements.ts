@@ -54,16 +54,26 @@ function aliases(doc: any): string[] {
   return Array.isArray(list) && list.length <= 128 ? list.filter((x): x is string => typeof x === 'string') : []
 }
 
-async function resolveDoc(call: Call, did: string): Promise<any> {
-  const { didDoc } = await call<{ didDoc?: any }>('com.atproto.identity.resolveDid', { params: { did } })
-  if (didDoc?.id !== did) throw new Error('The agent’s DID document did not match its DID')
-  return didDoc
+type Identity = { doc: any; handle?: string }
+
+/**
+ * The agent's DID document as this PDS currently resolves it, for agents on
+ * any PDS. resolveDid only answers for accounts hosted here. The PDS may serve
+ * a cached document.
+ */
+async function resolveDoc(call: Call, did: string): Promise<Identity> {
+  const res = await call<{ did?: unknown; handle?: unknown; didDoc?: any }>('com.atproto.identity.resolveIdentity', { params: { identifier: did } })
+  if (res?.did !== did || res.didDoc?.id !== did) throw new Error('The agent’s identity did not match its DID')
+  return { doc: res.didDoc, handle: typeof res.handle === 'string' ? res.handle.toLowerCase() : undefined }
 }
 
-/** The handle in the DID document, only if it resolves back to the same DID. */
-async function verifiedHandle(call: Call, did: string, doc: any): Promise<string | undefined> {
-  const handle = aliases(doc).find(a => a.startsWith('at://'))?.slice(5)
-  if (!handle) return
+/**
+ * The first at:// handle in the DID document, only if the PDS also verified it
+ * and it resolves back to the same DID.
+ */
+async function verifiedHandle(call: Call, did: string, identity: Identity): Promise<string | undefined> {
+  const handle = aliases(identity.doc).find(a => a.startsWith('at://'))?.slice(5).toLowerCase()
+  if (!handle || handle !== identity.handle) return
   try {
     const back = await call<{ did?: string }>('com.atproto.identity.resolveHandle', { params: { handle } })
     return back?.did === did ? handle : undefined
@@ -72,7 +82,7 @@ async function verifiedHandle(call: Call, did: string, doc: any): Promise<string
   }
 }
 
-/** Resolve the agent fresh and check whether it currently declares `principal`. */
+/** Resolve the agent again and check whether its DID document declares `principal`. */
 export async function lookUp(call: Call, principal: string, input: string): Promise<Lookup> {
   const target = parseTarget(input)
   if ('error' in target) throw new Error(target.error)
@@ -84,12 +94,12 @@ export async function lookUp(call: Call, principal: string, input: string): Prom
     did = resolved.did
   }
   if (did === principal) throw new Error('That is your own account. Enter your agent’s handle or DID.')
-  const doc = await resolveDoc(call, did)
-  const handle = await verifiedHandle(call, did, doc)
+  const identity = await resolveDoc(call, did)
+  const handle = await verifiedHandle(call, did, identity)
   return {
     did,
     handle: 'did' in target || handle === target.handle ? handle : undefined,
-    declares: aliases(doc).includes(declaration(principal)),
+    declares: aliases(identity.doc).includes(declaration(principal)),
   }
 }
 
@@ -101,8 +111,8 @@ export async function lookUp(call: Call, principal: string, input: string): Prom
 export async function endorse(call: Call, principal: string, agent: string, confirmedDid: string) {
   if (confirmedDid !== agent) throw new Error('Confirm the agent DID before endorsing')
   const body = endorsementWrite(principal, agent)
-  const fresh = await lookUp(call, principal, agent)
-  if (!fresh.declares) throw new Error('This agent no longer declares you as its principal. Nothing was written.')
+  const again = await lookUp(call, principal, agent)
+  if (!again.declares) throw new Error('This agent no longer declares you as its principal. Nothing was written.')
   return call<{ uri: string; cid: string }>('com.atproto.repo.createRecord', { body })
 }
 
@@ -127,7 +137,7 @@ async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Prom
 }
 
 /**
- * The principal's endorsement records, each with a fresh declaration check.
+ * The principal's endorsement records, each with its declaration checked again.
  * Reads at most `maxPages` pages; `more` says records were left unread.
  */
 export async function listEndorsements(call: Call, principal: string, maxPages = MAX_PAGES): Promise<{ entries: Entry[]; more: boolean }> {
@@ -148,11 +158,11 @@ export async function listEndorsements(call: Call, principal: string, maxPages =
     const exact = !!v && Object.keys(v).length === 2 && v.$type === COLLECTION && v.agent === rkey && PLC_DID.test(rkey)
     if (!exact) return { rkey, status: 'malformed' as const }
     try {
-      const doc = await resolveDoc(call, rkey)
+      const identity = await resolveDoc(call, rkey)
       return {
         rkey, did: rkey,
-        handle: await verifiedHandle(call, rkey, doc),
-        status: aliases(doc).includes(declaration(principal)) ? 'paired' as const : 'stale' as const,
+        handle: await verifiedHandle(call, rkey, identity),
+        status: aliases(identity.doc).includes(declaration(principal)) ? 'paired' as const : 'stale' as const,
       }
     } catch {
       return { rkey, did: rkey, status: 'unavailable' as const }

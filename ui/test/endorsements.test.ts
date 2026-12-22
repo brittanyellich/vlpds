@@ -11,6 +11,8 @@ const ME = 'did:plc:testprincipalaaaaaaaaaaa'
 const AGENT = 'did:plc:testagentbbbbbbbbbbbbbbb'
 const OTHER = 'did:plc:testagentccccccccccccccc'
 const GONE = 'did:plc:testagentddddddddddddddd'
+// Hosted on another PDS: vlpds resolveDid would not answer for it.
+const REMOTE = 'did:plc:testremoteeeeeeeeeeeeeee'
 
 /** A fake PDS: DID documents, handles and the principal's endorsement records. Logs every call. */
 function fakePds() {
@@ -18,9 +20,12 @@ function fakePds() {
     [ME]: { id: ME, alsoKnownAs: ['at://me.test'] },
     [AGENT]: { id: AGENT, alsoKnownAs: ['at://agent.test', declaration(ME)] },
     [OTHER]: { id: OTHER, alsoKnownAs: ['at://other.test'] },
+    [REMOTE]: { id: REMOTE, alsoKnownAs: ['at://bot.elsewhere.example', declaration(ME)] },
   }
-  const handles: Record<string, string> = { 'agent.test': AGENT, 'other.test': OTHER, 'me.test': ME, 'liar.test': AGENT }
+  const handles: Record<string, string> = { 'agent.test': AGENT, 'other.test': OTHER, 'me.test': ME, 'liar.test': AGENT, 'bot.elsewhere.example': REMOTE }
   const records = new Map<string, unknown>()
+  const failing = new Set<string>()
+  const lying: Record<string, unknown> = {}
   const log: string[] = []
   const flight = { now: 0, max: 0 }
   const call = (async (method: string, { params, body }: { params?: Record<string, string>; body?: any }) => {
@@ -32,9 +37,17 @@ function fakePds() {
       case 'com.atproto.identity.resolveHandle':
         if (!handles[params!.handle]) throw new Error('Unable to resolve handle')
         return { did: handles[params!.handle] }
-      case 'com.atproto.identity.resolveDid':
-        if (!docs[params!.did]) throw new Error('DID not found')
-        return { didDoc: docs[params!.did] }
+      case 'com.atproto.identity.resolveIdentity': {
+        // Like vlpds identity_info: any DID, local or remote; "handle.invalid" unless the
+        // document's first at:// handle resolves back to the DID.
+        const did = params!.identifier
+        if (failing.has(did)) throw new Error('Could not resolve DID')
+        if (lying[did]) return lying[did]
+        const doc = docs[did]
+        if (!doc) throw new Error('DID not found')
+        const claimed = (doc.alsoKnownAs ?? []).find((a: string) => a.startsWith('at://'))?.slice(5)
+        return { did, handle: claimed && handles[claimed] === did ? claimed : 'handle.invalid', didDoc: doc }
+      }
       case 'com.atproto.repo.createRecord':
         assert.equal(body.repo, ME)
         if (records.has(body.rkey)) throw new Error('Record already exists')
@@ -53,7 +66,7 @@ function fakePds() {
     }
     throw new Error(`unexpected ${method}`)
   }) as Call
-  return { call, docs, records, log, flight }
+  return { call, docs, handles, records, log, flight, failing, lying }
 }
 
 test('parseTarget accepts a handle or a did:plc and nothing else', () => {
@@ -136,6 +149,63 @@ test('identity checks for a long list run at most four at a time', async () => {
   const { entries } = await listEndorsements(pds.call, ME)
   assert.deepEqual(entries.map(e => [e.rkey, e.status]), dids.map(d => [d, 'paired']))
   assert.ok(pds.flight.max <= 4, `at most 4 calls at once, saw ${pds.flight.max}`)
+})
+
+test('agents on another PDS are looked up, endorsed and listed like local ones', async () => {
+  const pds = fakePds()
+  assert.deepEqual(await lookUp(pds.call, ME, '@bot.elsewhere.example'), { did: REMOTE, handle: 'bot.elsewhere.example', declares: true })
+  assert.deepEqual(await lookUp(pds.call, ME, REMOTE), { did: REMOTE, handle: 'bot.elsewhere.example', declares: true })
+  await endorse(pds.call, ME, REMOTE, REMOTE)
+  await endorse(pds.call, ME, AGENT, AGENT)
+  assert.deepEqual(pds.records.get(REMOTE), { $type: 'link.ident.endorsement', agent: REMOTE })
+  const { entries } = await listEndorsements(pds.call, ME)
+  assert.deepEqual(entries.map(e => [e.rkey, e.handle, e.status]), [
+    [REMOTE, 'bot.elsewhere.example', 'paired'], [AGENT, 'agent.test', 'paired'],
+  ])
+  // Only existing read endpoints: never resolveDid (local-only) or refreshIdentity (has side effects).
+  assert.ok(!pds.log.includes('com.atproto.identity.resolveDid'))
+  assert.ok(!pds.log.includes('com.atproto.identity.refreshIdentity'))
+})
+
+test('a remote agent whose declaration is missing or changed cannot be endorsed and lists as stale', async () => {
+  const pds = fakePds()
+  pds.docs[REMOTE].alsoKnownAs = ['at://bot.elsewhere.example']
+  assert.equal((await lookUp(pds.call, ME, REMOTE)).declares, false)
+  await assert.rejects(endorse(pds.call, ME, REMOTE, REMOTE), /no longer declares/)
+  // Declares someone else.
+  pds.docs[REMOTE].alsoKnownAs = ['at://bot.elsewhere.example', declaration(OTHER)]
+  assert.equal((await lookUp(pds.call, ME, REMOTE)).declares, false)
+  await assert.rejects(endorse(pds.call, ME, REMOTE, REMOTE), /no longer declares/)
+  assert.ok(!pds.log.includes('com.atproto.repo.createRecord'))
+  // Endorsed while declared, then withdrawn.
+  pds.docs[REMOTE].alsoKnownAs = ['at://bot.elsewhere.example', declaration(ME)]
+  await endorse(pds.call, ME, REMOTE, REMOTE)
+  pds.docs[REMOTE].alsoKnownAs = ['at://bot.elsewhere.example']
+  assert.deepEqual((await listEndorsements(pds.call, ME)).entries.map(e => e.status), ['stale'])
+})
+
+test('a mismatched identity answer is refused, and a failed one is reported, never guessed', async () => {
+  const pds = fakePds()
+  pds.lying[REMOTE] = { did: OTHER, handle: 'other.test', didDoc: pds.docs[OTHER] }
+  await assert.rejects(lookUp(pds.call, ME, REMOTE), /did not match/)
+  pds.lying[REMOTE] = { did: REMOTE, handle: 'bot.elsewhere.example', didDoc: { ...pds.docs[REMOTE], id: OTHER } }
+  await assert.rejects(lookUp(pds.call, ME, REMOTE), /did not match/)
+  pds.lying[REMOTE] = { did: REMOTE, didDoc: pds.docs[REMOTE] }
+  assert.deepEqual(await lookUp(pds.call, ME, REMOTE), { did: REMOTE, handle: undefined, declares: true })
+  delete pds.lying[REMOTE]
+
+  // The server must have verified the handle, and it must resolve back here too.
+  pds.handles['bot.elsewhere.example'] = OTHER
+  assert.equal((await lookUp(pds.call, ME, REMOTE)).handle, undefined)
+  pds.handles['bot.elsewhere.example'] = REMOTE
+
+  pds.failing.add(REMOTE)
+  await assert.rejects(lookUp(pds.call, ME, REMOTE), /Could not resolve/)
+  await assert.rejects(endorse(pds.call, ME, REMOTE, REMOTE), /Could not resolve/)
+  assert.ok(!pds.log.includes('com.atproto.repo.createRecord'))
+  pds.records.set(REMOTE, { $type: 'link.ident.endorsement', agent: REMOTE })
+  pds.records.set(AGENT, { $type: 'link.ident.endorsement', agent: AGENT })
+  assert.deepEqual((await listEndorsements(pds.call, ME)).entries.map(e => [e.rkey, e.status]), [[REMOTE, 'unavailable'], [AGENT, 'paired']])
 })
 
 test('removal needs confirmation, deletes only that record, and the agent is no longer listed', async () => {

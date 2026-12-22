@@ -573,3 +573,64 @@ async fn ident_link_existing_dids_verify_without_provisioning_marker() {
     plc.set_down(true);
     assert_eq!(observe(&s.app, &agent.did, &owner.did).await.status, PairStatus::Unavailable);
 }
+
+/// The account page's "Agents you endorse" panel writes with the owner's
+/// session, not an OAuth grant. This body must stay identical to
+/// `endorsementWrite()` in ui/src/lib/endorsements.ts.
+fn panel_write(owner: &str, agent: &str) -> J {
+    json!({
+        "repo": owner, "collection": COLLECTION, "rkey": agent,
+        "record": {"$type": COLLECTION, "agent": agent},
+        "validate": false,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_panel_endorsement_verifies_and_removal_breaks_the_pair() {
+    let plc = MockPlc::start().await;
+    let s =
+        node(&plc, Arc::new(Keypair::generate()), Arc::new(object_store::memory::InMemory::new()), "panel", None).await;
+    let srv = Srv {
+        app: s.app.clone(),
+        base: s.url.clone(),
+        http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap(),
+    };
+    let owner = oauth::create_account(&srv, "panelowner").await;
+    let agent = oauth::create_account(&srv, "panelagent").await;
+    let session = Auth::Bearer(owner.jwt.clone());
+
+    // Before the agent declares the owner, an endorsement alone never pairs them.
+    let early = s.xrpc.post("com.atproto.repo.createRecord", &panel_write(&owner.did, &agent.did), &session).await;
+    assert_eq!(early.status, 200, "{}", early.text());
+    assert_eq!(observe(&s.app, &agent.did, &owner.did).await.status, PairStatus::Undeclared);
+    delete_endorsement(&s, &owner, &agent).await;
+
+    let agent_key = DpopKey::new();
+    let agent_flow = Flow::loopback(AGENT_OPERATOR_SCOPE, &agent_key);
+    let agent_grant = oauth::grant(&srv, &mut Browser::default(), &agent_flow, &agent).await;
+    let original = plc.data(&agent.did).unwrap()["alsoKnownAs"].clone();
+    change_aliases(&s, &srv, &plc, &agent, &agent_flow, &agent_grant, declared_aliases(&original, &owner)).await;
+    assert!(matches!(verified(&s, &plc, &owner.did, &agent.did).await, Ok(Outcome::Absent { .. })));
+
+    let written = s.xrpc.post("com.atproto.repo.createRecord", &panel_write(&owner.did, &agent.did), &session).await;
+    assert_eq!(written.status, 200, "{}", written.text());
+    assert!(is_verified(verified(&s, &plc, &owner.did, &agent.did).await));
+    assert!(matches!(observe(&s.app, &agent.did, &owner.did).await.status, PairStatus::Verified { .. }));
+
+    // createRecord refuses an existing rkey, so a second endorse cannot overwrite it.
+    let again = s.xrpc.post("com.atproto.repo.createRecord", &panel_write(&owner.did, &agent.did), &session).await;
+    assert_ne!(again.status, 200);
+
+    // Removal, as the panel sends it, leaves a signed absence: verify_pair no longer verifies.
+    s.xrpc
+        .post(
+            "com.atproto.repo.deleteRecord",
+            &json!({"repo": owner.did, "collection": COLLECTION, "rkey": agent.did}),
+            &session,
+        )
+        .await
+        .ok();
+    let after = verified(&s, &plc, &owner.did, &agent.did).await;
+    assert!(matches!(after, Ok(Outcome::Absent { .. })), "expected signed absence, got {after:?}");
+    assert!(matches!(observe(&s.app, &agent.did, &owner.did).await.status, PairStatus::SignedAbsent { .. }));
+}

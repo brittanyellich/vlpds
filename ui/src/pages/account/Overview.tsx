@@ -4,6 +4,7 @@ import { useLoad, useSession } from '../../lib/hooks'
 import { Link } from '../../lib/router'
 import { acall, getSession, setSession } from '../../lib/xrpc'
 import { CreateAgent } from './CreateAgent'
+import { Endorsements } from './Endorsements'
 
 export type SessionInfo = {
   did: string
@@ -132,6 +133,7 @@ export function Overview() {
             )}
           </Panel>
           {d.active && d.did === s.did && <CreateAgent key={d.did} owner={d.did} />}
+          {d.active && d.did === s.did && <Endorsements key={d.did} principal={d.did} />}
           {d.didDoc && (
             <Panel title="DID document" desc="What the network resolves your DID to: your handle, signing key and this server.">
               <JsonView value={d.didDoc} />

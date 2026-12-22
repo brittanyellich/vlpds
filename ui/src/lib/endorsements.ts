@@ -1,0 +1,142 @@
+// Principal-side ident.link endorsements. An agent declares its principal in
+// its own DID document (https://ident.link/agent-of/<principal>); the principal
+// endorses it back with link.ident.endorsement/<agent DID> in their own repo.
+// This module checks declarations and builds the exact record verify_pair
+// expects. It never endorses a handle, never writes more than one record per
+// call, and treats every agent it has not seen declare the principal as a claim.
+
+export const COLLECTION = 'link.ident.endorsement'
+export const DECLARATION_PREFIX = 'https://ident.link/agent-of/'
+const PLC_DID = /^did:plc:[a-z2-7]{24}$/
+const HANDLE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/
+const MAX_PAGES = 10
+const PAGE = 100
+
+/** Session-bound XRPC call. The caller derives the principal from the session. */
+export type Call = <T>(method: string, options: { params?: Record<string, string>; body?: unknown }) => Promise<T>
+
+export type Lookup = {
+  did: string
+  /** Only set when the agent's DID document confirms this handle. */
+  handle?: string
+  declares: boolean
+}
+
+export type EntryStatus = 'paired' | 'stale' | 'unavailable' | 'malformed'
+export type Entry = { rkey: string; did?: string; handle?: string; status: EntryStatus }
+
+export function declaration(principal: string) {
+  return `${DECLARATION_PREFIX}${principal}`
+}
+
+/** The record verify_pair accepts, and nothing else. */
+export function endorsementRecord(agent: string) {
+  return { $type: COLLECTION, agent }
+}
+
+/** The createRecord body for one endorsement. rkey is the agent DID, never a handle. */
+export function endorsementWrite(principal: string, agent: string) {
+  if (!PLC_DID.test(agent) || !PLC_DID.test(principal) || agent === principal) throw new Error('Endorse a did:plc agent other than yourself')
+  return { repo: principal, collection: COLLECTION, rkey: agent, record: endorsementRecord(agent), validate: false }
+}
+
+/** A typed handle or did:plc, or an error message for the form. */
+export function parseTarget(input: string): { did: string } | { handle: string } | { error: string } {
+  const value = input.trim().replace(/^@/, '').toLowerCase()
+  if (!value) return { error: 'Enter the agent’s handle or DID.' }
+  if (value.startsWith('did:')) return PLC_DID.test(value) ? { did: value } : { error: 'Enter a did:plc DID (24 characters after did:plc:).' }
+  return HANDLE.test(value) ? { handle: value } : { error: 'That is not a valid handle or DID.' }
+}
+
+function aliases(doc: any): string[] {
+  const list = doc?.alsoKnownAs
+  return Array.isArray(list) && list.length <= 128 ? list.filter((x): x is string => typeof x === 'string') : []
+}
+
+async function resolveDoc(call: Call, did: string): Promise<any> {
+  const { didDoc } = await call<{ didDoc?: any }>('com.atproto.identity.resolveDid', { params: { did } })
+  if (didDoc?.id !== did) throw new Error('The agent’s DID document did not match its DID')
+  return didDoc
+}
+
+/** The handle in the DID document, only if it resolves back to the same DID. */
+async function verifiedHandle(call: Call, did: string, doc: any): Promise<string | undefined> {
+  const handle = aliases(doc).find(a => a.startsWith('at://'))?.slice(5)
+  if (!handle) return
+  try {
+    const back = await call<{ did?: string }>('com.atproto.identity.resolveHandle', { params: { handle } })
+    return back?.did === did ? handle : undefined
+  } catch {
+    return
+  }
+}
+
+/** Resolve the agent fresh and check whether it currently declares `principal`. */
+export async function lookUp(call: Call, principal: string, input: string): Promise<Lookup> {
+  const target = parseTarget(input)
+  if ('error' in target) throw new Error(target.error)
+  let did: string
+  if ('did' in target) did = target.did
+  else {
+    const resolved = await call<{ did?: string }>('com.atproto.identity.resolveHandle', { params: { handle: target.handle } })
+    if (typeof resolved?.did !== 'string' || !PLC_DID.test(resolved.did)) throw new Error('That handle does not resolve to a did:plc account')
+    did = resolved.did
+  }
+  if (did === principal) throw new Error('That is your own account. Enter your agent’s handle or DID.')
+  const doc = await resolveDoc(call, did)
+  const handle = await verifiedHandle(call, did, doc)
+  return {
+    did,
+    handle: 'did' in target || handle === target.handle ? handle : undefined,
+    declares: aliases(doc).includes(declaration(principal)),
+  }
+}
+
+/**
+ * Write one endorsement after the person confirmed this exact DID. The
+ * declaration is rechecked just before the write, and createRecord refuses an
+ * existing rkey, so a stale form never overwrites anything.
+ */
+export async function endorse(call: Call, principal: string, agent: string, confirmedDid: string) {
+  if (confirmedDid !== agent) throw new Error('Confirm the agent DID before endorsing')
+  const body = endorsementWrite(principal, agent)
+  const fresh = await lookUp(call, principal, agent)
+  if (!fresh.declares) throw new Error('This agent no longer declares you as its principal. Nothing was written.')
+  return call<{ uri: string; cid: string }>('com.atproto.repo.createRecord', { body })
+}
+
+/** Remove one endorsement by its record key. */
+export async function removeEndorsement(call: Call, principal: string, rkey: string, confirmedRkey: string) {
+  if (confirmedRkey !== rkey) throw new Error('Confirm which endorsement to remove')
+  await call('com.atproto.repo.deleteRecord', { body: { repo: principal, collection: COLLECTION, rkey } })
+}
+
+/** Every endorsement record in the principal's repo, each with a fresh declaration check. */
+export async function listEndorsements(call: Call, principal: string): Promise<Entry[]> {
+  const records: { uri: string; value: unknown }[] = []
+  let cursor: string | undefined
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const params: Record<string, string> = { repo: principal, collection: COLLECTION, limit: String(PAGE) }
+    if (cursor) params.cursor = cursor
+    const res = await call<{ records?: { uri: string; value: unknown }[]; cursor?: string }>('com.atproto.repo.listRecords', { params })
+    records.push(...(res.records ?? []))
+    cursor = res.cursor
+    if (!cursor || !res.records?.length) break
+  }
+  return Promise.all(records.map(async ({ uri, value }) => {
+    const rkey = uri.split('/').pop() ?? ''
+    const v = value as Record<string, unknown> | null
+    const exact = !!v && Object.keys(v).length === 2 && v.$type === COLLECTION && v.agent === rkey && PLC_DID.test(rkey)
+    if (!exact) return { rkey, status: 'malformed' as const }
+    try {
+      const doc = await resolveDoc(call, rkey)
+      return {
+        rkey, did: rkey,
+        handle: await verifiedHandle(call, rkey, doc),
+        status: aliases(doc).includes(declaration(principal)) ? 'paired' as const : 'stale' as const,
+      }
+    } catch {
+      return { rkey, did: rkey, status: 'unavailable' as const }
+    }
+  }))
+}

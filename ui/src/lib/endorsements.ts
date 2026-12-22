@@ -11,6 +11,7 @@ const PLC_DID = /^did:plc:[a-z2-7]{24}$/
 const HANDLE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/
 const MAX_PAGES = 10
 const PAGE = 100
+const CHECKS_AT_ONCE = 4
 
 /** Session-bound XRPC call. The caller derives the principal from the session. */
 export type Call = <T>(method: string, options: { params?: Record<string, string>; body?: unknown }) => Promise<T>
@@ -111,19 +112,37 @@ export async function removeEndorsement(call: Call, principal: string, rkey: str
   await call('com.atproto.repo.deleteRecord', { body: { repo: principal, collection: COLLECTION, rkey } })
 }
 
-/** Every endorsement record in the principal's repo, each with a fresh declaration check. */
-export async function listEndorsements(call: Call, principal: string): Promise<Entry[]> {
+/** Map with at most `limit` calls in flight, keeping input order. */
+async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await fn(items[i])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return out
+}
+
+/**
+ * The principal's endorsement records, each with a fresh declaration check.
+ * Reads at most `maxPages` pages; `more` says records were left unread.
+ */
+export async function listEndorsements(call: Call, principal: string, maxPages = MAX_PAGES): Promise<{ entries: Entry[]; more: boolean }> {
   const records: { uri: string; value: unknown }[] = []
   let cursor: string | undefined
-  for (let page = 0; page < MAX_PAGES; page++) {
+  for (let page = 0; page < maxPages; page++) {
     const params: Record<string, string> = { repo: principal, collection: COLLECTION, limit: String(PAGE) }
     if (cursor) params.cursor = cursor
     const res = await call<{ records?: { uri: string; value: unknown }[]; cursor?: string }>('com.atproto.repo.listRecords', { params })
     records.push(...(res.records ?? []))
     cursor = res.cursor
-    if (!cursor || !res.records?.length) break
+    if (!res.records?.length) cursor = undefined
+    if (!cursor) break
   }
-  return Promise.all(records.map(async ({ uri, value }) => {
+  const entries = await mapLimited(records, CHECKS_AT_ONCE, async ({ uri, value }) => {
     const rkey = uri.split('/').pop() ?? ''
     const v = value as Record<string, unknown> | null
     const exact = !!v && Object.keys(v).length === 2 && v.$type === COLLECTION && v.agent === rkey && PLC_DID.test(rkey)
@@ -138,5 +157,6 @@ export async function listEndorsements(call: Call, principal: string): Promise<E
     } catch {
       return { rkey, did: rkey, status: 'unavailable' as const }
     }
-  }))
+  })
+  return { entries, more: !!cursor }
 }

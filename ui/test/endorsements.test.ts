@@ -22,8 +22,12 @@ function fakePds() {
   const handles: Record<string, string> = { 'agent.test': AGENT, 'other.test': OTHER, 'me.test': ME, 'liar.test': AGENT }
   const records = new Map<string, unknown>()
   const log: string[] = []
+  const flight = { now: 0, max: 0 }
   const call = (async (method: string, { params, body }: { params?: Record<string, string>; body?: any }) => {
     log.push(method)
+    flight.max = Math.max(flight.max, ++flight.now)
+    await new Promise(r => setImmediate(r))
+    flight.now--
     switch (method) {
       case 'com.atproto.identity.resolveHandle':
         if (!handles[params!.handle]) throw new Error('Unable to resolve handle')
@@ -49,7 +53,7 @@ function fakePds() {
     }
     throw new Error(`unexpected ${method}`)
   }) as Call
-  return { call, docs, records, log }
+  return { call, docs, records, log, flight }
 }
 
 test('parseTarget accepts a handle or a did:plc and nothing else', () => {
@@ -109,11 +113,29 @@ test('listEndorsements pages through every record and checks each one fresh, inc
   pds.records.set(GONE, { $type: 'link.ident.endorsement', agent: GONE })
   pds.records.set('self', { $type: 'link.ident.endorsement', agent: AGENT })
   pds.records.set(`${AGENT}x`, { $type: 'link.ident.endorsement', agent: AGENT, note: 'extra' })
-  const entries = await listEndorsements(pds.call, ME)
+  const { entries, more } = await listEndorsements(pds.call, ME)
+  assert.equal(more, false)
   assert.deepEqual(entries.map(e => [e.rkey, e.status]), [
     [AGENT, 'paired'], [OTHER, 'stale'], [GONE, 'unavailable'], ['self', 'malformed'], [`${AGENT}x`, 'malformed'],
   ])
   assert.equal(pds.log.filter(m => m === 'com.atproto.repo.listRecords').length, 3)
+
+  // Hitting the page limit is reported, never a silently short list.
+  const capped = await listEndorsements(pds.call, ME, 1)
+  assert.equal(capped.entries.length, 2)
+  assert.equal(capped.more, true)
+})
+
+test('identity checks for a long list run at most four at a time', async () => {
+  const pds = fakePds()
+  const dids = Array.from({ length: 12 }, (_, i) => `did:plc:testmany${'abcdefghijkl'[i]}aaaaaaaaaaaaaaa`)
+  for (const did of dids) {
+    pds.docs[did] = { id: did, alsoKnownAs: [declaration(ME)] }
+    pds.records.set(did, { $type: 'link.ident.endorsement', agent: did })
+  }
+  const { entries } = await listEndorsements(pds.call, ME)
+  assert.deepEqual(entries.map(e => [e.rkey, e.status]), dids.map(d => [d, 'paired']))
+  assert.ok(pds.flight.max <= 4, `at most 4 calls at once, saw ${pds.flight.max}`)
 })
 
 test('removal needs confirmation, deletes only that record, and the agent is no longer listed', async () => {
@@ -123,7 +145,7 @@ test('removal needs confirmation, deletes only that record, and the agent is no 
   assert.ok(pds.records.has(AGENT))
   await removeEndorsement(pds.call, ME, AGENT, AGENT)
   assert.ok(!pds.records.has(AGENT))
-  assert.deepEqual(await listEndorsements(pds.call, ME), [])
+  assert.deepEqual(await listEndorsements(pds.call, ME), { entries: [], more: false })
 })
 
 test('every row has its own action, unverified agents are labelled as claims, and there is no bulk action', () => {

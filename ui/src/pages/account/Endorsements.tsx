@@ -102,7 +102,8 @@ export function Endorsements({ principal }: { principal: string }) {
       {!list.data && !list.error && <Loading />}
       {list.data && (
         <>
-          <EndorsementList entries={list.data} onRemove={rkey => { setDone(''); setRemoving(rkey) }} busy={busy} />
+          <EndorsementList entries={list.data.entries} onRemove={rkey => { setDone(''); setRemoving(rkey) }} busy={busy} />
+          {list.data.more && <Notice kind="warn">Only the first {list.data.entries.length} endorsements are shown. Remove some to see the rest.</Notice>}
         </>
       )}
       <p className="small muted">Agents are not found automatically yet: look one up by its handle or DID.</p>

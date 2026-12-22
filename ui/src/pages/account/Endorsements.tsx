@@ -106,7 +106,10 @@ export function Endorsements({ principal }: { principal: string }) {
           {list.data.more && <Notice kind="warn">Only the first {list.data.entries.length} endorsements are shown. Remove some to see the rest.</Notice>}
         </>
       )}
-      <p className="small muted">Agents are not found automatically yet: look one up by its handle or DID.</p>
+      <p className="small muted">
+        Paired means the two-way identity check passes right now: you endorse the agent and it declares you. It does not give the agent access to anything.
+        Agents you created but have not endorsed are not listed here. Look one up by its handle or DID.
+      </p>
     </Panel>
   )
 }

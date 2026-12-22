@@ -6,7 +6,7 @@ import type { Entry, EntryStatus } from '../../lib/endorsements'
 export function statusText(status: EntryStatus): { kind: 'ok' | 'warn' | 'bad' | 'idle'; text: string } {
   switch (status) {
     case 'paired':
-      return { kind: 'ok', text: 'Paired: the agent declares you' }
+      return { kind: 'ok', text: 'Paired: you endorse it and it declares you' }
     case 'stale':
       return { kind: 'warn', text: 'Stale: the agent no longer declares you' }
     case 'unavailable':
@@ -29,7 +29,7 @@ export function EndorsementList({ entries, onRemove, busy }: { entries: Entry[];
     return h('li', { key: entry.rkey },
       who(entry.did ?? entry.rkey, entry.handle), ' ',
       h('span', { className: `status ${s.kind}` }, s.text), ' ',
-      h('button', { type: 'button', className: 'btn small', disabled: busy, onClick: () => onRemove(entry.rkey) }, 'Remove'))
+      h('button', { type: 'button', className: 'btn sm', disabled: busy, onClick: () => onRemove(entry.rkey) }, 'Remove'))
   }))
 }
 
@@ -41,6 +41,6 @@ export function CandidateList({ candidates, onEndorse, busy }: { candidates: Can
       who(c.did, c.handle), ' ',
       c.declares
         ? [h('span', { key: 'l', className: 'status warn' }, 'Claims to be your agent'), ' ',
-            h('button', { key: 'b', type: 'button', className: 'btn small', disabled: busy, onClick: () => onEndorse(c.did) }, 'Endorse…')]
+            h('button', { key: 'b', type: 'button', className: 'btn sm', disabled: busy, onClick: () => onEndorse(c.did) }, 'Endorse…')]
         : h('span', { className: 'status idle' }, 'Does not declare you as its principal'))))
 }

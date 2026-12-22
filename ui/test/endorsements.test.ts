@@ -154,9 +154,10 @@ test('every row has its own action, unverified agents are labelled as claims, an
     entries: [{ rkey: AGENT, did: AGENT, handle: 'agent.test', status: 'paired' }, { rkey: OTHER, did: OTHER, status: 'stale' }],
     onRemove: rkey => removed.push(rkey),
   }))
-  assert.match(list, /Paired: the agent declares you/)
+  assert.match(list, /Paired: you endorse it and it declares you/)
   assert.match(list, /Stale: the agent no longer declares you/)
   assert.equal(list.match(/>Remove</g)?.length, 2)
+  assert.equal(list.match(/class="btn sm"/g)?.length, 2)
 
   const candidates = renderToStaticMarkup(createElement(CandidateList, {
     candidates: [{ did: AGENT, handle: 'agent.test', declares: true }, { did: OTHER, declares: false }],

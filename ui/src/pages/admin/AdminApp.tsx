@@ -146,7 +146,7 @@ function AdminLogin() {
     return (
       <>
         <Topbar where="Operator console" />
-        <main className="signin">
+        <main className="signin operator">
           <Spinner />
         </main>
       </>
@@ -154,7 +154,7 @@ function AdminLogin() {
   return (
     <>
       <Topbar where="Operator console" />
-      <main className="signin">
+      <main className="signin operator">
         <div className="card">
           <div className="inner">
             <form

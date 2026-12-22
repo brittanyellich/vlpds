@@ -234,8 +234,17 @@ impl Outbox {
     #[allow(clippy::too_many_arguments)]
     fn put(&self, did: &str, sid: SpaceId, uri: &str, repo_rev: Tid, hash: [u8; 32], acked: bool, again: bool) {
         let now = Instant::now();
+        let key: Key = (did.into(), sid);
+        // `state`, then `delivered`, as finish() takes them: a row moves from
+        // one to the other under `state`, so it is always in one of them
+        let mut guard = self.state.lock();
         {
             let mut d = self.delivered.lock();
+            // a rescan finding a row delivered since, still in the bucket
+            // until the author's next write deletes it: sent once is enough
+            if !acked && !again && d.get(did).is_some_and(|v| v.iter().any(|(s, r)| *s == sid && *r >= repo_rev)) {
+                return;
+            }
             if let Some(v) = d.get_mut(did) {
                 v.retain(|(s, _)| *s != sid);
                 if v.is_empty() {
@@ -243,8 +252,6 @@ impl Outbox {
                 }
             }
         }
-        let key: Key = (did.into(), sid);
-        let mut guard = self.state.lock();
         let st = &mut *guard;
         let full = st.rows.len() >= self.max_rows;
         match st.rows.get_mut(&key) {
@@ -495,7 +502,7 @@ impl Outbox {
                 None
             }
         };
-        drop(guard);
+        // marked delivered before `state` is let go (see put())
         if let (Some(r), false) = (&removed, matches!(outcome, Outcome::Gone)) {
             let mut d = self.delivered.lock();
             if d.len() >= MAX_DELIVERED && !d.contains_key(&key.0) {
@@ -506,6 +513,7 @@ impl Outbox {
             }
             d.entry(key.0.clone()).or_default().push((key.1, r.repo_rev));
         }
+        drop(guard);
         self.wake.notify_one();
         if let Outcome::Refused(why) | Outcome::Retry(why) = outcome {
             tracing::info!(space = %hex::encode(s.sid), rev = %s.repo_rev, "space notifyRepoUpdate {result}: {why}");
@@ -592,6 +600,24 @@ mod tests {
         o.enqueue("did:a", sid, "at://s", Tid(5), [0; 32], false);
         o.enqueue("did:a", sid, "at://s", Tid(4), [0; 32], false);
         assert_eq!(send(&o)[0].repo_rev, Tid(5));
+    }
+
+    /// A rescan (after a takeover's retry, say) finds a delivered row still
+    /// in the bucket, waiting for the author's next write to delete it: it
+    /// is not sent again, and stays delivered. A newer rev still goes.
+    #[test]
+    fn a_rescan_does_not_resend_a_delivered_row() {
+        let o = Outbox::default();
+        let sid = [1; 16];
+        o.enqueue("did:a", sid, "at://s", Tid(3), [0; 32], false);
+        let s = send(&o);
+        o.finish(&s[0], &Outcome::Delivered);
+        assert!(o.is_empty());
+        o.enqueue("did:a", sid, "at://s", Tid(3), [0; 32], false);
+        assert!(send(&o).is_empty(), "sent once");
+        assert_eq!(o.take_delivered("did:a"), vec![(sid, Tid(3))]);
+        o.enqueue("did:a", sid, "at://s", Tid(4), [0; 32], false);
+        assert_eq!(send(&o).iter().map(|s| s.repo_rev).collect::<Vec<_>>(), vec![Tid(4)]);
     }
 
     /// A renotify sends a delivered rev again, and one in flight once more

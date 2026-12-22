@@ -622,14 +622,15 @@ async fn account_panel_endorsement_verifies_and_removal_breaks_the_pair() {
     assert_ne!(again.status, 200);
 
     // Removal, as the panel sends it, leaves a signed absence: verify_pair no longer verifies.
-    s.xrpc
+    let removed = s
+        .xrpc
         .post(
             "com.atproto.repo.deleteRecord",
             &json!({"repo": owner.did, "collection": COLLECTION, "rkey": agent.did}),
             &session,
         )
-        .await
-        .ok();
+        .await;
+    assert_eq!(removed.status, 200, "{}", removed.text());
     let after = verified(&s, &plc, &owner.did, &agent.did).await;
     assert!(matches!(after, Ok(Outcome::Absent { .. })), "expected signed absence, got {after:?}");
     assert!(matches!(observe(&s.app, &agent.did, &owner.did).await.status, PairStatus::SignedAbsent { .. }));

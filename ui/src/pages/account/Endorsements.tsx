@@ -49,6 +49,7 @@ export function Endorsements({ principal }: { principal: string }) {
     setRemoving(undefined)
     list.reload()
   })
+  const removingHandle = removing ? list.data?.entries.find(e => e.rkey === removing)?.handle : undefined
   const busy = look.busy || confirm.busy || write.busy || remove.busy
 
   return (
@@ -91,7 +92,7 @@ export function Endorsements({ principal }: { principal: string }) {
       {found && !confirming && <CandidateList candidates={[found]} onEndorse={did => void confirm.run(did)} busy={busy} />}
       {removing && (
         <Notice kind="warn">
-          Remove your endorsement of <span className="mono break">{removing}</span>? The agent will no longer be paired with you.{' '}
+          Remove your endorsement of {removingHandle && <b>@{removingHandle} </b>}<span className="mono break">{removing}</span>? The agent will no longer be paired with you.{' '}
           <span className="row">
             <button type="button" className="btn" onClick={() => setRemoving(undefined)}>Cancel</button>
             <button type="button" className="btn danger" disabled={remove.busy} onClick={() => void remove.run()}>{remove.busy && <Spinner />}Remove endorsement</button>

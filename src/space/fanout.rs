@@ -100,6 +100,10 @@ struct Lane {
     pushed: Option<Tid>,
     /// The spaceRev the lane last tried to send, and its lease epoch.
     sent: Option<(Tid, u64)>,
+    /// What the lane follows before it has tried anything in a lease: the
+    /// true predecessor (possibly none) of the first forward it was handed
+    /// while idle, and that lease's epoch.
+    base: Option<(Option<Tid>, u64)>,
     /// The next forward follows a lost one.
     gap_next: bool,
 }
@@ -113,8 +117,9 @@ impl Lane {
         if self.sent.is_some_and(|(t, _)| t >= q.f.space_rev) {
             return Some((q, None));
         }
-        let prev = match self.sent {
-            Some((s, epoch)) if !q.gap && epoch == q.epoch => Some(s),
+        let prev = match (self.sent, self.base) {
+            (Some((s, epoch)), _) if !q.gap && epoch == q.epoch => Some(s),
+            (_, Some((b, epoch))) if !q.gap && epoch == q.epoch => b,
             _ => q.f.prev_space_rev,
         };
         self.sent = Some((q.f.space_rev, q.epoch));
@@ -453,6 +458,13 @@ impl Fanout {
             return;
         }
         let mut gap = std::mem::take(&mut lane.gap_next) || lane.pushed.is_some_and(|p| f.prev_space_rev != Some(p));
+        // An idle lane (new, or dropped when it emptied) remembers nothing it
+        // tried in this lease: start it from this forward's true predecessor
+        // (or none), so a newer forward that coalesces this one before the
+        // sender starts names that, not this one the syncer never saw.
+        if !lane.running && lane.queue.is_empty() && lane.sent.is_none_or(|(_, e)| e != epoch) {
+            lane.base = Some((f.prev_space_rev, epoch));
+        }
         lane.pushed = Some(f.space_rev);
         if let Some(i) = lane.queue.iter().position(|q| q.f.writer == f.writer) {
             let old = lane.queue.remove(i).expect("present");
@@ -688,6 +700,37 @@ mod tests {
             assert_eq!(f.pending(), 0);
             f.push(&app, [0; 16], fwd("s", "d", 8, Some(7)), 2);
             assert_eq!(send_next(&f), Some((8, Some(7))));
+        });
+    }
+
+    /// A lane that went idle is dropped with its memory. When its next
+    /// forward is coalesced away before the new sender starts, the newer one
+    /// must not name the coalesced one (the syncer never saw it) but what
+    /// came before it.
+    #[test]
+    fn a_fresh_lane_that_coalesces_before_sending_names_what_came_before() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let f = fanout();
+            let app = Weak::new();
+            // 10 went out on a lane since dropped; 11 opens a fresh one
+            f.push(&app, [0; 16], fwd("s", "a", 11, Some(10)), 1);
+            // 12 lands before the fresh lane's sender ran: 11 is coalesced away
+            f.push(&app, [0; 16], fwd("s", "a", 12, Some(11)), 1);
+            assert_eq!(send_next(&f), Some((12, Some(10))));
+            // with another writer queued behind the coalesced one too
+            let f = fanout();
+            f.push(&app, [0; 16], fwd("s", "a", 21, Some(20)), 1);
+            f.push(&app, [0; 16], fwd("s", "b", 22, Some(21)), 1);
+            f.push(&app, [0; 16], fwd("s", "a", 23, Some(22)), 1);
+            assert_eq!(send_next(&f), Some((22, Some(20))));
+            assert_eq!(send_next(&f), Some((23, Some(22))));
+            // a space's very first change, coalesced: the newer one has no
+            // predecessor the syncer saw
+            let f = fanout();
+            f.push(&app, [0; 16], fwd("s", "a", 1, None), 1);
+            f.push(&app, [0; 16], fwd("s", "a", 2, Some(1)), 1);
+            assert_eq!(send_next(&f), Some((2, None)));
         });
     }
 

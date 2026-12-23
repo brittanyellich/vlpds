@@ -58,6 +58,25 @@ async function deployAuthorized(request: Request, token?: string): Promise<boole
   return difference === 0;
 }
 
+/** The deployment is misconfigured. Trying again won't help. */
+class ConfigurationError extends Error {}
+
+type Failure = "configuration" | "startup" | "container" | "object";
+
+// Log only which step failed. Exceptions here can carry URLs, accounts or secrets.
+function logFailure(failure: Failure): void {
+  console.error(JSON.stringify({ event: "pds_request_failed", failure }));
+}
+
+/**
+ * The request was handed over and then the connection failed, so it may have
+ * been carried out. Never replay it, and never suggest that a retry is safe.
+ */
+function outcomeUnknown(failure: "container" | "object"): Response {
+  logFailure(failure);
+  return new Response("Connection to the PDS failed. The request may have completed.", { status: 502 });
+}
+
 export class Pds extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -67,8 +86,9 @@ export class Pds extends DurableObject<Env> {
   }
 
   private async ensureRunning(): Promise<void> {
-    if (this.env.ENABLED !== "true") throw new Error("Deployment is not enabled");
-    const c = this.ctx.container!;
+    if (this.env.ENABLED !== "true") throw new ConfigurationError("Deployment is not enabled");
+    const c = this.ctx.container;
+    if (!c) throw new ConfigurationError("No container is attached");
     if (!c.running) {
       // One clock snapshot binds secret-bearing environment and entrypoint.
       const now = Math.floor(Date.now()/1000);
@@ -80,7 +100,16 @@ export class Pds extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now() + HEARTBEAT_MS);
   }
 
+  /** Everything that can throw in here is a configuration check. */
   private environment(now: number): Record<string, string> {
+    try {
+      return this.buildEnvironment(now);
+    } catch (error) {
+      throw new ConfigurationError(error instanceof Error ? error.message : "Invalid deployment configuration");
+    }
+  }
+
+  private buildEnvironment(now: number): Record<string, string> {
     const e = this.env;
     const values: Record<string, string> = {
       ...(e.OPERATOR_DID ? { VLPDS_OPERATOR_DID: e.OPERATOR_DID } : {}),
@@ -138,7 +167,8 @@ export class Pds extends DurableObject<Env> {
     if (this.env.ADMIN_HOST && url.protocol === "https:" && !url.port &&
         url.hostname === this.env.ADMIN_HOST && DEPLOY_PATHS.has(url.pathname)) {
       if (!await deployAuthorized(request, this.env.DEPLOY_TOKEN)) return new Response("Not found", { status: 404 });
-      const container = this.ctx.container!;
+      const container = this.ctx.container;
+      if (!container) return secure(this.startFailure(new ConfigurationError("No container is attached"), false));
       const desired = container.images.pds;
       if (url.pathname === "/_deploy/status" && request.method === "GET") {
         const current = await container.inspect();
@@ -169,7 +199,12 @@ export class Pds extends DurableObject<Env> {
           if (outcome !== "exited" || container.running)
             return secure(new Response("Container exit was not confirmed; no new image started", { status: 503 }));
         }
-        await this.ensureRunning();
+        try {
+          await this.ensureRunning();
+        } catch (error) {
+          // No Retry-After: a restart is never repeated without checking status first.
+          return secure(this.startFailure(error, false));
+        }
         return secure(Response.json({ restarted, desired, starting: true }, { status: 202 }));
       }
       return new Response("Method not allowed", { status: 405 });
@@ -194,16 +229,41 @@ export class Pds extends DurableObject<Env> {
     if (this.env.CHAT_PRIVATE_ENABLED !== "true" || this.env.ENABLED !== "true" || !accepted) {
       return new Response(null, { status: 404 });
     }
-    await this.ensureRunning();
-    if (!(await this.isReady())) return this.startingResponse();
+    const unavailable = await this.unavailable();
+    if (unavailable) return unavailable;
+    // Unlike the public path, a failure from here on still throws. Whether the
+    // caller would resend after a 502 is unknown, and that could repeat a write.
     return this.ctx.container!.getTcpPort(2584).fetch(accepted);
   }
 
   private async proxy(request: Request): Promise<Response> {
-    await this.ensureRunning();
+    const unavailable = await this.unavailable();
+    if (unavailable) return unavailable;
+    try {
+      // Preserve streams and WebSocket upgrades; never buffer archives or blobs in the Worker.
+      return await this.ctx.container!.getTcpPort(2583).fetch(containerRequest(request));
+    } catch {
+      return outcomeUnknown("container");
+    }
+  }
+
+  /** The response to give if the PDS can't take requests yet. Nothing has been sent, so a retry is safe. */
+  private async unavailable(): Promise<Response | undefined> {
+    try {
+      await this.ensureRunning();
+    } catch (error) {
+      return this.startFailure(error, true);
+    }
     if (!(await this.isReady())) return this.startingResponse();
-    // Preserve streams and WebSocket upgrades; never buffer archives or blobs in the Worker.
-    return this.ctx.container!.getTcpPort(2583).fetch(containerRequest(request));
+  }
+
+  private startFailure(error: unknown, retry: boolean): Response {
+    if (error instanceof ConfigurationError) {
+      logFailure("configuration");
+      return new Response("PDS configuration error", { status: 500 });
+    }
+    logFailure("startup");
+    return retry ? this.startingResponse() : new Response("PDS start was not confirmed", { status: 503 });
   }
 
   private async isReady(): Promise<boolean> {
@@ -227,6 +287,7 @@ export class Pds extends DurableObject<Env> {
 export class ChatDispatch extends WorkerEntrypoint<Env> {
   async fetch(request: Request): Promise<Response> {
     if (this.env.CHAT_PRIVATE_ENABLED !== "true") return new Response(null, { status: 404 });
+    // A failure here throws on purpose: see chatDispatch.
     return this.env.PDS.getByName(INSTANCE).chatDispatch(request);
   }
 }
@@ -238,6 +299,11 @@ export default {
     const deploy = !!env.ADMIN_HOST && url.protocol === "https:" && !url.port &&
       url.hostname === env.ADMIN_HOST && DEPLOY_PATHS.has(url.pathname);
     if (!admin && !deploy && !permitted(url, env.PUBLIC_HOST, env.HANDLE_DOMAIN, agentEnabled(env))) return new Response("Not found", { status: 404 });
-    return env.PDS.getByName(INSTANCE).fetch(forwarded(request));
+    try {
+      return await env.PDS.getByName(INSTANCE).fetch(forwarded(request));
+    } catch {
+      const response = outcomeUnknown("object");
+      return admin || deploy ? secure(response) : response;
+    }
   },
 } satisfies ExportedHandler<Env>;

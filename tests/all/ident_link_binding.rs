@@ -11,6 +11,7 @@ use vlpds::xrpc::agent_binding::{observe, PairStatus};
 
 mod chat_authorize;
 mod grant_recovery;
+mod one_step;
 mod signed_dispatch;
 
 const COLLECTION: &str = "link.ident.endorsement";

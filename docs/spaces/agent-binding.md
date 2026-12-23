@@ -34,6 +34,19 @@ Run `cargo test --offline --locked --test all ident_link_binding`. The test uses
 
 The test exercises a principal endorsement before the agent declares, successful verification after both sides approve, and a second owner whose signed endorsement cannot substitute for the declared principal's. Removing either party's statement makes the binding unavailable. The test revokes the temporary OAuth grants separately and checks that the elevated grant can no longer request identity mail.
 
+### Declaration at signup
+
+An agent created through [owner provisioning](agent-provisioning.md#authenticated-xrpc) can declare its owner in its genesis operation, with no identity email and no second operation. The two approvals stay separate:
+
+1. On the account overview, the owner ticks "Declare me as this agent's owner" before creating the agent. The form shows the owner's handle and full DID and says the declaration is public and permanent. The tick starts empty on every form, including a retry, and covers one submission. The browser never saves it or reads it from a URL.
+2. Once the account is ready, the page rereads the agent's DID document and shows its exact DID. The owner confirms that DID to write the endorsement. Creating the account never writes one, because the DID doesn't exist until then.
+
+The page says "Linked" only when the [private agent list](#private-discovery) returns that DID. After a lost endorsement response it reads the record back before offering another attempt.
+
+The PDS marks an account created this way with the same private flag as one whose DID can change elsewhere, so it serves the directory's DID document, which carries the declaration. If the directory is unreachable, the PDS falls back to its own document, which lists only the handle. A new DID can also take a moment to appear. The page therefore says it couldn't confirm the declaration yet and offers another check. It doesn't say the declaration is missing.
+
+The signup handoff page at `/account/agents/signup` doesn't offer the tick. Its local helper handles owner linking. Run `cargo test --offline --locked --test all one_step` for the server side, and `node scripts/test-agent-link.mjs` in `ui/` for the page.
+
 ### Current pair observation
 
 `xrpc::agent_binding::observe(app, agent, principal)` takes an expected pair and returns the pair, the local completion time, and a typed status. `Verified` carries the signed commit and record CIDs. `SignedAbsent` carries the commit CID authenticating absence of the endorsement while the declaration is present. `Undeclared` means stable, valid PLC data lacks the reciprocal declaration. `Unavailable` covers changed heads or DID data, inactive or malformed identity data, lookup failures, proof failures, and timeout. The local time records this observation and grants no freshness lease.

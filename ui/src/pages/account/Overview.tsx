@@ -132,7 +132,7 @@ export function Overview() {
               !st.error && <Loading />
             )}
           </Panel>
-          {d.active && d.did === s.did && <CreateAgent key={d.did} owner={d.did} />}
+          {d.active && d.did === s.did && <CreateAgent key={`create:${d.did}`} owner={d.did} linking />}
           {d.active && d.did === s.did && <Endorsements key={d.did} principal={d.did} />}
           {d.didDoc && (
             <Panel title="DID document" desc="What the network resolves your DID to: your handle, signing key and this server.">

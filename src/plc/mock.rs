@@ -20,6 +20,7 @@ struct Inner {
     /// POSTs answered with this status (count, status) before validation.
     fail_posts: Mutex<(u32, u16)>,
     down: AtomicBool,
+    lagging: AtomicBool,
     /// Ops applied just before the next POST of their DID is handled, as if
     /// another writer had landed between that client's read and its submit.
     race: Mutex<HashMap<String, Vec<J>>>,
@@ -68,6 +69,11 @@ impl MockPlc {
         self.inner.down.store(down, Ordering::SeqCst);
     }
 
+    /// While set, reads answer 404 as if accepted ops had not appeared yet.
+    pub fn set_lagging(&self, lagging: bool) {
+        self.inner.lagging.store(lagging, Ordering::SeqCst);
+    }
+
     pub fn posts(&self) -> u64 {
         self.inner.posts.load(Ordering::SeqCst)
     }
@@ -98,6 +104,9 @@ fn now_ms() -> i64 {
 fn known(s: &Inner, did: &str) -> Result<PlcLog, Response> {
     if s.down.load(Ordering::SeqCst) {
         return Err(err(StatusCode::SERVICE_UNAVAILABLE, "mock PLC down"));
+    }
+    if s.lagging.load(Ordering::SeqCst) {
+        return Err(err(StatusCode::NOT_FOUND, format!("DID not registered: {did}")));
     }
     match s.logs.lock().get(did) {
         Some(l) if !l.entries.is_empty() => Ok(l.clone()),
@@ -206,7 +215,7 @@ mod tests {
         let m = MockPlc::start().await;
         let plc = Plc::new(&m.url, Arc::new(Keypair::generate()), None);
         let signing = Keypair::generate().did_key();
-        let (did, op) = plc.genesis(&signing, None, "alice.test", "https://pds.example", None).unwrap();
+        let (did, op) = plc.genesis(&signing, None, "alice.test", "https://pds.example", None, None).unwrap();
         // a genesis op posted under another DID is refused
         let other = vlatproto::crypto::random_plc_did();
         assert!(matches!(
@@ -247,7 +256,7 @@ mod tests {
         let m = MockPlc::start().await;
         let plc = Plc::new(&m.url, Arc::new(Keypair::generate()), None);
         let (did, op) =
-            plc.genesis(&Keypair::generate().did_key(), None, "alice.test", "https://pds.example", None).unwrap();
+            plc.genesis(&Keypair::generate().did_key(), None, "alice.test", "https://pds.example", None, None).unwrap();
         plc.create(&did, &op).await.unwrap();
         let new_key = Keypair::generate().did_key();
         let raced = plc
@@ -279,7 +288,7 @@ mod tests {
         assert!(crate::plc::valid_did_key(&k1), "{k1}");
         assert!(k1.starts_with("did:key:zDn"), "{k1}");
         let pds = "https://pds.example";
-        let (did, op) = plc.genesis(&Keypair::generate().did_key(), Some(&k1), "alice.test", pds, None).unwrap();
+        let (did, op) = plc.genesis(&Keypair::generate().did_key(), Some(&k1), "alice.test", pds, None, None).unwrap();
         assert_eq!(op["verificationMethods"]["atproto_kem"], json!(k1));
         plc.create(&did, &op).await.unwrap();
         assert!(plc.update_handle(&did, "bob.test").await.unwrap());

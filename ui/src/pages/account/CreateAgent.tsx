@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { CopyText, Field, Notice, Panel } from '../../components/ui'
 import { call, getSession, XrpcError, type CallOpts } from '../../lib/xrpc'
 import { listUnfinished, recheck, rememberOperation, type ReadCall, type Rechecked, type UnfinishedOperation } from '../../lib/hireRecovery'
+import { AgentLink } from './AgentLink'
 import { HireRecovery } from './HireRecovery'
 
 type Operation = { operationId: string; handle: string }
@@ -24,8 +25,10 @@ function ownerCall<T>(owner: string, method: string, options: CallOpts): Promise
   return call<T>(method, { ...options, auth: `Bearer ${session.accessJwt}` })
 }
 
-export function CreateAgent({ owner, suggestedHandle, returnTo }: {
+export function CreateAgent({ owner, suggestedHandle, returnTo, linking }: {
   owner: string
+  /** Offer to link the agent to its owner here. The signup handoff page leaves that to its helper. */
+  linking?: boolean
   suggestedHandle?: string
   returnTo?: { port: string; state: string }
 }) {
@@ -35,6 +38,7 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
   const [busy, setBusy] = useState(!!operation)
   const [missing, setMissing] = useState(false)
   const [error, setError] = useState('')
+  const [unlinked, setUnlinked] = useState<string>()
   const differentHandle = !!(operation && suggestedHandle && operation.handle !== suggestedHandle)
   const [typedHandle, setTypedHandle] = useState(suggestedHandle ?? '')
   const [unfinished, setUnfinished] = useState<UnfinishedOperation[]>([])
@@ -132,7 +136,13 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
     setError('')
     setBusy(true)
 
-    const body = { ...saved, email: String(fields.get('email') ?? '').trim(), password: String(fields.get('password') ?? '') }
+    // The declaration covers this submission only: never saved, and unticked again on the next form.
+    const declare = canDeclare && fields.get('declare') === 'on'
+    setUnlinked(declare ? undefined : saved.operationId)
+    const body = {
+      ...saved, email: String(fields.get('email') ?? '').trim(), password: String(fields.get('password') ?? ''),
+      ...(declare && { declarePrincipal: owner }),
+    }
     form.reset()
     try {
       setResult(await ownerCall<Provisioning>(owner, 'vlpds.agent.provision', { body }))
@@ -164,6 +174,8 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
     if (setupUrl) window.location.assign(setupUrl)
   }, [setupUrl])
 
+  const canDeclare = !!linking && /^did:plc:[a-z2-7]{24}$/.test(owner)
+  const ownerHandle = getSession()?.handle
   const canSubmit = !differentHandle && (!operation || missing || result?.status === 'reserved')
   return (
     <Panel title="Create agent" desc="Create a separate account for your agent. The server handles the invite automatically.">
@@ -188,7 +200,11 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
       {result?.status === 'ready' && result.did && (
         <p>Agent DID <CopyText text={result.did} /> {setupUrl
           ? <a href={setupUrl} rel="noreferrer">Continue to owner linking</a>
-          : 'Sign in as the agent to complete its declaration, and approve the matching owner endorsement.'}</p>
+          : !canDeclare && 'Sign in as the agent to complete its declaration, and approve the matching owner endorsement.'}</p>
+      )}
+      {canDeclare && operation && result?.status === 'ready' && result.did && (
+        <AgentLink key={result.did} owner={owner} agent={result.did} unlinked={unlinked === operation.operationId}
+          api={(method, options) => ownerCall(owner, method, options)} />
       )}
       {((result?.status === 'ready' && !setupUrl) || (differentHandle && missing)) && (
         <button type="button" className="btn" onClick={() => {
@@ -218,6 +234,18 @@ export function CreateAgent({ owner, suggestedHandle, returnTo }: {
           <Field label="Agent password">
             <input name="password" type="password" autoComplete="new-password" required />
           </Field>
+          {canDeclare && (
+            <>
+              <label className="row">
+                <input name="declare" type="checkbox" />
+                Declare me as this agent’s owner
+              </label>
+              <p className="small muted">
+                Publishes {ownerHandle && <><b>@{ownerHandle}</b> </>}<span className="mono break">{owner}</span> as the owner in the agent’s identity.
+                This is public and permanent: changing it later doesn’t remove it from the identity’s history. After the account is created, you confirm its DID to finish linking.
+              </p>
+            </>
+          )}
           <button type="submit" className="btn primary" disabled={busy}>{operation ? 'Retry signup' : 'Create agent'}</button>
         </form>
       )}

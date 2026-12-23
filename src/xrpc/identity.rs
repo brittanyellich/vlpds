@@ -138,7 +138,8 @@ pub(crate) fn serves_local_doc(app: &App, acct: &Account) -> bool {
     let deactivated = acct.extra.get("deactivatedAt").is_some_and(|v| !v.is_null());
     let resolvable = app.plc.is_some() || super::server::has_external_did(acct);
     // a did:plc that can change without us (a signed op handed out, a user
-    // rotation key) is the directory's to describe, active or not
+    // rotation key) or that was created with a declaration is the
+    // directory's to describe, active or not
     let external_ops = app.plc.is_some() && has_plc_external(acct);
     !acct.signing_pubkey.is_empty() && !(deactivated && resolvable) && !external_ops
 }
@@ -884,8 +885,10 @@ async fn sign_plc_operation(State(app): AppState, Auth(creds): Auth, Json(inp): 
     Ok(Json(json!({"operation": operation})))
 }
 
-/// Account extension flag: this did:plc may change without going through
-/// this PDS, so its document is the directory's ([`serves_local_doc`]).
+/// Account extension flag: this did:plc's document is the directory's
+/// ([`serves_local_doc`]). Either it may change without going through this
+/// PDS, or it was created with an agent-of declaration, which the document
+/// generated here doesn't carry.
 pub(super) const PLC_EXTERNAL: &str = "plcExternalOps";
 
 fn has_plc_external(a: &Account) -> bool {
